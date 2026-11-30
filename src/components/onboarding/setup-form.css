@@ -1,0 +1,20 @@
+/* 与协议表格使用同一套边界；保留足够空间让设备路径和长文案换行。 */
+.setup-form {
+  --color-base-100: var(--surface);
+  --color-base-300: var(--surface-border);
+  --color-primary: var(--focus);
+  --color-primary-content: var(--canvas);
+  --radius-field: 0.375rem;
+  --radius-selector: 1rem;
+  --size-field: 0.25rem;
+  --size-selector: 0.25rem;
+}
+.setup-fields { margin-block: 1rem; border: 1px solid var(--surface-border); border-radius: var(--radius-box); }
+.setup-field { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.5rem 1rem; padding: 0.875rem 1rem; }
+.setup-field + .setup-field { border-block-start: 1px solid var(--surface-border); }
+.setup-field > :first-child { flex: 1 1 15rem; min-inline-size: 0; }
+.setup-field h2, .setup-label { display: block; margin: 0; font-size: 0.9375rem; font-weight: 650; }
+.setup-field p, .setup-message { margin: 0.25rem 0; color: var(--muted); }
+.setup-form code { display: block; margin-block-start: 0.375rem; overflow-wrap: anywhere; }
+.setup-form .document-note .btn { margin-block-start: 0.625rem; }
+.setup-form .btn { --btn-border: var(--surface-border); }

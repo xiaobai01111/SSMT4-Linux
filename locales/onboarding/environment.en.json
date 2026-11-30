@@ -1,0 +1,23 @@
+{
+  "onboarding.environment.description": "Check this Linux system, graphics drivers, and game launch dependencies. Nothing is installed and no game is launched.",
+  "onboarding.environment.start": "Start check",
+  "onboarding.environment.item": "Check",
+  "onboarding.environment.result": "Result",
+  "onboarding.environment.status": "Status",
+  "onboarding.environment.cpuMemory": "CPU and memory",
+  "onboarding.environment.currentRenderer": "OpenGL renderer in this session",
+  "onboarding.environment.launchChecks": "Game launch checks",
+  "onboarding.environment.optionalTools": "Optional integrations",
+  "onboarding.environment.vulkanAbi": "Vulkan ({bits}-bit)",
+  "onboarding.environment.state.idle": "Not checked",
+  "onboarding.environment.state.checking": "Checking environment…",
+  "onboarding.environment.state.complete": "Check complete",
+  "onboarding.environment.state.partial": "Partial results available",
+  "onboarding.environment.state.failed": "Could not read check results",
+  "onboarding.environment.warningCount": "Warnings: {count}",
+  "onboarding.environment.observed": "Reported",
+  "onboarding.environment.rowPartial": "Partial result",
+  "onboarding.environment.readFailed": "Read failed",
+  "onboarding.environment.continueWithWarnings": "You can continue setup. Review any missing or unverified items before using the features that need them.",
+  "onboarding.environment.scope": "Vulkan is checked separately for each bitness. These results do not prove that a particular game or runtime will work."
+}

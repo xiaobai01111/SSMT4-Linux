@@ -1,0 +1,23 @@
+{
+  "onboarding.environment.description": "检查当前 Linux 系统、图形驱动及游戏启动依赖。检测不会安装任何组件，也不会启动游戏。",
+  "onboarding.environment.start": "开始检测",
+  "onboarding.environment.item": "检测项目",
+  "onboarding.environment.result": "检测结果",
+  "onboarding.environment.status": "状态",
+  "onboarding.environment.cpuMemory": "CPU 与内存",
+  "onboarding.environment.currentRenderer": "当前会话的 OpenGL 渲染器",
+  "onboarding.environment.launchChecks": "游戏启动检测",
+  "onboarding.environment.optionalTools": "可选集成工具",
+  "onboarding.environment.vulkanAbi": "Vulkan（{bits} 位）",
+  "onboarding.environment.state.idle": "尚未检测",
+  "onboarding.environment.state.checking": "正在检测运行环境…",
+  "onboarding.environment.state.complete": "检测完成",
+  "onboarding.environment.state.partial": "已取得部分结果",
+  "onboarding.environment.state.failed": "无法读取检测结果",
+  "onboarding.environment.warningCount": "告警：{count} 项",
+  "onboarding.environment.observed": "已读取",
+  "onboarding.environment.rowPartial": "部分结果",
+  "onboarding.environment.readFailed": "读取失败",
+  "onboarding.environment.continueWithWarnings": "可以继续初始化。使用相关功能前，请检查缺失或未验证的项目。",
+  "onboarding.environment.scope": "Vulkan 按位数分别验证。此处结果不能保证特定游戏或运行器可用。"
+}

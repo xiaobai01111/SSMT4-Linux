@@ -1,0 +1,153 @@
+{
+  "terms": [
+    {
+      "heading": "Scope",
+      "paragraphs": ["SSMT4-Linux is an independent Linux desktop launcher for managing games, runtimes, and add-ons. This agreement covers use of the launcher. The project license governs the project code. Games, platform accounts, and third-party components remain subject to their own terms. Enabling a feature does not grant rights to games or other content.", "This agreement is for the development build. Reading confirmations stay in the current setup session, do not create an auditable acceptance record, and do not authorize telemetry, diagnostic uploads, or other optional processing."]
+    },
+    {
+      "heading": "Project license and redistribution",
+      "paragraphs": ["The project license grants rights to use, copy, study, modify, distribute, and provide the software as a service for non-commercial purposes, subject to its conditions. Public source code does not grant commercial rights. Paid distribution, commercial hosting, advertising revenue, and internal commercial operations are outside the existing grant. Obtain separate permission from the relevant rights holders for other uses.", "Before modifying, hosting a fork, redistributing, or operating a service, read the license rules on corresponding source, attribution, marking changes, downstream licensing, and revisions. Do not pass off a modified build as the original. The project license does not change the separate licenses of third-party components."]
+    },
+    {
+      "heading": "Games, accounts, and content",
+      "paragraphs": ["Only manage games, files, and mods you have permission to access, install, modify, or distribute. Do not use the launcher to access another person's account or data without authorization, bypass platform checks or access restrictions, distribute malicious content, or infringe copyright. Publishers can restrict compatibility layers, injectors, mods, automation, or third-party launchers. Read the applicable game rules first. Direct login, payment, refund, ban, and appeal questions to the service handling the account."]
+    },
+    {
+      "heading": "Local operations and security",
+      "paragraphs": ["Installing, updating, uninstalling, deploying mods, and changing a Wine prefix can change game or configuration files. Check the destination, download source, and component version, and back up important saves and settings first. Do not put unnecessary passwords or keys in launch arguments, environment variables, or feedback.", "The launcher's renderer sandbox does not protect external programs. Do not run unverified custom scripts, runtimes, or mods in a user environment that contains valuable files or credentials."]
+    },
+    {
+      "heading": "Updates and stopping use",
+      "paragraphs": ["Development builds, resource manifests, and third-party interfaces can change independently, affecting compatibility and availability. The original repository's LICENSE defines how license revisions or revocation take effect. Roadmaps, demos, and unimplemented features are not delivery commitments.", "You may stop using or uninstall the launcher. Uninstalling the program and removing local data are different operations. Before removing data, identify the active data directory, fixed log or recovery directories, and separately installed games. Any existing source-retention obligations remain governed by the license."]
+    },
+    {
+      "heading": "Warranties, liability, and statutory rights",
+      "paragraphs": ["To the extent permitted by applicable law, the software is provided as is under the project license. No particular game, driver, system, or runtime is guaranteed to work. Compatibility testing, source checks, and digest verification do not replace protection of local data and accounts. This agreement does not exclude liability that cannot legally be excluded or restrict applicable consumer rights or other statutory remedies."]
+    },
+    {
+      "heading": "Feedback and disputes",
+      "paragraphs": ["Find public feedback options at the original repository: https://github.com/xiaobai01111/SSMT4-Linux. When reporting a problem, provide the relevant version, what you did, and only the necessary information after redaction. Never post credentials, full logs, crash dumps, or personal records publicly. Disputes are subject to applicable law. This agreement does not waive any complaint, appeal, or court procedure available under that law."]
+    }
+  ],
+  "privacy": [
+    {
+      "heading": "Scope of this policy",
+      "paragraphs": ["This policy describes the data SSMT4-Linux handles locally or uses to make external requests, why it is used, and how you can manage it. The launcher does not require an SSMT4-Linux account. Games, websites, mirrors, and launched programs have their own data practices. Checking a reading confirmation does not authorize optional processing or trigger an upload."]
+    },
+    {
+      "heading": "Data stored on this device",
+      "paragraphs": ["Preferences include language, appearance, and window settings. Game and runtime configurations include install paths, versions, launch arguments, environment variables, and compatibility options. Maintenance records include download tasks and history, resources, caches, and installation records. The Chromium profile can retain bookmarks, interface preferences, and local browser records. This data restores settings, locates files, resumes tasks, manages installed content, and helps diagnose failures.", "The development desktop defaults to .SSMT4-Linux/ in the project directory. The regular desktop defaults to ~/.SSMT4-Linux/. The active data directory can be moved; it stores settings and SQLite data in config/ and the Chromium profile in electron/. Logs, recovery data, and the location index stay under logs/, Metadata/, and locations/ at the default data root. Game installations, runtimes, and mods can be stored at separately selected locations."]
+    },
+    {
+      "heading": "Device checks and launch data",
+      "paragraphs": ["Relevant features read operating system, kernel, CPU, memory, graphics session, driver, and dependency information to show local results or select a launch method. When launching a game or installer, the local program can receive selected paths, arguments, and environment variables. The launcher does not log in to game or platform accounts on your behalf. The launched program's own policy governs its networking and account activity."]
+    },
+    {
+      "heading": "Network requests and recipients",
+      "paragraphs": ["Online updates, component catalogs, remote mods, media previews, and downloads can contact a configured API, mirror, content delivery network, or game provider directly. The recipient can see the connection IP, request time, client identifier or version, and necessary fields such as paths, search terms, page numbers, and game, item, or attachment IDs. Requests for existing tasks can resume at startup, and showing remote images also makes requests. Development desktop checks for application and resource versions read the local working tree; this is separate from online component catalogs.", "A provider may process data outside your region. Check its privacy policy for retention, further disclosure, account linkage, and rights requests. The launcher cannot erase records held by a provider. Browsing without an account or key is not network anonymity."]
+    },
+    {
+      "heading": "Access keys and download grants",
+      "paragraphs": ["A configured GitHub access token is used only with the official GitHub API over standard HTTPS, not with mirrors, raw file hosts, or redirect destinations. A configured Nexus Mods API key may accompany catalog queries; listing attachments or downloading requires a key. A short-lived download grant is used for the corresponding Nexus request and is not saved to disk. The download host can receive the signed URL for the selected file.", "Keys are stored in permission-restricted local configuration files, not an encrypted vault or a system keychain. You can clear the key in the relevant settings and revoke it at the issuing service. Removing the local copy does not revoke a remote key. Protect your user profile on shared devices and do not publish configurations containing tokens, grant links, or launch environments."]
+    },
+    {
+      "heading": "Logs, diagnostics, and retention",
+      "paragraphs": ["Local troubleshooting logs can contain errors, paths, launch arguments, and game or runtime output. Logs are written and rotated by default: 20 MiB per segment and a 512 MiB combined cap for managed logs and archives. Maintenance settings control retention. Raw installer output or crash dumps require explicit enablement. Crash dumps also require confirmation for that run, stay in diagnostic-minidumps/ within the Chromium profile, and are not automatically uploaded.", "Preferences, installation records, bookmarks, and recovery data need to survive between sessions and are not subject to log rotation. Clearing a list or uninstalling the software does not necessarily remove copies, recovery snapshots, old migration backups, or files in separate game directories."]
+    },
+    {
+      "heading": "Development tools and voluntary sharing",
+      "paragraphs": ["The development desktop runs the separate Nuxt toolchain. Nuxt development telemetry has its own configuration and consent controls and can be disabled with NUXT_TELEMETRY_DISABLED=1. It does not upload the launcher's logs or crash dumps. Release packages do not run the Nuxt development server.", "When you choose to report a problem on an external platform, what you submit goes to that platform and public posts can be seen by others. Share only the relevant excerpts after removing local paths, account names, keys, grant links, and other private data. Do not attach raw dumps to public posts."]
+    },
+    {
+      "heading": "Your choices and rights",
+      "paragraphs": ["Use the relevant settings to review or change local preferences, clear configured access keys, and manage logs or download records. To remove local data, first exit the application and back up what you want to keep, then distinguish the active data directory, fixed recovery data, and independent game directories. Do not remove an in-use prefix or save directory.", "Where applicable law provides such rights, you can ask the party processing your data for access, copies, corrections, deletion, or restrictions. You may withdraw consent when it is the basis for processing or complain to a competent authority. For external accounts and service records, contact that service. Check https://github.com/xiaobai01111/SSMT4-Linux for the project's public feedback options; do not send identity documents or personal records there."]
+    },
+    {
+      "heading": "Minors and changes to this policy",
+      "paragraphs": ["The launcher does not ask for age or identity documents. Minors using external games, downloads, or community services must follow the applicable age and parental requirements. Do not post a minor's personal data in public feedback. If data practices change, read the policy and notices for the relevant version. Where law requires additional notice or separate consent, the reading confirmation in this setup does not replace it."]
+    }
+  ],
+  "licenses": [
+    {
+      "heading": "Project and upstream licenses are separate",
+      "paragraphs": ["SSMT4-Linux uses the SSMT4 Linux Non-Commercial Source-Available License. Public source code with a restriction on commercial use is not open source under the Open Source Initiative (OSI) definition. Third-party licenses such as MIT do not govern the entire launcher, and the project's non-commercial restriction does not apply to independent third-party components. The original Chinese text at the end of this window governs the project license and which version applies."]
+    },
+    {
+      "heading": "Modification, redistribution, and hosted services",
+      "paragraphs": ["Hosted forks and mirrors must be public from creation. Modifications require publication of the complete corresponding source. Distribution or running a service requires a fixed source link for that version, not a moving branch. Corresponding source includes necessary build and installation materials, not users' data, credentials, or private keys. For a distributed non-source version or a deployed service version, retain the source for at least three years from the later of its last non-source distribution or the end of the service, as specified in the original text.", "All copies and derivatives must retain copyright, attribution, and the full license. Mark modified versions with the original project, modifier, dates, and principal changes as required. Derivatives are subject to the original text's same-license requirements."]
+    },
+    {
+      "heading": "Applicable versions and termination",
+      "paragraphs": ["The current license includes a dynamic update provision. LICENSE on the original repository's default branch publishes amendments or revocation notices and their effective dates. Removing the file alone does not constitute a revocation notice. Continued reliance on this grant is governed by the terms in effect; completed compliant acts and independent older grants are treated as stated in the original text. Stopping unauthorized use, distribution, or service after a violation does not erase source-retention obligations already incurred."]
+    },
+    {
+      "heading": "Where to find bundled third-party notices",
+      "paragraphs": ["Vue, Element Plus, and daisyUI use the MIT License. Installation packages retain node_modules/vue/LICENSE, node_modules/element-plus/LICENSE, and node_modules/daisyui/LICENSE. Keep the relevant copyright and permission notices when redistributing these components.", "Where Electron is bundled, find its license in runtime/LICENSE and Chromium and component notices in runtime/LICENSES.chromium.html. With system Electron, consult that system package's notices. Formats that ship NSS or NSPR also include the relevant system library notices under licenses/. These are verified examples, not a complete inventory for every distribution format."]
+    },
+    {
+      "heading": "Separately obtained components and content",
+      "paragraphs": ["Proton, Wine, DXVK, VKD3D, UMU, mods, and game resources can come with release-specific licenses, notices, or terms. Consult the actual release and files such as LICENSE, COPYING, and NOTICE. A shared component family name does not guarantee identical licensing. Listing, downloading, or verifying a file in the launcher grants no right to copy, modify, or redistribute it."]
+    },
+    {
+      "heading": "When redistributing a package",
+      "paragraphs": ["Inventory the components in the actual version, format, and files you ship. Preserve the corresponding copyright, license, and notices and supply source or source access as required by the applicable licenses. Lockfiles and build-time license allowlists are not distribution notices. Do not distribute a combination under the project license if its obligations cannot be met together with upstream terms.", "For terminology, see the Open Source Definition at https://opensource.org/osd and SPDX's MIT entry at https://spdx.org/licenses/MIT.html. Rights and obligations still come from the project license and each component's own text."]
+    }
+  ],
+  "services": [
+    {
+      "heading": "Project independence",
+      "paragraphs": ["SSMT4-Linux is an independent, unofficial launcher. It does not represent game publishers, distribution platforms, download sites, or component projects. Supporting a product, calling its interface, or displaying its name does not imply authorization, sponsorship, certification, or endorsement. Game names, logos, and trademarks belong to their respective rights holders."]
+    },
+    {
+      "heading": "Versions, resources, and release assets",
+      "paragraphs": ["Application update checks and resource sync can use GitHub or a configured mirror. Compatibility layer and graphics component catalogs can also query upstream sources such as GitLab, as selected by the active resource manifests and provider settings. Providers can change tags, rate-limit requests, or remove files. Viewing an application release page uses the system browser. Development desktop checks for application and resource versions read the local working tree.", "Primary references: GitHub Site Policy at https://docs.github.com/en/site-policy and the GitHub General Privacy Statement at https://docs.github.com/en/site-policy/privacy-policies/github-general-privacy-statement."]
+    },
+    {
+      "heading": "Remote mods and preview media",
+      "paragraphs": ["GameBanana and Nexus Mods provide their own catalogs, search, item details, media, and downloads. Requests may disclose a game or item ID, search terms, page number, and connection IP. Thumbnails, screenshots, and attachments can come from provider media or download hosts. The launcher does not set the terms, licenses, or author statements on those sites. Check the original listing before installing or redistributing content.", "GameBanana Terms of Service: https://gamebanana.com/wikis/334", "GameBanana Privacy Policy: https://gamebanana.com/wikis/1873"]
+    },
+    {
+      "heading": "Nexus Mods accounts and API access",
+      "paragraphs": ["Public listings can be browsed or searched without a key. Some queries send a key once configured, and attachment lists and downloads require one. Nexus Mods determines whether account privileges allow direct downloads or whether you need a short-lived Mod Manager Download grant from its site. The launcher does not manage subscriptions and must not be used to bypass authorization or rate limits.", "Nexus Mods tolerates personal API keys for personal use or development testing. Public-facing clients must follow its application registration process. Compatibility and API access are not evidence of registration or endorsement.", "Nexus Mods API Acceptable Use Policy: https://help.nexusmods.com/article/114-api-acceptable-use-policy", "Nexus Mods Terms of Service: https://help.nexusmods.com/article/18-terms-of-service", "Nexus Mods Privacy Policy: https://help.nexusmods.com/article/20-privacy-policy"]
+    },
+    {
+      "heading": "Game servers and launched programs",
+      "paragraphs": ["Installing resources can contact publishers or download hosts listed in the resource manifest. This is separate from signing in to a game. Games, installers, compatibility layers, and user-selected scripts can independently contact servers for login, updates, multiplayer, anti-cheat, or diagnostics. Direct third-party account, subscription, refund, data deletion, and appeal requests to the relevant service."]
+    },
+    {
+      "heading": "Custom sources, verification, and failures",
+      "paragraphs": ["Before adding a custom source, verify the domain, publisher, version, checksums, and applicable terms. A digest check verifies consistency with the chosen manifest. It is not a separate security review or confirmation of licensing or compatibility. For authorization errors, rate limits, regional restrictions, removals, or outages, check the provider's status and rules first; do not hand your key to an alternative mirror.", "Recipients handle requests under their own policies and may process data in different regions. The launcher cannot explain their retention or delete records on their behalf. A reading confirmation in the launcher does not accept their terms for you."]
+    }
+  ],
+  "risks": [
+    {
+      "heading": "Game compatibility, account sanctions, and device restrictions",
+      "paragraphs": [
+        "Game operators, platforms, and anti-cheat services apply their own rules to compatibility layers, mods, and other third-party tools. A game starting does not mean online play works or that the setup is permitted. Updates or rule changes can lead to restrictions even if the setup previously worked.",
+        "Account measures include, but are not limited to, warnings, risk flags, feature restrictions, temporary suspensions, permanent bans, blocklisting, clearing or resetting progress and characters, revoking virtual items or other entitlements, and deleting accounts.",
+        "Device measures include, but are not limited to, flagging a device or its associated environment, blocklisting the device, restricting sign-in, or denying access from it. A device restriction may also affect other accounts used on that device. Third parties make these decisions; they are not penalties enforced by this launcher.",
+        "Before signing in or playing online, check the operator’s current rules for your region, game version, and mode. If you cannot confirm that a tool is permitted, do not use it. If restricted, use the decision-maker’s official support or appeal channel. The project cannot lift bans, remove flags, or restore entitlements on your behalf."
+      ]
+    },
+    {
+      "heading": "Game files, prefixes, and saves",
+      "paragraphs": ["Updating a runtime, installing a mod, repairing a game, or moving an installation can overwrite files or make it unstartable. A Wine or Proton prefix is the Windows compatibility directory a game uses. It can hold registry data, settings, and local saves. Deleting it is not just clearing a cache, and cloud sync is not a substitute for an independent backup.", "Exit the game, verify the game and full path, and back up saves, settings, and any files you want to keep outside the target directory. Confirm that the backup is readable. Do not delete or overwrite files if you cannot verify the target and the backup."]
+    },
+    {
+      "heading": "Third-party downloads and permissions",
+      "paragraphs": ["Runtimes, mods, installers, and scripts can run code with your user permissions, read accessible files, or make network requests. Do not elevate privileges just to run an unverified file.", "Prefer trusted release channels. Verify the publisher, exact version, and any published signature or checksum. A matching checksum only verifies the file against that checksum; it does not prove the file is safe or permitted by the game. Stop if you cannot verify its origin or permission requirements."]
+    },
+    {
+      "heading": "System differences and experimental features",
+      "paragraphs": ["Linux distributions, graphics drivers, Vulkan support, desktop sessions, and filesystems can affect stability, display, performance, and file access. Mount options and permissions on shared drives may make a game directory or prefix unusable.", "Try experimental features or new runtimes on a separate prefix or copy. Keep the original configuration and change one setting at a time. If something breaks, revert the most recent change and check the logs. Remove account names, local paths, and keys before sharing logs."]
+    },
+    {
+      "heading": "Limits of responsibility and reservation of rights",
+      "paragraphs": [
+        "To the extent permitted by applicable law, the launcher is provided as is. Developers and contributors do not guarantee that any game will work or that accounts or devices will remain unrestricted. They are not liable for losses arising from an independent third party’s enforcement or service changes, or from a user’s violation of third-party rules, insofar as those losses are not legally attributable to the developers or contributors.",
+        "Users are responsible under applicable law for their own account activity, choice of tools, and violations of applicable rules. Rights holders retain the right to seek an end to infringement, compensation for losses, and any other remedies available by law for copyright infringement, license violations, or falsely acting in the project’s name.",
+        "Acknowledging this notice does not authorize downloads, experimental features, file deletion, or file changes, or accept third-party terms. File and system changes still require separate confirmation. Nothing here excludes or limits liability that cannot lawfully be excluded or limited, including liability for personal injury or for property loss caused by intent or gross negligence where applicable law prohibits exclusion. Your statutory rights remain unaffected."
+      ]
+    }
+  ]
+}
