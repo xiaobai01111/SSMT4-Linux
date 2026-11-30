@@ -1,0 +1,254 @@
+//! 使用冻结迁移验证历史前缀、正式建库与故障恢复，不访问用户目录。
+
+use super::{BASE, EXTEND, head};
+use crate::server::database::migration::{
+    Catalog, Connection, DatabaseResult, Runner, apply_catalog, catalog, guarded, run_scripts, snapshot,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+const LAUNCHER: (&str, &str) = ("V1__launcher.sql", include_str!("../../../../databases/baselines/V1__launcher.sql"));
+const RESOURCE_INDEX: (&str, &str) = ("V2__resource_index.sql", "CREATE INDEX game_resource_by_version ON game_resources(config_version);");
+
+fn seed(db: &mut Connection, runner: &Runner, version: i32) -> DatabaseResult<()> {
+    // 旧前缀也使用外键校验，避免测试生成实际发行版不会接受的库。
+    db.pragma_update(None, "foreign_keys", true)?;
+    let files = runner.get_migrations();
+    let end = files.partition_point(|item| item.version() <= version);
+    let prefix = Runner::new(&files[..end]).set_grouped(true);
+    // 前缀后留有不同的终态 SQL；只运行指定历史，不能让夹具提前达到目标结构。
+    // 用实际文件和 Refinery 运行前缀，不手写历史校验和。
+    guarded(
+        db,
+        |tx| run_scripts(tx, &prefix),
+        |tx, _| {
+            // 写入版本头的时点与真实迁移一致，否则测试会误入损坏历史分支。
+            tx.pragma_update(None, "user_version", version)?;
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+fn saved_backup(parent: &Path) -> DatabaseResult<PathBuf> {
+    // 重复启动不得生成第二份备份；每个故障场景使用单独的配置卷。
+    let mut directories = Vec::new();
+    for entry in fs::read_dir(parent)? {
+        let entry = entry?;
+        if entry.file_name().to_string_lossy().starts_with("ssmt4-before-migration-") {
+            directories.push(entry.path());
+        }
+    }
+    assert_eq!(directories.len(), 1);
+    Ok(directories[0].join("ssmt4.sqlite3"))
+}
+
+fn defaults(db: &Connection) -> rusqlite::Result<(i64, i64)> {
+    db.query_row(
+        "SELECT (SELECT revision FROM download_history_state WHERE singleton=1),
+                         (SELECT enabled FROM migoto_global WHERE id=1)",
+        [],
+        |r| r.try_into(),
+    )
+}
+
+#[test]
+fn embedded_routes_match_the_published_structure_and_defaults() -> DatabaseResult<()> {
+    let catalog = catalog::active()?;
+    let fresh = snapshot::reference(catalog.fresh().get_migrations())?;
+    let expected_defaults = defaults(&fresh)?;
+    for route in &catalog.routes {
+        let db = snapshot::reference(route.get_migrations())?;
+        // 发布可新增候选基线；每条升级路径必须实际重放并命中建库定义。
+        catalog.verify(&db, catalog.target)?;
+        assert_eq!(defaults(&db)?, expected_defaults);
+    }
+    for pair in catalog.routes.windows(2) {
+        // 在新锚点版本处比较，避免后续 SQL 偶然抹掉候选基线的差别。
+        let prior = pair[0].get_migrations();
+        let anchor = &pair[1].get_migrations()[..1];
+        let version = anchor[0].version();
+        let end = prior.partition_point(|item| item.version() <= version);
+        // 两份参照从各自的发布文件产生，不能靠替换版本号互相冒充。
+        let before = snapshot::reference(&prior[..end])?;
+        let clean = snapshot::reference(anchor)?;
+        catalog.verify(&before, version)?;
+        assert_eq!(defaults(&before)?, defaults(&clean)?);
+    }
+    Ok(())
+}
+
+const IMPORT: &str = "SELECT path FROM proton_imports";
+
+#[test]
+fn launcher_upgrade_and_wal_backup_preserve_the_commit() -> DatabaseResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db.sqlite3");
+    let catalog = Catalog::new(&[LAUNCHER], (&[RESOURCE_INDEX], &[]), "生产")?;
+    let mut old = Connection::open(&path)?;
+    seed(&mut old, catalog.fresh(), 1)?;
+    // 保持原连接打开且不 checkpoint，验证备份包含尚未并入主库的提交。
+    let journal: String = old.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+    assert_eq!(journal, "wal");
+    old.pragma_update(None, "wal_autocheckpoint", 0)?;
+    old.execute_batch(
+        "INSERT INTO proton_imports VALUES('/用户工具');
+        INSERT INTO game_resources VALUES ('demo','Demo','Game',9007199254740993,'','', '', '[]','','','');",
+    )?;
+    assert!(path.with_extension("sqlite3-wal").metadata()?.len() > 32);
+
+    let mut upgraded = Connection::open(&path)?;
+    upgraded.pragma_update(None, "foreign_keys", true)?;
+    apply_catalog(&mut upgraded, &catalog, Some(&path))?;
+    // 再次打开当前库，确保备份不是每次打开数据库都会生成。
+    apply_catalog(&mut upgraded, &catalog, Some(&path))?;
+    assert_eq!(head(&upgraded)?, catalog.target);
+    // 追加迁移不改变基线初次创建的默认值。
+    assert_eq!(defaults(&upgraded)?, (0, 0));
+    let sql = "SELECT config_version FROM game_resources";
+    let revision: i64 = upgraded.query_row(sql, [], |r| r.get(0))?;
+    assert_eq!(revision, 9_007_199_254_740_993);
+    // 不仅当前库有提交，直接打开备份也必须读到旧状态及还在 WAL 中的导入。
+    let archived = Connection::open(saved_backup(dir.path())?)?;
+    for db in [&upgraded, &archived] {
+        assert_eq!(db.query_row(IMPORT, [], |r| r.get::<_, String>(0))?, "/用户工具");
+    }
+    assert_eq!(head(&archived)?, 1);
+    Ok(())
+}
+
+#[test]
+fn launcher_upgrade_keeps_receipts_and_does_not_replay_triggers() -> DatabaseResult<()> {
+    let catalog = Catalog::new(&[LAUNCHER], (&[RESOURCE_INDEX], &[]), "生产")?;
+    let mut db = Connection::open_in_memory()?;
+    seed(&mut db, catalog.fresh(), 1)?;
+    // 隐藏一条仍可读的终态；原样保留可见集合、重试关系及安装证明。
+    db.execute_batch(
+        "INSERT INTO install_history VALUES (8,'dxvk','old','failed','旧结果',7,'断流');
+        INSERT INTO install_history VALUES (9,'dxvk','old','complete','重试结果',9,NULL);
+        DELETE FROM visible_install_history WHERE job_id=8;
+        INSERT INTO component_job_retries VALUES (8,9);
+        UPDATE download_history_state SET revision=19;
+        UPDATE migoto_global SET enabled=1;
+        INSERT INTO game_installations
+        (game_id,job_id,folder,channel,quality,version,entry,plan_sha256)
+        VALUES('demo',42,'Demo','prod','main','1','Launcher',lower(hex(zeroblob(32))));
+        INSERT INTO game_installation_proofs VALUES(42);",
+    )?;
+    apply_catalog(&mut db, &catalog, None)?;
+    assert_eq!(head(&db)?, 2);
+    // 回执、任务阶段和重试都是业务数据，不能只比较终态表行数。
+    let records = db.query_row(
+        "SELECT
+        (SELECT group_concat(job_id) FROM visible_install_history),
+        (SELECT count(*) FROM task_stages),
+        (SELECT retry_job FROM component_job_retries WHERE failed_job=8),
+        (SELECT count(*) FROM game_installation_proofs WHERE job_id=42)",
+        [],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+    )?;
+    assert_eq!(records, ("9".into(), 2, 9, 1));
+    assert_eq!(defaults(&db)?, (19, 1));
+    Ok(())
+}
+
+#[test]
+fn latest_baseline_is_fresh_only_and_runs_later_migrations() -> DatabaseResult<()> {
+    // 与 ALTER 生成的定义相同，但通过独立基线直接建出最终表。
+    let anchor = (
+        "V2__anchor.sql",
+        "CREATE TABLE sample (id INTEGER PRIMARY KEY, value TEXT NOT NULL UNIQUE, note TEXT NOT NULL DEFAULT '');
+        CREATE INDEX sample_note ON sample(note);",
+    );
+    let later = (
+        // 此种子在候选基线之后，因此不能被已完成 V2 的新库漏掉。
+        "V3__defaults.sql",
+        "CREATE TABLE settings(value INTEGER); INSERT INTO settings VALUES(42);",
+    );
+    let catalog = Catalog::new(&[BASE, anchor], (&[EXTEND, later], &[]), "生产")?;
+    let mut fresh = Connection::open_in_memory()?;
+    let mut existing = Connection::open_in_memory()?;
+    seed(&mut existing, catalog.reference_route(1), 1)?;
+    // 已有数据的 V1 库跟随原路径，不能被新基线覆盖。
+    existing.execute_batch("INSERT INTO sample(value) VALUES ('kept')")?;
+    for (db, expected) in [(&mut fresh, "anchor"), (&mut existing, "sample")] {
+        apply_catalog(db, &catalog, None)?;
+        let first = "SELECT name FROM refinery_schema_history ORDER BY version LIMIT 1";
+        assert_eq!(db.query_row(first, [], |r| r.get::<_, String>(0))?, expected);
+        assert_eq!(db.query_row("SELECT value FROM settings", [], |r| r.get::<_, i64>(0))?, 42);
+    }
+    let row: (String, String) = existing.query_row("SELECT value,note FROM sample", [], |r| r.try_into())?;
+    assert_eq!(row, ("kept".into(), String::new()));
+    Ok(())
+}
+
+#[test]
+fn failed_migration_keeps_live_data_and_verified_backup_then_can_retry() -> DatabaseResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db.sqlite3");
+    let broken = ("V3__broken.sql", include_str!("fixtures/V3__broken.sql"));
+    let catalog = Catalog::new(&[BASE], (&[EXTEND, broken], &[]), "生产")?;
+    // 前一条 ALTER 会成功，随后失败才能验证回滚覆盖整个迁移批次。
+    let mut live = Connection::open(&path)?;
+    seed(&mut live, catalog.reference_route(1), 1)?;
+    live.execute_batch("INSERT INTO sample(value) VALUES ('kept')")?;
+    let error = apply_catalog(&mut live, &catalog, Some(&path)).unwrap_err();
+    assert!(error.to_string().contains("原库保留"));
+    let archived = Connection::open(saved_backup(dir.path())?)?;
+    // 两份库都可单独读回，断言不是回滚后误用了同一个连接。
+    for db in [&live, &archived] {
+        // 版本未变还不够：检查成功执行过但未提交的 DDL 确实撤销。
+        assert_eq!(head(db)?, 1);
+        let missing_column = db.prepare("SELECT note FROM sample").is_err();
+        assert!(missing_column);
+        assert_eq!(db.query_row("SELECT value FROM sample", [], |r| r.get::<_, String>(0))?, "kept");
+    }
+    let repaired = Catalog::new(&[BASE], (&[EXTEND], &[]), "生产")?;
+    // 重试使用正常发布路径，不能通过删除失败版本的记录继续。
+    apply_catalog(&mut live, &repaired, Some(&path))?;
+    assert_eq!(head(&live)?, 2);
+    Ok(())
+}
+
+#[test]
+fn interrupted_uncommitted_migration_releases_lock_and_restarts() -> DatabaseResult<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("db.sqlite3");
+    let catalog = Catalog::new(&[BASE], (&[EXTEND], &[]), "生产")?;
+    let mut live = Connection::open(&path)?;
+    seed(&mut live, catalog.reference_route(1), 1)?;
+    live.execute_batch("INSERT INTO sample(value) VALUES ('kept')")?;
+    // 模拟在脚本与写入历史之后、提交之前中断；第二连接必须等到释放写锁。
+    let interrupted = live.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    run_scripts(&interrupted, catalog.fresh())?;
+    let mut next = Connection::open(&path)?;
+    // 零等待把真实占锁转化为确定错误，不依赖调度或固定 sleep。
+    next.busy_timeout(std::time::Duration::ZERO)?;
+    let blocked = apply_catalog(&mut next, &catalog, None).unwrap_err();
+    let sqlite = std::error::Error::source(&blocked).and_then(|error| error.downcast_ref::<rusqlite::Error>());
+    assert_eq!(sqlite.and_then(rusqlite::Error::sqlite_error_code), Some(rusqlite::ErrorCode::DatabaseBusy));
+    drop(interrupted);
+    // 连接放弃未提交事务后，并发者仍见到旧版本，再完整迁移一次。
+    assert_eq!(head(&next)?, 1);
+    let missing_column = next.prepare("SELECT note FROM sample").is_err();
+    assert!(missing_column);
+    apply_catalog(&mut next, &catalog, Some(&path))?;
+    assert_eq!(head(&next)?, 2);
+    assert_eq!(next.query_row("SELECT value FROM sample", [], |r| r.get::<_, String>(0))?, "kept");
+    Ok(())
+}
+
+#[test]
+fn production_rejects_a_development_file_even_with_matching_schema() -> DatabaseResult<()> {
+    let development = Catalog::new(&[BASE], (&[], &[]), "开发")?;
+    let production = Catalog::new(&[BASE], (&[], &[]), "生产")?;
+    let mut db = Connection::open_in_memory()?;
+    apply_catalog(&mut db, &development, None)?;
+    // 即使还没写任何开发 SQL，把活动开发库放进生产目录也不能通过。
+    let error = apply_catalog(&mut db, &production, None).unwrap_err();
+    assert!(error.to_string().contains("数据库环境不匹配"));
+    assert_eq!(head(&db)?, 1);
+    Ok(())
+}

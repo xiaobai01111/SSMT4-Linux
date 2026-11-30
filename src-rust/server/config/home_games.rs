@@ -1,0 +1,97 @@
+//! 首页按添加顺序保存稳定游戏 ID，资源改名、换图和数据目录迁移都不影响选择。
+
+use super::{Config, Scope, Settings, invalid};
+use serde::Serialize;
+use std::{
+    collections::HashSet,
+    ffi::{OsStr, OsString},
+    io,
+};
+
+const IDS: &str = "home_game_ids";
+const SELECTED: &str = "home_game_selected";
+
+#[derive(Serialize)]
+struct HomeGames {
+    ids: Vec<String>,
+    selected: Option<String>,
+}
+
+// ID 与游戏包协议一致，因而可用空格分隔，显示名和资源路径均不写入偏好。
+fn valid_id(id: &str) -> bool {
+    (1..=96).contains(&id.len()) && id.bytes().all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_'))
+}
+
+impl HomeGames {
+    fn from_settings(fields: &Settings) -> Self {
+        // 保留第一次出现的位置，兼容手工编辑后带有重复项或多余空格的配置。
+        let stored_ids = fields.get(IDS);
+        let mut seen = HashSet::new();
+        let ids: Vec<_> = stored_ids
+            .into_iter()
+            .flat_map(|s| s.split_whitespace())
+            .filter(|id| valid_id(id) && seen.insert(*id))
+            .map(str::to_owned)
+            .collect();
+        // 旧安装允许两个字段都缺失；手动移除选中项时回退到首项。
+        let preferred = fields.get(SELECTED);
+        let selected = preferred.filter(|id| ids.contains(id)).or(ids.first()).cloned();
+        Self { ids, selected }
+    }
+
+    // 游戏库添加为幂等操作，不把正在使用的工作区切走。
+    fn add(&mut self, id: &str) {
+        if !self.ids.iter().any(|saved| saved == id) {
+            self.ids.push(id.to_owned());
+        }
+    }
+
+    fn select(&mut self, id: &str) {
+        self.add(id);
+        self.selected = Some(id.to_owned());
+    }
+
+    // 移除当前游戏后选择剩余的首项；没有其他游戏时恢复默认背景。
+    fn unpin(&mut self, id: &str) {
+        self.ids.retain(|saved| saved != id);
+        if self.selected.as_deref() == Some(id) {
+            self.selected = self.ids.first().cloned();
+        }
+    }
+
+    fn save(self, fields: &mut Settings) {
+        // 两个字段在同一配置锁内发布，退出或并发添加均不会留下半次选择。
+        fields.insert(IDS.into(), self.ids.join(" "));
+        fields.insert(SELECTED.into(), self.selected.unwrap_or_default());
+    }
+}
+
+fn update(config: &Config, action: &OsStr, id: &OsStr) -> io::Result<Settings> {
+    let Some(id) = id.to_str().filter(|id| valid_id(id)) else {
+        return Err(invalid("无效的首页游戏标识"));
+    };
+    let edit = match action.to_str() {
+        Some("add") => HomeGames::add,
+        Some("select") => HomeGames::select,
+        Some("remove") => HomeGames::unpin,
+        _ => return Err(invalid("未知的首页游戏操作")),
+    };
+    // 修改时重新读盘并合并其他窗口的操作，页面无需传回整份列表。
+    config.save(Scope::Global, |fields| {
+        let mut games = HomeGames::from_settings(fields);
+        edit(&mut games, id);
+        games.save(fields);
+    })
+}
+
+/// 无参数的查询兼容还没有首页游戏的旧配置，写入失败时保留上一次选择。
+pub(super) fn command(args: &[OsString], out: impl io::Write) -> io::Result<()> {
+    let config = Config::for_user()?;
+    let fields = match args {
+        [] => config.load(Scope::Global)?,
+        [action, id] => update(&config, action, id)?,
+        _ => return Err(invalid("首页游戏操作需要一个游戏标识")),
+    };
+    let snapshot = HomeGames::from_settings(&fields);
+    Ok(serde_json::to_writer(out, &snapshot)?)
+}
