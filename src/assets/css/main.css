@@ -1,0 +1,133 @@
+:root {
+  font-family: system-ui, "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+  line-height: 1.5;
+  color: var(--text);
+  background: var(--canvas);
+  --titlebar-height: 32px;
+  --text: light-dark(#222531, #eef0f5);
+  --canvas: light-dark(#f6f7fa, #0e1015);
+  --surface: light-dark(#fff, #181c24);
+  --sidebar: light-dark(#eef0f5, #14171e);
+  --titlebar: light-dark(#f1f2f6, #111218);
+  --surface-border: light-dark(#d1d5df, #2c323e);
+  --muted: light-dark(#525a6a, #b1b8c5);
+  --focus: light-dark(#604098, #cdb9fc);
+  --hover: light-dark(#2526360c, #ffffff12);
+  --selected: light-dark(#584a8617, #cdb9fc18);
+}
+
+:root, :root[data-theme="dark"] {
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+
+:root[data-theme="system"] {
+  color-scheme: light dark;
+}
+
+/* 只替换浮层的表面与正文，图标仍使用各状态独立的语义色。 */
+.el-message.app-feedback {
+  --el-message-bg-color: var(--surface);
+  --el-message-border-color: var(--surface-border);
+  --el-message-close-icon-color: var(--muted);
+  --el-message-close-hover-color: var(--text);
+}
+
+.el-message.app-feedback .el-message__content {
+  color: var(--text);
+}
+
+*, *::before, *::after {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+}
+
+button, select {
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+:where(a, button, select):focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
+
+/* 运维页的 daisyUI 控件沿用设置面板的明暗配色和键盘焦点。 */
+.maintenance-settings {
+  --color-base-100: var(--appearance-card);
+  --color-base-200: light-dark(#eef1f5, #22262c);
+  --color-base-300: var(--appearance-border);
+  --color-base-content: var(--text);
+  --color-primary: light-dark(#0864ac, #256ca9);
+  --color-primary-content: #fff;
+  --color-info: light-dark(#0864ac, #6cb4ff);
+  --color-info-content: light-dark(#fff, #06213a);
+  --color-success: light-dark(#1d6b3a, #7fd69c);
+  --color-success-content: light-dark(#fff, #0b2615);
+  --color-warning: light-dark(#8a4a06, #ffb766);
+  --color-warning-content: light-dark(#fff, #2e1702);
+  --color-error: light-dark(#942e23, #ffb1a7);
+  --color-error-content: light-dark(#fff, #301310);
+  --border: 1px;
+  --radius-field: 0.4rem;
+  --radius-box: 0.625rem;
+  --radius-selector: 1rem;
+  --size-field: 0.25rem;
+  --size-selector: 0.25rem;
+  --depth: 0;
+  --noise: 0;
+}
+
+.maintenance-settings .btn { --btn-border: var(--appearance-border); color: var(--btn-fg); }
+.maintenance-settings .btn:disabled { color: var(--appearance-muted); }
+.maintenance-settings .btn svg { inline-size: 1rem; block-size: 1rem; }
+.maintenance-settings p { margin: 0; }
+.maintenance-row {
+  display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap;
+  gap: 0.5rem 1rem; padding-block: 0.625rem; overflow-wrap: anywhere;
+}
+
+a svg {
+  vertical-align: middle;
+}
+
+.app-popover {
+  position: fixed;
+  inline-size: max-content;
+  max-inline-size: calc(100vw - 1.5rem);
+  margin: 0;
+  padding: 0.625rem 0.875rem;
+  border: 1px solid var(--surface-border);
+  border-radius: 0.75rem;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 0.5rem 1.75rem #0006;
+  font-size: 0.875rem;
+}
+
+.app-popover--menu {
+  padding: 0.25rem;
+}
+
+.app-popover--menu a {
+  display: block;
+  padding: 0.375rem 0.75rem;
+  border-radius: 0.5rem;
+  color: inherit;
+  text-decoration: none;
+}
+
+.app-popover--menu a:hover {
+  background: var(--hover);
+}

@@ -1,0 +1,40 @@
+[
+  {
+    "name": "home",
+    "path": "/",
+    "component": "HomeView.vue",
+    "navKey": "app.navigation.home"
+  },
+  {
+    "name": "mods",
+    "path": "/mods",
+    "component": "ModsView.vue",
+    "navKey": "app.navigation.mods"
+  },
+  {
+    "name": "downloads",
+    "path": "/downloads",
+    "component": "DownloadsView.vue"
+  },
+  {
+    "name": "library",
+    "path": "/library",
+    "component": "GameLibraryView.vue"
+  },
+  {
+    "name": "websites",
+    "path": "/websites",
+    "component": "WebsitesView.vue",
+    "navKey": "app.navigation.websites"
+  },
+  {
+    "name": "settings",
+    "path": "/settings",
+    "component": "SettingsView.vue"
+  },
+  {
+    "name": "about",
+    "path": "/about",
+    "component": "AboutView.vue"
+  }
+]

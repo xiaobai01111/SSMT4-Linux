@@ -1,0 +1,19 @@
+/* 主窗口与独立日志窗口使用相同的卡片及操作样式。 */
+.el-notification.app-feedback {
+  --el-bg-color-overlay: var(--surface);
+  --el-notification-border-color: var(--surface-border);
+  --el-notification-content-color: var(--text);
+  --el-notification-title-color: var(--text);
+  --el-notification-close-color: var(--muted);
+  --el-notification-close-hover-color: var(--text);
+  max-width: calc(100% - 32px);
+}
+
+.el-notification.app-feedback .el-notification__content {
+  max-height: 35vh;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-line;
+}
+
+.el-notification.app-feedback button { margin-block-start: 0.5rem; }

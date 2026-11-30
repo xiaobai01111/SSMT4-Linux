@@ -1,0 +1,10 @@
+{
+  "ranges": {
+    "contentOpacity": { "min": 0, "max": 100, "default": 0 },
+    "contentBlur": { "min": 0, "max": 32, "default": 0 },
+    "titlebarHeight": { "min": 24, "max": 80, "default": 32 }
+  },
+  "switches": {
+    "showLinks": true
+  }
+}
