@@ -1,0 +1,29 @@
+//! 浏览器数据只能从真实的 Chromium 存储上下文读取，不能通过 LevelDB 文件推断。
+//! 在线使用本轮页面提供的严格观测，独占维护才允许打开原档案。
+//! Chromium 的来源与目录身份是两个独立的见证，恢复前必须分别核对。
+//! 不可读项不会形成空的基线，也不能作为已确认删除。
+
+mod capture;
+mod command;
+mod identity;
+mod observation;
+mod offline;
+mod payload;
+mod projection;
+mod restore;
+mod worker;
+
+#[cfg(test)]
+mod tests;
+
+pub(super) use capture::capture;
+pub(super) use command::command;
+pub(super) use identity::{is_kind, supports_deletion};
+pub(super) use offline::{closing, maintenance, remember_offline};
+pub(super) use restore::{preflight, restore};
+
+const UNAVAILABLE: &str = "无法在已登记的 Chromium 档案与来源中核对数据";
+
+fn unavailable() -> std::io::Error {
+    super::invalid(UNAVAILABLE)
+}
