@@ -1,0 +1,10 @@
+name: ssmt4-linux
+base: core24
+summary: SSMT4 Linux 游戏与模组管理器
+description: 管理游戏、兼容层及模组，并使用宿主的 Wine 或 Proton 启动游戏。
+grade: stable
+confinement: classic
+architectures: [amd64]
+apps:
+  ssmt4-linux:
+    command: run

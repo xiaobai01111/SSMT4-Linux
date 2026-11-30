@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+# 自启写入宿主上的镜像文件，而不是下次登录就失效的 FUSE 挂载路径。
+export SSMT4_INSTALLED_LAUNCHER="${APPIMAGE:?请运行 AppImage 文件}"
+exec "${APPDIR:?AppImage 未挂载}/app/launch" "$@"

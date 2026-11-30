@@ -1,0 +1,6 @@
+#!/bin/sh
+set -eu
+
+# classic 保留宿主 HOME 与 XDG 配置；应用数据不随局部 Snap 修订号变化。
+export SSMT4_INSTALLED_LAUNCHER=/snap/bin/ssmt4-linux
+exec "${SNAP:?请通过 snap run 启动}/app/launch" "$@"

@@ -1,0 +1,87 @@
+name: Linux desktop release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: ${{ !github.event.deleted }}
+    runs-on: ubuntu-24.04
+    env:
+      SSMT4_RELEASE_TAG: ${{ github.ref_name }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: ./.github/actions/checkout-release-resource
+
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential gcc-multilib libvulkan-dev pkg-config
+          rustup toolchain install stable --profile minimal --no-self-update
+
+      - name: Build tagged Rust host
+        id: native
+        run: |
+          # 候选迁移可以新增，历史标签已包含的正式 SQL 不允许改写或删除。
+          previous=$(git describe --tags --abbrev=0 --match 'v[0-9]*' HEAD^ 2>/dev/null || true)
+          if [[ -n $previous ]]; then
+            changed=$(git diff --name-only --no-renames --diff-filter=MDRT "$previous" HEAD -- \
+              'src-rust/databases/baselines/*.sql' 'src-rust/databases/migrations/*.sql')
+            if [[ -n $changed ]]; then
+              printf '::error::已发布迁移被改写或删除：%s\n' "$changed"
+              exit 1
+            fi
+          fi
+          cargo +stable test --locked --lib server::database::migration::tests
+          cargo +stable test --locked --test database_startup --test database_catalog
+          report="$RUNNER_TEMP/ssmt4-cargo.json"
+          cargo +stable build --locked --release --target-dir target --message-format=json-render-diagnostics > "$report"
+          package_id=$(cargo +stable pkgid --locked)
+          # 依赖也有构建脚本；只认本包的 Cargo 消息，不猜测 target 中的哈希目录。
+          out_dir=$(jq -ers --arg id "$package_id" '
+            [.[] | select(.reason == "build-script-executed" and .package_id == $id) | .out_dir]
+            | if length == 1 then .[0] else error("未找到唯一的应用构建输出目录") end
+          ' "$report")
+          notes="$out_dir/release-notes.md"
+          test -s "$notes" || { echo '::error::Cargo 未生成发布说明'; exit 1; }
+          printf 'notes=%s\n' "$notes" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26.13.0'
+          package-manager-cache: false
+
+      - name: Generate and package static desktop
+        id: package
+        run: |
+          npm install --global "$(node -p 'require("./package.json").packageManager')"
+          pnpm install --frozen-lockfile
+          pnpm generate
+          archive=$(bash scripts/package-release.sh "$RUNNER_TEMP")
+          printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARCHIVE: ${{ steps.package.outputs.archive }}
+          NOTES: ${{ steps.native.outputs.notes }}
+        run: |
+          options=()
+          # 先剥离 +build，元数据里的连字符不表示预发布。
+          if [[ ${SSMT4_RELEASE_TAG%%+*} == *-* ]]; then
+            options+=(--prerelease)
+          fi
+          gh release create "$SSMT4_RELEASE_TAG" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" \
+            --title "$SSMT4_RELEASE_TAG" --verify-tag --notes-file "$NOTES" "${options[@]}"

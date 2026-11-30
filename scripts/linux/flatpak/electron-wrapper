@@ -1,0 +1,3 @@
+#!/bin/sh
+# Zypak 使用 Flatpak portal 为 Chromium 子进程创建隔离沙箱。
+exec /app/bin/zypak-wrapper.sh /app/ssmt4/runtime/electron "$@"

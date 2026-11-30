@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=SSMT4 Linux
+Exec=ssmt4-linux
+Icon=ssmt4-linux
+Terminal=false
+Categories=Game;
+StartupWMClass=ssmt4-linux

@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+# 系统命令可以是符号链接；真实工作目录固定到同一安装树，不继承用户的 cwd。
+self=$(realpath -e -- "$0")
+root=$(dirname -- "$self")
+cd -- "$root"
+export SSMT4_INSTALLED_LAUNCHER="${SSMT4_INSTALLED_LAUNCHER:-$self}"
+SSMT4_ELECTRON=$root/runtime/electron
+# Flatpak 需要同包 Zypak 入口；不从 PATH 选择 Electron，也不关闭 Chromium 沙盒。
+if [ -x "$root/runtime/electron-wrapper" ]; then SSMT4_ELECTRON=$root/runtime/electron-wrapper; fi
+export SSMT4_ELECTRON
+unset SSMT4_DESKTOP_PORT ELECTRON_RUN_AS_NODE
+case ${1-} in
+    '') set -- desktop ;;
+    --version) cat "$root/VERSION"; exit ;;
+    dev) echo '安装包不提供 Nuxt 开发服务' >&2; exit 2 ;;
+esac
+exec "$root/bin/ssmt4-linux" "$@"
