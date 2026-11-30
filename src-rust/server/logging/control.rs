@@ -1,0 +1,145 @@
+//! 版本化管理协议区分实时游标、历史文件、存储配置和输出屏障。
+
+use super::{Logger, output, storage_policy::StoragePolicy};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
+
+// 回执限额包含最后一个换行，调用方不必接收半条 JSON。
+const REPLY_LIMIT: usize = 1024 * 1024;
+
+// 稳定协议错误码不回显底层路径或配置输入。
+#[derive(Debug, serde::Serialize, thiserror::Error)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum Failure {
+    #[error("诊断参数或数据无效")]
+    Invalid,
+    #[error("诊断会话或文件不存在")]
+    NotFound,
+    #[error("没有执行此诊断操作的权限")]
+    Denied,
+    #[error("诊断设备正忙或等待超时")]
+    Busy,
+    #[error("诊断存储没有足够空间")]
+    NoSpace,
+    #[error("诊断操作未完成")]
+    Unavailable,
+}
+
+impl From<io::ErrorKind> for Failure {
+    fn from(kind: io::ErrorKind) -> Self {
+        use io::ErrorKind as K;
+        match kind {
+            K::InvalidData | K::InvalidInput => Self::Invalid,
+            K::NotFound => Self::NotFound,
+            K::PermissionDenied => Self::Denied,
+            K::TimedOut | K::WouldBlock => Self::Busy,
+            K::StorageFull | K::QuotaExceeded => Self::NoSpace,
+            _ => Self::Unavailable,
+        }
+    }
+}
+
+// 对象的外层只允许协议字段；具体动作再校验自己的参数。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Command {
+    v: u8,
+    pub(super) action: String,
+    pub(super) args: Value,
+}
+
+impl Command {
+    pub(super) fn validate(&self) -> io::Result<()> {
+        let args = self.args.as_object().ok_or_else(|| invalid("诊断协议参数无效"))?;
+        if self.v != 2 {
+            return Err(invalid("诊断协议版本无效"));
+        }
+        // 禁止无参操作静默吞掉字段，避免调用方误以为筛选条件已经生效。
+        let no_args = ["logFiles", "flush", "liveStart", "liveStop", "storagePolicy"].contains(&self.action.as_str());
+        if no_args && !args.is_empty() {
+            return Err(invalid("无参诊断操作不能携带其他字段"));
+        }
+        Ok(())
+    }
+}
+
+// 实时游标始终属于当前写者，不能附带会话号、过滤条件或磁盘路径。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LivePage {
+    after: u64,
+}
+
+// 只接受文件的规范名称，不接受路径或自定义读取上限。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LogFile {
+    name: String,
+}
+
+// 错误不得包含底层路径、搜索词或配置中的用户输入。
+pub(super) fn reply(result: io::Result<Value>, writer: &mut impl Write) -> io::Result<()> {
+    let response = match result {
+        Ok(value) => json!({"ok":true,"value":value}),
+        Err(error) => {
+            let kind = Failure::from(error.kind());
+            json!({"ok":false,"code":kind,"error":kind.to_string()})
+        }
+    };
+    let bytes = serde_json::to_vec(&response)?;
+    if bytes.len() >= REPLY_LIMIT {
+        return writer.write_all(b"{\"ok\":false,\"error\":\"response too large\"}\n");
+    }
+    writer.write_all(&bytes)?;
+    writer.write_all(b"\n")
+}
+
+impl Logger {
+    pub(super) fn control(&self, action: &str, args: Value) -> io::Result<Value> {
+        match action {
+            // ok 通常只表示入队；只有显式屏障才等待输出端完成。
+            "flush" => self.flush(Duration::from_secs(2)).map(|()| Value::Null),
+            "liveStart" => Ok(self.live_start().into()),
+            // 关闭查看窗口不关闭写者；下一次打开建立新的接收边界。
+            "liveStop" => {
+                self.live_stop();
+                Ok(Value::Null)
+            }
+            "livePage" => self.live_page(serde_json::from_value::<LivePage>(args)?.after),
+            _ => storage_action(action, args),
+        }
+    }
+}
+
+// 持久化操作不接触实时游标，设置只影响下一次打开的写者。
+fn storage_action(action: &str, args: Value) -> io::Result<Value> {
+    match action {
+        "storagePolicy" => Ok(serde_json::to_value(StoragePolicy::load()?)?),
+        "setStoragePolicy" => Ok(serde_json::to_value(serde_json::from_value::<StoragePolicy>(args)?.save()?)?),
+        _ => history(action, args),
+    }
+}
+
+// 查询历史只接受规范文件名，不借用写者的实时状态或存储设置。
+fn history(action: &str, args: Value) -> io::Result<Value> {
+    match action {
+        "logFiles" => output::log_files().map(strings),
+        "logFile" => {
+            let args: LogFile = serde_json::from_value(args)?;
+            output::log_file(&args.name).map(strings)
+        }
+        _ => Err(invalid("未知会话控制操作")),
+    }
+}
+
+fn strings(values: Vec<String>) -> Value {
+    Value::Array(values.into_iter().map(Value::String).collect())
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}

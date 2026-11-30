@@ -1,0 +1,64 @@
+import { createLogger, errorDetails, rendererErrors } from '../logging.ts'
+
+// 只接收会影响页面执行或显示的资源，地址服从统一日志的字段限额。
+function resourceFailure(event: Event) {
+  const target = event.target as HTMLElement | null
+  if (!target?.tagName) return
+  const tag = target.tagName
+  if (!['SCRIPT', 'LINK', 'IMG', 'VIDEO', 'AUDIO', 'SOURCE'].includes(tag)) return
+  if (tag === 'LINK' && !['stylesheet', 'modulepreload'].includes(target.getAttribute('rel') ?? '')) return
+  const resource = target.getAttribute(tag === 'LINK' ? 'href' : 'src')
+  const cause = tag + ' 元素加载失败' + (resource ? '：' + resource : '')
+  return { ...rendererErrors.resource, phase: tag.toLowerCase(), file: resource || undefined, cause }
+}
+
+function collectWindowErrors(log: ReturnType<typeof createLogger>, seen: Set<unknown>) {
+  const onError = (event: Event) => {
+    if (!(event instanceof ErrorEvent)) {
+      const entry = resourceFailure(event)
+      if (entry) void log.error(entry)
+      return
+    }
+    event.preventDefault()
+    if (seen.has(event.error)) return
+    void log.error({
+      ...rendererErrors.runtime, ...errorDetails(event.error ?? event.message),
+      file: event.filename || undefined, line: event.lineno || undefined,
+    })
+  }
+  const onRejection = (event: PromiseRejectionEvent) => {
+    // Vue 在开发环境可能重新抛出同一错误。阻止浏览器重复打印原始诊断。
+    event.preventDefault()
+    if (!seen.has(event.reason)) void log.error({ ...rendererErrors.rejection, ...errorDetails(event.reason) })
+  }
+  // 元素的资源错误不冒泡，须在捕获阶段订阅；卸载时使用相同的捕获标记。
+  const capture = { capture: true }
+  window.addEventListener('error', onError, capture)
+  window.addEventListener('unhandledrejection', onRejection)
+  return () => {
+    window.removeEventListener('error', onError, capture)
+    window.removeEventListener('unhandledrejection', onRejection)
+  }
+}
+
+export default defineNuxtPlugin({
+  name: 'logging',
+  enforce: 'pre',
+  setup(nuxtApp) {
+    const log = createLogger(window.ssmt4Logging)
+    // 去重范围限于当前应用实例，卸载后不保留错误对象。
+    const seen = new Set<unknown>()
+    function frameworkError(error: unknown, entry: typeof rendererErrors.vue | typeof rendererErrors.app, info?: string) {
+      if (seen.has(error) || (error instanceof Error && seen.has(error.cause))) return
+      seen.add(error)
+      // 同一轮错误在 Nuxt、Vue、浏览器之间转交；下轮重用相同对象仍会报告。
+      setTimeout(() => seen.delete(error), 0)
+      void log.error({ ...entry, message: info ? entry.message + '（' + info + '）' : entry.message, ...errorDetails(error) })
+    }
+    // 同一对象经框架回调继续冒泡时，保留最先收集的诊断位置。
+    nuxtApp.hook('vue:error', (error, _instance, info) => frameworkError(error, rendererErrors.vue, info))
+    nuxtApp.hook('app:error', error => frameworkError(error, rendererErrors.app))
+    nuxtApp.vueApp.onUnmount(collectWindowErrors(log, seen))
+    return { provide: { log } }
+  },
+})
