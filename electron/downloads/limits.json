@@ -1,0 +1,9 @@
+{
+  "ranges": {
+    "activeTasks": { "min": 1, "max": 64, "default": 3 },
+    "connections": { "min": 1, "max": 64, "default": 8 },
+    "perFile": { "min": 1, "max": 8, "default": 4 },
+    "networkTimeoutSeconds": { "min": 1, "max": 120, "default": 12 }
+  },
+  "globalBytesPerSecond": { "max": "18446744073709551615", "default": "0" }
+}
