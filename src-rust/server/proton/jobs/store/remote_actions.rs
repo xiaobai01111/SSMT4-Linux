@@ -1,0 +1,75 @@
+//! 只有活动远程任务有控制入口，重启后的发布以同一下载任务号的磁盘收据为准。
+
+use super::{Store, remote_mod::Saved};
+use crate::{
+    UiIssue,
+    server::{
+        migoto::remote_mods,
+        proton::jobs::{Control, DownloadJob, remote_mod::frame},
+    },
+};
+use std::io;
+
+impl Store {
+    pub(in super::super) fn control_remote(&mut self, id: i64, command: Control) -> io::Result<Option<DownloadJob>> {
+        let Some(mut job) = self.remote_job(id)? else { return Ok(None) };
+        require_remote_control(command, &job.phase)?;
+        // 重复取消只返回现有快照，不重复提交意图或覆盖最后一次字节采样。
+        match command.transition(&job.phase, false)? {
+            Some("cancelled") => return self.settle_remote(id, ("cancelled", None)).map(Some),
+            Some("cancelling") => {
+                self.mark_remote_cancelling(id)?;
+                job.phase = "cancelling".into();
+            }
+            _ => (),
+        }
+        Ok(Some(job.snapshot(&self.remote)))
+    }
+
+    fn mark_remote_cancelling(&mut self, id: i64) -> io::Result<()> {
+        // 先确保控制意图和最后采样落盘，传输回调随后观察内存停止位。
+        let phase = frame("cancelling", self.remote.progress.as_ref().filter(|p| p.id == id));
+        self.remote_phase(id, phase)?;
+        if let Some(progress) = self.remote.progress.as_mut().filter(|p| p.id == id) {
+            progress.cancelled = true;
+        }
+        Ok(())
+    }
+
+    pub(in super::super) fn recover_remote_mods(&mut self, interrupted: &str) -> io::Result<()> {
+        // 授权不可重放，恢复只负责写终态，不重新下载或修改原游戏目录。
+        while let Some(job) = self.next_remote(false)? {
+            self.settle_remote(job.id, recovered_phase(&job, interrupted))?;
+        }
+        Ok(())
+    }
+}
+
+fn require_remote_control(command: Control, phase: &str) -> io::Result<()> {
+    // 发布屏障沿用公共的“安装已开始”错误；其余阶段不承诺暂停续传。
+    if matches!(command, Control::Cancel) || phase == "publishing" {
+        return Ok(());
+    }
+    Err(io::Error::other(UiIssue::new("DOWNLOAD_INVALID_PHASE", "远程 Mod 下载不支持暂停或继续。")))
+}
+
+// 未进入发布屏障的任务无权认领磁盘上的任何旧版本。
+fn recovered_phase<'a>(job: &Saved, interrupted: &'a str) -> (&'static str, Option<&'a str>) {
+    match job.phase.as_str() {
+        "cancelling" => ("cancelled", None),
+        "publishing" if published(job) => ("complete", None),
+        _ => ("failed", Some(interrupted)),
+    }
+}
+
+fn published(job: &Saved) -> bool {
+    // 仅查询原安装代次。旧包也可能使用相同附件键，必须再核对本次下载号。
+    match remote_mods::published(job.request.provider_download(job.id, None)) {
+        Ok(published) => published,
+        Err(error) => {
+            // 文件系统故障不能冒充成功；保留诊断，以区别于收据确实缺失。
+            crate::logging::business::recovery("remote_mod", Some(job.id), &error.to_string());
+            false
+        }
+    }
+}

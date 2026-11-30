@@ -1,0 +1,121 @@
+//! 类别锁固定在最终发布根；小写旧库仅在迁移真实安装时打开，永不新建。
+
+use super::{kind::Kind, layout, library::Library};
+use crate::server::filesystem::{UserDirs, open_child, open_existing};
+use rustix::{
+    fs::{AtFlags, unlinkat},
+    io::Errno,
+};
+use std::{
+    fs::{File, TryLockError},
+    io,
+    path::{Path, PathBuf},
+};
+
+fn lock(directory: &File, kind: Kind) -> io::Result<()> {
+    directory.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, format!("另一个 {} 操作正在进行", kind.label())),
+        TryLockError::Error(error) => error,
+    })
+}
+
+// 绝对路径可能被上层改名或链接换绑；持有的 FD 单独不能证明仍指向活动库。
+fn attached(path: &Path, held: &File) -> io::Result<()> {
+    if layout::identity(&open_existing(path)?)? != layout::identity(held)? {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "操作期间组件库根目录已被替换"));
+    }
+    Ok(())
+}
+
+// 清理只借用原类别锁。
+// Library::lock 会重放安装意图并创建目录，不适用于复核。
+pub(super) struct CacheLease {
+    path: PathBuf,
+    directory: File,
+}
+
+impl CacheLease {
+    pub(super) fn acquire(cache: &Path, kind: Kind) -> io::Result<Self> {
+        let data = cache.parent().ok_or_else(|| io::Error::other("缓存缺少数据根"))?;
+        let directory = layout::root_dir(&open_existing(data)?, kind.label())?;
+        lock(&directory, kind)?;
+        let held = Self { path: data.join(kind.label()), directory };
+        held.attached()?;
+        Ok(held)
+    }
+
+    pub(super) fn attached(&self) -> io::Result<()> {
+        attached(&self.path, &self.directory)
+    }
+}
+
+/// parent 钉住顶层目录；即使旧根随后变空，也不能按一个重新解析的父路径执行清理。
+pub(super) struct Legacy {
+    pub(super) path: PathBuf,
+    pub(super) directory: File,
+    parent: File,
+    kind: Kind,
+}
+
+impl Legacy {
+    fn lock_existing(library: &Library, parent: File, mut path: PathBuf) -> io::Result<Option<Self>> {
+        let kind = library.kind;
+        // 仅 ENOENT 代表全新布局；不可读目录、链接和大小写别名不能当作空旧根。
+        let directory = match layout::root_dir(&parent, kind.directory()) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            found => found?,
+        };
+        // 若旧名称实际是发布根或新根的别名，不能再取第二把锁，更不能在释放时 rmdir。
+        layout::distinct(&directory, &library.published_root)?;
+        lock(&directory, kind)?;
+        path.push(kind.directory());
+        Ok(Some(Self { path, directory, parent, kind }))
+    }
+
+    fn prune(&self) -> io::Result<()> {
+        attached(&self.path, &self.directory)?;
+        // rmdir 由内核原子检查是否为空；暂停正文、未识别的缓存和手工安装一律不动。
+        match unlinkat(&self.parent, self.kind.directory(), AtFlags::REMOVEDIR) {
+            Ok(()) => self.parent.sync_all(),
+            Err(Errno::NOTEMPTY | Errno::EXIST | Errno::BUSY) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+impl Drop for Legacy {
+    fn drop(&mut self) {
+        // 清理不是发布的提交点。同步失败不改变下载结果，下次取得锁时仍可再试。
+        if let Err(error) = self.prune() {
+            crate::logging::business::recovery(self.kind.directory(), None, &format!("整理旧工作目录失败：{error}"));
+        }
+    }
+}
+
+impl Library {
+    pub(super) fn lock(kind: Kind) -> io::Result<Self> {
+        let dirs = UserDirs::current()?;
+        let data = dirs.open_data_dir()?;
+        let published_root = open_child(&data, Path::new(kind.label()))?;
+        data.sync_all()?;
+        lock(&published_root, kind)?;
+        let root = dirs.data_dir();
+        let mut library = Self { published_path: root.join(kind.label()), published_root, kind, legacy: None };
+        // 已存在的旧库也需持锁再迁移；下载缓存不参与类别间互斥。
+        library.legacy = Legacy::lock_existing(&library, data, root)?;
+        library.roots_attached()?;
+        // 事务可能已提交、意图文件却没来得及解绑；
+        // 仅在拿到类别锁后清理已结清的发布。
+        super::registry::settle(kind)?;
+        Ok(library)
+    }
+
+    // 提交前需要重新核对发布根和缓存根的活动名字。
+    pub(super) fn roots_attached(&self) -> io::Result<()> {
+        attached(&self.published_path, &self.published_root)?;
+        if let Some(old) = &self.legacy {
+            attached(&old.path, &old.directory)?;
+        }
+        Ok(())
+    }
+}
