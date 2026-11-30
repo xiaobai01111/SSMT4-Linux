@@ -1,0 +1,104 @@
+[package]
+name = "ssmt4-linux"
+version = "0.0.0"
+edition = "2024"
+build = "src-rust/build.rs"
+publish = false
+
+[lib]
+path = "src-rust/lib.rs"
+
+[[bin]]
+name = "ssmt4-linux"
+path = "src-rust/main.rs"
+
+[[test]]
+name = "database_startup"
+path = "src-rust/tests/database.rs"
+
+[[test]]
+name = "system_dependencies"
+path = "src-rust/tests/system_dependencies.rs"
+
+[[test]]
+name = "user_paths"
+path = "src-rust/tests/user_paths.rs"
+
+[[test]]
+name = "download_host"
+path = "src-rust/tests/download_host.rs"
+
+[[test]]
+name = "logging"
+path = "src-rust/tests/logging/mod.rs"
+
+[[test]]
+name = "release_metadata"
+path = "src-rust/build/release/mod.rs"
+
+[[test]]
+name = "database_catalog"
+path = "src-rust/build/database_migrations.rs"
+
+[build-dependencies]
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+
+[dependencies]
+anyhow = "1"
+crossbeam-channel = "0.5"
+log = { version = "0.4", features = ["std", "kv_serde"] }
+log4rs = { version = "1.4", default-features = false }
+uuid = { version = "1", features = ["v4", "serde"] }
+libc = "0.2"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["raw_value"] }
+zip = { version = "=8.6.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"] }
+libloading = "0.9.1"
+khronos-egl = { version = "6", features = ["dynamic"] }
+wayland-client = { version = "0.31.15", features = ["system", "dlopen"] }
+wayland-egl = "0.32.11"
+x11-dl = "2.21"
+rustix = { version = "1.1", features = ["event", "fs", "net", "process", "system", "thread"] }
+refinery-core = { version = "0.10.1", default-features = false }
+rusqlite = { version = "0.43.0", default-features = false, features = ["bundled", "hooks", "backup", "blob"] }
+time = { version = "0.3", features = ["parsing", "formatting"] }
+tempfile = "3"
+ureq = { version = "=3.4.2", default-features = false, features = ["rustls"] }
+url = "2.5"
+thiserror = "2"
+toml = "1"
+httpdate = "1.0.3"
+sha2 = "0.11"
+md5 = { package = "md-5", version = "0.11" }
+unicode-normalization = "0.1"
+prost = "0.14"
+zstd = { version = "0.13", default-features = false }
+unicode-casefold = "0.2"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+signal-hook = { version = "0.4.5", default-features = false }
+semver = "1"
+
+[[test]]
+name = "storage_locations"
+path = "src-rust/tests/storage_locations.rs"
+
+[[test]]
+name = "proton"
+path = "src-rust/tests/proton.rs"
+
+[[test]]
+name = "resource_updater"
+path = "src-rust/tests/resource_updater.rs"
+
+[[test]]
+name = "game_install"
+path = "src-rust/tests/game_install.rs"
+
+[[test]]
+name = "metadata_recovery"
+path = "src-rust/tests/metadata_recovery.rs"

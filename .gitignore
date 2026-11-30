@@ -1,0 +1,42 @@
+# 前端依赖、缓存和构建输出；dist 也可能是符号链接。
+node_modules/
+/.nuxt/
+/.nitro/
+/.output/
+/.data/
+.cache/
+/dist
+/.agents/dist
+
+# Rust 和 Linux 安装包的构建输出。不要忽略 src-rust/build/。
+/target/
+/build/
+/electron/build/
+
+# 仅本地使用的文档、外部项目和资源副本；源码中的同名目录仍可跟踪。
+docs/
+!/docs/
+/docs/*
+!/docs/database-migrations.md
+/resource/
+/Github/
+/Windows/
+/3DMigoto-DX12
+/.agents/skills/daisyui/
+.SSMT4-Linux/
+/.ssmt4-linux-locations/
+/.ssmt4-backup-*-*
+
+# 运行日志
+logs/
+*.log
+
+# 编辑器和系统文件
+.DS_Store
+.fleet/
+.idea/
+
+# 本机环境配置；保留可发布的示例。
+.env
+.env.*
+!.env.example

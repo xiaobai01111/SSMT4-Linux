@@ -1,0 +1,6 @@
+allowBuilds:
+  esbuild: true
+
+overrides:
+  # archiver 8 仍依赖 readdir-glob 3；只替换该链上的受影响版本。
+  'readdir-glob@3.0.0>minimatch': 11.0.9

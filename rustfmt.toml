@@ -1,0 +1,3 @@
+# 保留能在一行完整读出的 Rust 调用，长表达式仍由 rustfmt 换行。
+max_width = 140
+use_small_heuristics = "Max"

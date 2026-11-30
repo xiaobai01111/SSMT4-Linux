@@ -1,0 +1,49 @@
+{
+  "name": "ssmt4-linux",
+  "type": "module",
+  "main": "electron/main.mjs",
+  "desktopName": "ssmt4-linux.desktop",
+  "private": true,
+  "packageManager": "pnpm@12.21.0",
+  "scripts": {
+    "build": "nuxt build",
+    "build:linux": "bash scripts/linux/build.sh",
+    "check:backend": "node scripts/check-backend.mjs",
+    "check:frontend": "node scripts/check-frontend.mjs",
+    "check:i18n": "node --test electron/tests/i18n.test.mjs",
+    "dev": "cargo run --quiet -- dev",
+    "devtools:auth": "sh scripts/devtools-auth.sh",
+    "desktop:install": "cargo build --locked --release --target-dir target && node scripts/install-desktop.mjs",
+    "format:frontend": "pnpm run lint:frontend --fix --fix-type layout",
+    "generate": "nuxt generate",
+    "lint:frontend": "eslint src electron scripts locales tests '*.{ts,mts,mjs}'",
+    "preview": "nuxt preview",
+    "type-check": "nuxt typecheck",
+    "postinstall": "nuxt prepare"
+  },
+  "dependencies": {
+    "@pinia/nuxt": "^1.0.3",
+    "element-plus": "^2.14.8",
+    "nuxt": "^4.6.4",
+    "pinia": "^4.1.0",
+    "vue": "^3.5.45",
+    "vue-router": "^5.4.0"
+  },
+  "devDependencies": {
+    "@stylistic/eslint-plugin": "^5.0.0",
+    "@types/node": "^26.6.6",
+    "@typescript-eslint/parser": "^8.74.0",
+    "@vitejs/plugin-vue": "6.0.11",
+    "@vitest/coverage-v8": "5.1.2",
+    "daisyui": "^5.8.1",
+    "eslint": "^9.39.4",
+    "eslint-plugin-vue": "^10.12.1",
+    "fake-indexeddb": "6.2.8",
+    "happy-dom": "^21.0.4",
+    "typescript": "^6.0.3",
+    "vite": "8.3.8",
+    "vitest": "5.1.2",
+    "vue-eslint-parser": "^10.3.0",
+    "vue-tsc": "^3.3.14"
+  }
+}
