@@ -1,0 +1,141 @@
+import { BrowserSaveUnprotected, writeDraftStorage } from '@/browser-storage'
+import { handledFailure } from '@/diagnostics'
+import type { GameResource } from '@/desktop'
+import { showNotification } from '@/feedback'
+import { parseProfile, profileDefaults, profileFilename, profileKey, readDesktopProfile, readProfile, type GameProfile } from '@/game-settings/profile'
+
+export function useGameProfile(game: GameResource | undefined, showReceipt: (text: string, type?: 'info' | 'success') => void) {
+  const defaults = () => profileDefaults(game?.id ?? '', game?.name ?? '')
+  const key = profileKey(game?.id)
+  const id = game?.id
+  const bridge = import.meta.client && id ? window.ssmt4Desktop?.gameProfiles : undefined
+  const t = useUiText()
+  const draft = ref(defaults())
+  // 已保存基线以文本固定，不随异步请求期间的编辑一同更新。
+  const saved = ref<string | null>(null)
+  const { publish } = useSavedGameInfo()
+  // 比较规范化后的内容而不是对象引用：手动改回原值也应恢复「已同步」。
+  const readNotice = ref<{ tone: 'error' | 'info', text: string }>()
+  function notifyFailure(action: 'profile_save' | 'profile_import' | 'profile_copy', cause: unknown, notice: string) {
+    showNotification('error', game?.name || t('game.settings.title'), t(handledFailure(action, cause, { notice, gameId: id })))
+  }
+  const loading = ref(false), saving = ref(false), loadFailed = ref(false)
+  const serialized = computed(() => JSON.stringify(draft.value))
+  const synchronized = computed(() => serialized.value === saved.value)
+
+  function readLocal(asDraft = false) {
+    // 旧配置可能含从未执行过的脚本。重新保存后才可作为启动输入。
+    try {
+      draft.value = readProfile(key, defaults())
+      if (asDraft && !synchronized.value) readNotice.value = { tone: 'info', text: 'game.profile.legacyLoaded' }
+      else {
+        saved.value = serialized.value
+        readNotice.value = undefined
+      }
+    } catch (cause) {
+      readNotice.value = { tone: 'error', text: handledFailure('profile_read', cause, { notice: 'game.profile.localReadFailed', gameId: id }) }
+    }
+  }
+
+  async function load() {
+    if (loading.value) return
+    // 首次读取之前使用默认快照，旧版草稿中的修改可以正确标记为未保存。
+    saved.value = serialized.value
+    if (!bridge || !id) return readLocal()
+    loading.value = true
+    try {
+      const profile = await readDesktopProfile(id, defaults())
+      loadFailed.value = false
+      if (profile === null) return readLocal(true)
+      draft.value = profile
+      saved.value = serialized.value
+      readNotice.value = undefined
+    } catch (cause) {
+      // 读取失败期间关闭编辑和保存，避免用默认值覆盖未读出的配置。
+      loadFailed.value = true
+      readNotice.value = { tone: 'error', text: handledFailure('profile_read', cause, { notice: 'game.profile.desktopReadFailed', gameId: id }) }
+    } finally { loading.value = false }
+  }
+
+  async function store(payload: string) {
+    // 已登记游戏写入应用的活动配置目录，未选游戏及网页预览使用原有本地键。
+    if (bridge && id) {
+      const reply = await bridge.save(id, payload)
+      if (reply && 'error' in reply) return reply
+      return 'protected' as const
+    }
+    try {
+      await writeDraftStorage(key, payload)
+      return 'protected' as const
+    } catch (cause) {
+      if (!(cause instanceof BrowserSaveUnprotected)) throw cause
+      // 源已提交时不要重试，也不能把未受保护误报为普通保存成功。
+      return 'unprotected' as const
+    }
+  }
+
+  function acceptSaved(payload: string, info: GameProfile['info'], protectedSave: boolean) {
+    saved.value = payload
+    if (game) publish(game, info)
+    readNotice.value = undefined
+    if (protectedSave) showReceipt('game.profile.saved')
+    else showNotification('warning', game?.name || t('game.settings.title'), t('dataRecovery.browserSaveUnprotected'))
+  }
+
+  async function save() {
+    if (saving.value || loading.value || loadFailed.value) return
+    // 在请求前同时冻结提交值与展示信息，不能提前发布正在编辑的新草稿。
+    const payload = serialized.value
+    const info = { ...draft.value.info }
+    saving.value = true
+    try {
+      const reply = await store(payload)
+      if (typeof reply !== 'string') return notifyFailure('profile_save', reply, reply.error)
+      acceptSaved(payload, info, reply !== 'unprotected')
+    } catch (cause) {
+      notifyFailure('profile_save', cause, bridge ? 'game.profile.desktopSaveFailed' : 'game.profile.localSaveFailed')
+    } finally { saving.value = false }
+  }
+
+  function reset(section?: keyof GameProfile) {
+    const fresh = defaults()
+    // 只替换指定分组，保持其他组的未保存编辑。重置不更新已保存快照。
+    draft.value = section ? { ...draft.value, [section]: fresh[section] } : fresh
+    readNotice.value = undefined
+    showReceipt('game.profile.reset', 'info')
+  }
+
+  async function importFile(file: File) {
+    try {
+      // 完整解析后才整体替换；格式错误不能留下半份新配置。
+      draft.value = parseProfile(await file.text(), defaults())
+      readNotice.value = undefined
+      showReceipt('game.profile.imported', 'info')
+    } catch (cause) {
+      notifyFailure('profile_import', cause, 'game.profile.importFailed')
+    }
+  }
+
+  // 导出和复制共享当前草稿，包含未保存的路径与环境变量，不会打包媒体文件。
+  const json = computed(() => JSON.stringify(draft.value, null, 2))
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(json.value)
+      showReceipt('game.profile.copied')
+    } catch (cause) {
+      notifyFailure('profile_copy', cause, 'game.profile.copyFailed')
+    }
+  }
+
+  function download() {
+    const url = URL.createObjectURL(new Blob([json.value], { type: 'application/json' }))
+    const link = document.createElement('a')
+    link.href = url
+    link.download = profileFilename(draft.value.info.configName)
+    link.click()
+    // 浏览器在点击后才接管下载，不能在点击前释放对象地址。
+    setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+  void load()
+  return { draft, synchronized, readNotice, loading, saving, loadFailed, load, save, reset, importFile, copy, download }
+}

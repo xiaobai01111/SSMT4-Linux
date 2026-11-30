@@ -1,0 +1,248 @@
+//! 应用端只从可信载荷取摘要；原路径由当前布局和已核验的目录描述符导出。
+//! 外置原件的发布可独立恢复，业务登记则只能由调用者在同一事务内写入。
+//! 缺少卷、目录身份或摘要的任何一项都保留现场，不试探性写入再回滚。
+use super::{
+    Blob, Record, cache_parent, check_original, completion, deploy, invalid, manifest, metadata, storage, uninstall, verify_bytes,
+};
+use crate::server::{
+    database::first_column, download::object_identity, filesystem::descriptor, game_install::registry::Installed, metadata::Item,
+};
+use rusqlite::{Connection, params};
+use serde::Deserialize;
+use std::{
+    fs::File,
+    io::{self, Read},
+    path::Path,
+};
+
+impl Record {
+    fn from_item(item: &Item) -> io::Result<Self> {
+        let record = Self::deserialize(&item.value)?;
+        if !record.matches_key(&item.key) || !record.valid_format() || !record.valid_digests() {
+            return Err(invalid("游戏恢复凭据格式或任务身份无效"));
+        }
+        // 即使未用于拼接恢复路径，登记中的相对入口仍须符合当前清单约束。
+        manifest::validate_path(&record.receipt.entry)?;
+        record.launcher.as_deref().map(manifest::validate_path).transpose()?;
+        Ok(record)
+    }
+
+    fn matches_key(&self, key: &str) -> bool {
+        let row = &self.receipt;
+        row.job_id > 0 && manifest::valid_id(&row.game_id) && key == super::key(&row.game_id, row.job_id)
+    }
+
+    fn valid_format(&self) -> bool {
+        // 外置原件和父目录身份同生同灭；不能用当前的目录为旧内容补造绑定。
+        self.format_version == 1
+            && self.binding.len() == 64
+            && (!self.external_index || self.integrity.is_some())
+            && (self.external_plan || self.external_index) == self.cache.is_some()
+    }
+
+    fn valid_digests(&self) -> bool {
+        self.plan.digest == self.receipt.plan_sha256
+            && manifest::hex(&self.plan.digest, 64)
+            && self.integrity.as_ref().is_none_or(|blob| manifest::hex(&blob.digest, 64))
+    }
+
+    fn check_disk(&self, data: &Path) -> io::Result<Option<File>> {
+        let (root, binding, marker) = uninstall::recovery_binding(data, &self.receipt)?;
+        if binding.as_slice() != self.binding || marker != self.marker {
+            return Err(invalid("游戏任务根、本体或收据已被替换，未重新登记"));
+        }
+        self.cache.map(|expected| verified_parent(&root, expected)).transpose()
+    }
+
+    // 预检、断点探测和实际应用采用同一套格式与身份约束。
+    fn preflight(&self, data: &Path) -> io::Result<Option<File>> {
+        let cache = self.check_disk(data)?;
+        // 恢复库重新验证对象摘要；随后仍须按当前安装语义解析内容。
+        for (blob, external, leaf) in self.blobs() {
+            let mut file = metadata::open_blob(&blob.digest)?;
+            check_original(&mut file, (leaf, &blob.digest), (&self.receipt, None))?;
+            check_destination(cache.as_ref(), (external, leaf, &blob.digest), &file)?;
+        }
+        Ok(cache)
+    }
+}
+
+fn verified_parent(root: &File, expected: [u64; 4]) -> io::Result<File> {
+    let dir = cache_parent(root)?;
+    if metadata::installs::disk_identity(&dir)? != expected {
+        return Err(invalid("外置校验原件的父目录不是原对象，未重新登记"));
+    }
+    Ok(dir)
+}
+
+fn external(cache: &File, leaf: &str, digest: &str) -> io::Result<bool> {
+    match deploy::regular(cache, Path::new(leaf)) {
+        Ok(mut file) => verify_bytes(&mut file, digest).map(|()| true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn check_destination(cache: Option<&File>, (is_external, leaf, digest): (bool, &str, &str), file: &File) -> io::Result<()> {
+    // 只补丢失的原件；同名文件已经存在但摘要不符就停止。
+    if is_external {
+        return external(cache.ok_or_else(|| invalid("缺少原校验父目录"))?, leaf, digest).map(drop);
+    }
+    if storage::length(file)? > storage::INLINE {
+        return Err(invalid("恢复原件大于当前内联上限"));
+    }
+    Ok(())
+}
+
+pub(crate) fn preflight(data: &Path, item: &Item) -> io::Result<()> {
+    Record::from_item(item)?.preflight(data).map(drop)
+}
+
+pub(crate) fn resumable(data: &Path, item: &Item) -> io::Result<bool> {
+    // 至少一份原外置文件已出现才视为可能中断；其它原件已在预检中核对。
+    let record = Record::from_item(item)?;
+    let Some(cache) = record.preflight(data)? else {
+        return Ok(false);
+    };
+    for (blob, is_external, leaf) in record.blobs() {
+        if is_external && external(&cache, leaf, &blob.digest)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+// 拿到原目录描述符后才写私有暂存文件；每次发布前回查身份，且绝不覆盖。
+pub(crate) fn publish(data: &Path, item: &Item) -> io::Result<()> {
+    let record = Record::from_item(item)?;
+    let Some(cache) = record.preflight(data)? else { return Ok(()) };
+    for (blob, is_external, leaf) in record.blobs() {
+        if is_external {
+            publish_original(&record, (data, &cache), (leaf, &blob.digest))?;
+        }
+    }
+    Ok(())
+}
+
+fn publish_original(record: &Record, (data, cache): (&Path, &File), (leaf, digest): (&str, &str)) -> io::Result<()> {
+    if external(cache, leaf, digest)? {
+        // 同一摘要已落盘是已完成的外置发布，不重复复制。
+        return Ok(());
+    }
+    let source = metadata::open_blob(digest)?;
+    let mut temp = tempfile::NamedTempFile::new_in(descriptor(cache))?;
+    storage::checked_copy((&source, digest), storage::length(&source)?, temp.as_file_mut())?;
+    temp.as_file().sync_all()?;
+    // 即使原目录还可经描述符访问，路径已解绑也必须拒绝发布。
+    record.check_disk(data)?;
+    // 同名文件若在预检后出现，不覆盖它，也不认领这次发布。
+    temp.persist_noclobber(descriptor(cache).join(leaf)).map_err(|error| error.error)?;
+    cache.sync_all()
+}
+
+fn inline(blob: &Blob, external: bool) -> io::Result<Option<Vec<u8>>> {
+    if external {
+        return Ok(None);
+    }
+    // 外置内容只恢复路径登记；内联内容才送往 SQLite。
+    let file = metadata::open_blob(&blob.digest)?;
+    let mut bytes = Vec::with_capacity(storage::length(&file)? as usize);
+    // 读入上限多一个字节，能区分恰好到边界与源在读取中增大。
+    file.take(storage::INLINE + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > storage::INLINE {
+        return Err(invalid("内联安装原件超出限额"));
+    }
+    Ok(Some(bytes))
+}
+
+// 只恢复已核验登记；不写历史、任务阶段、缓存清理权或卸载意图。
+pub(crate) fn restore(data: &Path, db: &Connection, item: &Item) -> io::Result<()> {
+    let record = Record::from_item(item)?;
+    let cache = record.preflight(data)?;
+    guard_tasks(db, &record.receipt)?;
+    save_registration(db, &record)?;
+    save_originals(db, &record, cache.as_ref())?;
+    // 已有成功历史不用重放；缺历史仅补已核实的最小完成关联。
+    if !completion(db, &record.receipt)? {
+        let proof = "INSERT INTO game_installation_proofs(job_id) VALUES (?1)";
+        let inserted = db.execute(proof, [record.receipt.job_id]).map_err(io::Error::other)?;
+        if inserted != 1 {
+            return Err(invalid("恢复发布证明未提交"));
+        }
+    }
+    Ok(())
+}
+
+fn guard_tasks(db: &Connection, row: &Installed) -> io::Result<()> {
+    // 同一个业务 ID 或任务编号有未结工作时，都不能插入另一个归属关系。
+    let active: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM game_tasks WHERE (job_id=?1 OR json_extract(record,'$.game_id')=?2)
+            AND json_extract(record,'$.phase') NOT IN ('complete','cancelled','failed'))
+        OR EXISTS(SELECT 1 FROM install_history WHERE job_id=?1 AND NOT(kind='game' AND phase='complete' AND release_id=?2))
+        OR EXISTS(SELECT 1 FROM game_removals r JOIN game_installations i USING(job_id) WHERE r.job_id=?1 OR i.game_id=?2)",
+            params![row.job_id, row.game_id],
+            first_column,
+        )
+        .map_err(io::Error::other)?;
+    if active {
+        return Err(invalid("游戏存在未结操作或任务号冲突，未重新登记"));
+    }
+    Ok(())
+}
+
+fn save_registration(db: &Connection, record: &Record) -> io::Result<()> {
+    let row = &record.receipt;
+    let integrity = record.integrity.as_ref().map(|r| r.digest.as_str());
+    // 复写仅限原代次；保留约束在 UPSERT 内，不能用前置读替代。
+    let sql = "INSERT INTO game_installations(game_id,job_id,folder,channel,quality,version,entry,plan_sha256,integrity_sha256,body_id,required_launcher)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+        ON CONFLICT (game_id) DO UPDATE SET folder=excluded.folder,channel=excluded.channel,quality=excluded.quality,
+            version=excluded.version,entry=excluded.entry,plan_sha256=excluded.plan_sha256,
+            integrity_sha256=excluded.integrity_sha256,required_launcher=excluded.required_launcher,
+            body_id=excluded.body_id,migrated_body_id=NULL
+        WHERE job_id=excluded.job_id";
+    // 未登记的行可插入；存在同名但不同安装任务时保持现状。
+    let values = params![
+        row.game_id,
+        row.job_id,
+        row.folder,
+        row.channel,
+        row.quality,
+        row.version,
+        row.entry,
+        row.plan_sha256,
+        integrity,
+        record.binding,
+        record.launcher
+    ];
+    let changed = db.execute(sql, values).map_err(io::Error::other)?;
+    if changed != 1 {
+        return Err(invalid("已有其他安装代次，未重新登记"));
+    }
+    Ok(())
+}
+
+fn save_originals(db: &Connection, record: &Record, cache: Option<&File>) -> io::Result<()> {
+    let row = &record.receipt;
+    let integrity = record.integrity.as_ref().map(|r| r.digest.as_str());
+    let plan_bytes = inline(&record.plan, record.external_plan)?;
+    let index_bytes = record.integrity.as_ref().map(|b| inline(b, record.external_index)).transpose()?.flatten();
+    let cache_id = cache.map(object_identity).transpose()?;
+    // 数据库内仅使用固定叶名，且绝不接管正在暂存的原件。
+    let changed = db.execute(
+        "INSERT INTO game_installed_metadata(job_id,plan_sha256,plan_bytes,plan_path,integrity_sha256,integrity_bytes,integrity_path,cache_id)
+         VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+         ON CONFLICT(job_id) DO UPDATE SET plan_sha256=excluded.plan_sha256, integrity_sha256=excluded.integrity_sha256,
+            plan_bytes=excluded.plan_bytes, plan_path=excluded.plan_path, integrity_bytes=excluded.integrity_bytes,
+            integrity_path=excluded.integrity_path, cache_id=excluded.cache_id
+         WHERE stage_name IS NULL",
+        params![row.job_id, row.plan_sha256, plan_bytes, record.external_plan.then_some("cache/plan.json"), integrity, index_bytes,
+            record.external_index.then_some("cache/integrity.jsonl"), cache_id],
+    // 停止于受保护的暂存记录，不能把条件写入零行解释为幂等成功。
+    ).map_err(io::Error::other)?;
+    if changed != 1 {
+        return Err(invalid("原件登记存在未结操作或由其他任务证明，未重新登记"));
+    }
+    Ok(())
+}

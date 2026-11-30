@@ -1,0 +1,52 @@
+{
+  "mode": "proton",
+  "steamAppId": "",
+  "installDxvk": false,
+  "installVkd3d": false,
+  "proton": {
+    "version": "default",
+    "directory": "",
+    "windows": "10",
+    "language": "system",
+    "dllOverrides": "",
+    "log": false,
+    "wineDebug": "",
+    "registryFile": "",
+    "esync": true,
+    "fsync": true,
+    "gameMode": false,
+    "mangoHud": false,
+    "pressureVessel": true,
+    "disableD3d12": false,
+    "gstreamer": true,
+    "disableSteamOverlay": false,
+    "gamescopeResolution": "",
+    "gamescopeRefresh": 0,
+    "gamescopeFullscreen": false
+  },
+  "dxvk": {
+    "version": "auto",
+    "hud": "",
+    "maxFps": 0,
+    "configFile": "",
+    "gpuFilter": "",
+    "disableGpuFilter": false,
+    "vsync": "game",
+    "async": false,
+    "gplAsyncCache": false,
+    "shaderCache": true,
+    "stateCache": true,
+    "nvapi": false,
+    "dlss": false,
+    "hdr": false
+  },
+  "vkd3d": {
+    "version": "auto",
+    "config": "",
+    "debug": "off",
+    "shaderCache": true,
+    "dxr": "auto",
+    "featureLevel": "auto",
+    "forceDx12": false
+  }
+}
