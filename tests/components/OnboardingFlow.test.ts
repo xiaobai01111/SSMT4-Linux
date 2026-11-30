@@ -1,0 +1,117 @@
+import { expect, test, vi } from 'vitest'
+import { nextTick } from 'vue'
+import App from '@/App.vue'
+import type { IpcFailure, OnboardingSnapshot } from '@/desktop'
+import { defaults } from '@/preferences'
+import { mountSurface } from './support/mount'
+
+// 迁移目的地不等于生效位置，报告必须同时保留路径和待办。
+const version = '2.3.4'
+const data = '/work/.SSMT4-Linux'
+const resource = '/work/resource'
+const original = { data, config: `${data}/config`, logs: `${data}/logs` }
+const target = '/other/launcher'
+// 修改写盘开关后，其余日志留存字段必须原样交给宿主。
+const logPolicy = {
+  enabled: true, compress: false, maxFileMiB: 20, maxFileAgeSeconds: 0,
+  maxSessionMiB: 0, maxTotalMiB: 512, maxFiles: 0, maxDays: 0,
+}
+
+function makeDesktop() {
+  // 第一次返回未完成态，第二次等待提交；两种期间都不能解锁路由。
+  const startupReport = Promise.withResolvers<OnboardingSnapshot | IpcFailure>()
+  const completeOnboarding = vi.fn().mockResolvedValueOnce({ status: 'started', version }).mockReturnValueOnce(startupReport.promise)
+  const state = { active: original, next: original, pending: false, overrides: { data: null, config: null }, error: null }
+  const storage = vi.fn().mockResolvedValueOnce({ state }).mockResolvedValueOnce({ state: {
+    ...state, pending: true, next: { ...original, data: target, config: `${target}/config` }, overrides: { ...state.overrides, data: target },
+  } })
+  const dependencies = Promise.withResolvers<{ umu: string }>()
+  const desktop = {
+    onboarding: async () => ({ status: 'started', version }), completeOnboarding, storage,
+    // 主机信息失败不会把可核验的单项依赖变成缺失。
+    systemInfo: async () => null, systemDependencies: vi.fn().mockReturnValueOnce(dependencies.promise).mockResolvedValue({ umu: 'unavailable' }),
+    resourceCheck: vi.fn().mockResolvedValue({ directory: resource, sources: [{ id: 'worktree', name: '本地资源工作树' }], preview: null }),
+    proton: { local: async () => ({ value: { versions: [], directory: `${data}/Proton`, warnings: [] } }), remote: vi.fn() },
+    versionCheck: vi.fn().mockResolvedValue({ report: { worktree: true, sources: [{ release: { status: 'current' } }] } }),
+    downloads: { list: vi.fn().mockResolvedValue({ value: { items: [], nextCursor: null, historyRevision: '1' } }) },
+  }
+  return { desktop, dependencies, startupReport }
+}
+
+async function reachEnvironment(root: HTMLElement, advance: () => Promise<void>) {
+  // 通过可见表单确认；未确认时脚注不能推进页码。
+  await advance()
+  for (const input of root.querySelectorAll<HTMLInputElement>('.wizard-page fieldset input[type=checkbox]')) input.click()
+  await advance()
+  root.querySelector<HTMLInputElement>('.wizard-page fieldset input[type=checkbox]')!.click()
+  await advance()
+}
+
+test('完成前保留真实检测和延期结果，保存失败不放行；收到提交回执才加载菜单', async () => {
+  const fixture = makeDesktop()
+  const { desktop, dependencies, startupReport } = fixture
+  const setStoragePolicy = vi.fn(async next => next)
+  const set = vi.fn(async (key, value) => ({ ...defaults, [key]: value }))
+  const { root, router } = await mountSurface(App, {
+    path: '/settings', globals: {
+      ssmt4Desktop: desktop, ssmt4Preferences: { set, read: async () => defaults, previewTitlebarHeight: vi.fn() },
+      ssmt4Diagnostics: { storagePolicy: async () => logPolicy, setStoragePolicy },
+    },
+  })
+  const next = () => root.querySelector<HTMLButtonElement>('.onboarding-actions .btn-primary')!
+  // 读取目录和保存偏好都是异步的，等实际底栏允许前进。
+  const advance = async () => {
+    await nextTick()
+    await vi.waitFor(() => expect(next()?.disabled).toBe(false))
+    next().click()
+    await nextTick()
+  }
+  const button = (label: string) => Array.from(root.querySelectorAll('button')).find(node => node.textContent?.trim() === label)!
+  await reachEnvironment(root, advance)
+  await vi.waitFor(() => expect(next().disabled).toBe(true))
+  // 一路探测尚未有结果时，不应提前展示成功或让用户跳过去。
+  button('开始检测').click()
+  expect(next().disabled).toBe(true)
+  dependencies.resolve({ umu: 'unavailable' })
+  await vi.waitFor(() => expect(root.textContent).toContain('已取得部分结果'))
+
+  await advance()
+  // 配置磁盘后仍应明确显示本次活动目录和下次迁移的区别。
+  await vi.waitFor(() => expect(root.querySelector('#setup-games')?.parentElement?.textContent).toContain(`${data}/Game`))
+  button('更改位置').click()
+  await vi.waitFor(() => expect(root.querySelector('#storage-pending')).not.toBeNull())
+  await advance()
+  await vi.waitFor(() => expect(root.querySelector('#runtime-heading')).not.toBeNull())
+  // 「稍后配置」不应隐含远程检查或默认选择下载。
+  button('稍后配置').click()
+  await advance()
+  await vi.waitFor(() => expect(root.querySelector<HTMLInputElement>('#setup-logs')?.checked).toBe(true))
+  root.querySelector<HTMLInputElement>('#setup-logs')!.click()
+  root.querySelector<HTMLInputElement>('#setup-update')!.click()
+  await advance()
+
+  // 初始化报告包含延期与迁移，而不是统一标为“已就绪”。
+  await vi.waitFor(() => expect(root.querySelector('#setup-report')).not.toBeNull())
+  expect(root.querySelector('.report')?.textContent).toContain(resource)
+  expect(root.querySelector('.report')?.textContent).toContain('稍后配置')
+  expect(root.querySelector('.report + aside')?.textContent).toContain(target)
+  expect(setStoragePolicy).toHaveBeenCalledWith({ ...logPolicy, enabled: false })
+  expect(desktop.proton.remote).not.toHaveBeenCalled()
+  expect(desktop.versionCheck).not.toHaveBeenCalled()
+
+  await advance()
+  await vi.waitFor(() => expect(root.textContent).toContain('未能确认初始化已保存'))
+  await advance()
+  // 延迟提交期间仍可以尝试手输深链，菜单订阅不能先启动。
+  await vi.waitFor(() => expect(next().disabled).toBe(true))
+  await router.push('/library')
+  expect(router.currentRoute.value.fullPath).toBe('/')
+  expect(root.querySelector('nav')).toBeNull()
+  expect(desktop.downloads.list).not.toHaveBeenCalled()
+  startupReport.resolve({ status: 'completed', version })
+  // 启动版本检查只在回执解锁后执行，且不会因此重复提交引导。
+  await vi.waitFor(() => expect(root.querySelector('nav')).not.toBeNull())
+  expect(root.querySelector('.onboarding-dialog')).toBeNull()
+  expect(desktop.versionCheck.mock.calls).toEqual([['check']])
+  expect(desktop.completeOnboarding).toHaveBeenCalledTimes(2)
+})

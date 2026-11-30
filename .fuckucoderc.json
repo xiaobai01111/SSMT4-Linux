@@ -1,0 +1,23 @@
+{
+  "include": ["**/*"],
+  "exclude": [
+    "node_modules/**",
+    ".nuxt/**",
+    ".output/**",
+    ".cache/**",
+    "dist/**",
+    "target/**",
+    "build/**",
+    "public/**"
+  ],
+  "concurrency": 8,
+  "output": {
+    "format": "console",
+    "top": 10,
+    "maxIssues": 5,
+    "showDetails": true
+  },
+  "i18n": {
+    "locale": "zh"
+  }
+}

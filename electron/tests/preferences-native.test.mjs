@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { accessPreferences } from '../desktop/preferences.mjs'
+import { bindGithubToken } from '../desktop/github-token.mjs'
+import { attachDiagnostics } from '../shared/operation.mjs'
+import { helperPath } from '../shared/helper.mjs'
+
+async function nativeFixture(t, body) {
+  // 不修改调用者的真实配置目录。假助手只控制原生回执；Electron 的进程和回执路径仍是产品实现。
+  const root = await mkdtemp(join(tmpdir(), 'ssmt4-preferences-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  // 窗口一旦退出夹具，二进制查找必须回到进入用例前的系统路径。
+  const helper = join(root, 'preferences-helper')
+  const saved = process.env.SSMT4_HOST_BINARY
+  process.env.SSMT4_HOST_BINARY = helper
+  t.after(() => {
+    if (saved === undefined) delete process.env.SSMT4_HOST_BINARY
+    else process.env.SSMT4_HOST_BINARY = saved
+  })
+  // 执行位与实际安装结构一致，测试不绕过 helperPath 的查找。
+  await writeFile(helper, '#!/bin/sh\nset -eu\n' + body, { mode: 0o700 }).catch(cause => {
+    throw new Error('无法创建偏好测试助手', { cause })
+  })
+  return root
+}
+
+test('安装态助手优先使用 Rust 宿主的绝对路径，否则固定使用包内二进制', async t => {
+  const root = await nativeFixture(t, 'exit 0')
+  const saved = process.env.SSMT4_INSTALLED_LAUNCHER
+  process.env.SSMT4_INSTALLED_LAUNCHER = join(root, 'launch')
+  t.after(() => {
+    if (saved === undefined) delete process.env.SSMT4_INSTALLED_LAUNCHER
+    else process.env.SSMT4_INSTALLED_LAUNCHER = saved
+  })
+  assert.equal(helperPath(root), join(root, 'preferences-helper'))
+  // 相对的宿主路径必须忽略，否则改变 cwd 就可能启动其他二进制。
+  process.env.SSMT4_HOST_BINARY = 'relative/ssmt4-linux'
+  assert.equal(helperPath(root), join(root, 'bin/ssmt4-linux'))
+})
+
+const preferenceReply = {
+  theme: 'system', language: 'en', closeToTray: true, confirmExit: false, checkUpdatesOnStart: true,
+  appearance: { showLinks: false, contentOpacity: 31, contentBlur: 7, titlebarHeight: 54 },
+}
+
+test('配置助手必须返回完整且可显示的偏好快照', async t => {
+  const valid = JSON.stringify(preferenceReply)
+  const invalid = JSON.stringify({ ...preferenceReply, appearance: { ...preferenceReply.appearance, titlebarHeight: 81 } })
+  // 原生回执不完整时，不能用默认高度填补后当成保存成功。
+  const root = await nativeFixture(t, `
+    test "$1" = ui-preferences
+    if [ "$#" = 1 ]; then echo '${valid}'; exit 0; fi
+    test "$*" = 'ui-preferences theme light'
+    echo '${invalid}'
+  `)
+  assert.deepEqual(await accessPreferences(root, []), preferenceReply)
+  await assert.rejects(accessPreferences(root, ['theme', 'light']), /配置助手返回了无法显示的界面偏好/)
+})
+
+// 记录是否已经保存，不在磁盘、命令参数或回执里存放测试口令。
+const tokenProgram = `
+  test "$1:$2" = ui-preferences:github-token
+  state="$0.set"
+  case "\${3:-read}" in
+    read) test "$#" = 2; if [ -f "$state" ]; then echo true; else echo false; fi ;;
+    save)
+      test "$#" = 3
+      IFS= read -r token || test -n "$token"
+      # 保存失败时退出码仍为零，以验证回执解析而不是子进程错误。
+      if [ "$token" = 'synthetic-bad-status' ]; then printf 'unexpected:%s\\n' "$token"; exit 0; fi
+      test "$token" = 'synthetic-github-token'
+      touch "$state"
+      echo true ;;
+    clear) test "$#" = 3; rm -f "$state"; echo false ;;
+    *) exit 65 ;;
+  esac
+`
+
+test('令牌仅经标准输入交付，读操作有序且畸形回执不泄露明文', async t => {
+  const root = await nativeFixture(t, tokenProgram)
+  const page = new URL('file:///app/index.html')
+  const handlers = new Map(), logs = []
+  // 当前窗口主帧使用合法文件地址，否则调用只会返回授权拒绝。
+  const contents = { mainFrame: { url: page.href }, ipc: { handle: (name, handler) => handlers.set(name, handler) } }
+  attachDiagnostics(contents, { electron: entry => logs.push(entry) })
+  bindGithubToken(contents, page, { root })
+  const token = handlers.get('ssmt4:github-token')
+  const event = { sender: contents, senderFrame: contents.mainFrame }
+  // 排队后同时等待；先读取旧状态的错误实现会把保存后的状态报告为 false。
+  assert.equal(await token(event), false)
+  assert.deepEqual(await Promise.all([token(event, 'synthetic-github-token'), token(event)]), [true, true])
+  const invalid = await token(event, 'synthetic-bad-status')
+  assert.match(invalid.error, /读写 GitHub 令牌失败/)
+  assert.equal(invalid.operationId, logs[0].operationId)
+  const evidence = JSON.stringify({ invalid, logs })
+  assert.doesNotMatch(evidence, /synthetic-/)
+  // 格式异常后队列仍可清除，再次读取反映的是宿主状态。
+  assert.deepEqual(await Promise.all([token(event, null), token(event)]), [false, false])
+})

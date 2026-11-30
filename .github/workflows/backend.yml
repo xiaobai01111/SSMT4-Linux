@@ -1,0 +1,72 @@
+name: Backend checks
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    name: Backend (${{ matrix.distro }})
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.container }}
+    env:
+      LANG: C.UTF-8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # 空镜像直接使用 Ubuntu 运行器；Debian 使用稳定版用户空间。
+          - distro: ubuntu-24.04
+            container: ''
+          - distro: debian-13
+            container: debian:trixie-slim
+    steps:
+      - name: Install native build and fixture dependencies
+        run: |
+          if [ "$(id -u)" -ne 0 ]; then
+            set -- sudo
+          fi
+          "$@" apt-get update
+          # 归档、TLS 与系统调用崩溃夹具需要真实的本机工具和库。
+          "$@" apt-get install -y --no-install-recommends build-essential ca-certificates curl \
+            gcc-multilib git jq libarchive-tools libseccomp2 libvulkan-dev openssl pkg-config python3
+
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # 后端门禁包含 release 构建，与正式发布使用同一个资源快照。
+      - uses: ./.github/actions/checkout-release-resource
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26.13.0'
+          package-manager-cache: false
+
+      - name: Run stable Rust backend checks
+        run: |
+          if [ "$(id -u)" -eq 0 ]; then
+            # Debian 容器默认以 root 执行；只读目录夹具必须以普通用户运行。
+            useradd --create-home backend
+            chown -R backend:backend "$GITHUB_WORKSPACE"
+            set -- runuser -u backend -- env "PATH=$PATH"
+          fi
+          "$@" bash -e -o pipefail <<'BASH'
+          export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+          fi
+          rustup toolchain install stable --profile minimal --no-self-update --component rustfmt --component clippy
+          rustup default stable
+          npm install --global --prefix "$HOME/.local" eff-u-code@2.2.2
+          node scripts/check-backend.mjs
+          BASH
+
+      - name: Upload backend reports
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v6
+        with:
+          name: backend-checks-${{ matrix.distro }}-${{ github.run_attempt }}
+          path: target/backend-checks/
+          if-no-files-found: warn

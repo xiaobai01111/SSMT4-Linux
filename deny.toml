@@ -1,0 +1,13 @@
+[licenses]
+# 只放行满足当前锁定依赖许可证表达式所需的条款；双许可只需满足其中一项。
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0", # webpki-roots 证书数据
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]

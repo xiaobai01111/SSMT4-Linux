@@ -1,0 +1,65 @@
+#!/usr/bin/env node
+// 使用正式的 Electron 主进程通道，替换窗口便可在无图形环境下检查宿主生命周期。
+import { openLogChannel } from '../../../../electron/shared/channel.mjs'
+import { createLogger } from '../../../../src/logging.ts'
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+
+// 专项夹具自己拥有通道与关闭屏障，不产生基础用例的合成页面事件。
+if (process.env.SSMT4_TEST_BUSINESS) {
+  await import('./business.mjs')
+  process.exit(0)
+}
+
+const storageMode = process.env.SSMT4_TEST_STORAGE_MODE
+if (storageMode) {
+  const development = storageMode === 'development'
+  const project = process.cwd()
+  const home = process.env.HOME
+  const data = join(development ? project : home, '.SSMT4-Linux')
+  assert.equal(process.env.SSMT4_DESKTOP_PORT, development ? '41236' : undefined)
+  assert.equal(process.env.SSMT4_WORKTREE_RESOURCES, development ? join(project, 'resource') : undefined)
+  assert.equal(process.argv[2], `--user-data-dir=${join(data, 'electron')}`)
+  // 助手不继承项目 cwd；只有宿主交给窗口的环境能让它加入开发存储。
+  const { active } = JSON.parse(execFileSync(process.env.SSMT4_HOST_BINARY, ['ui-storage'], { cwd: home }))
+  assert.deepEqual(active, { data, config: join(data, 'config'), logs: join(data, 'logs') })
+}
+
+const writer = await openLogChannel(process.cwd())
+// 模拟 Chromium 直接使用标准流，即使 JS 通道完好也会产生这些输出。
+if (process.env.SSMT4_TEST_PROCESS_OUTPUT) {
+  process.stderr.write('[2590749:1121/044102.955596:ERROR:media/gpu/vaapi/vaapi_wrapper.cc:1801] vaInitialize failed: unknown libva error\n')
+  process.stdout.write('[23:45:1121/044102.955596:WARNING:gpu/driver.cc(42)] driver warning\n')
+}
+const log = createLogger({ sessionId: writer.sessionId, write: event => writer.send(event) })
+await log.warning({
+  module: 'desktop_test', event: 'view_recovered', message: '已重新载入视图',
+  cause: 'Cookie: private-value', taskId: 'reload-7', file: 'src/App.vue', line: 12,
+})
+// 通过真实日志通道提交两条可能被合并的同类渲染警告。
+for (const message of ['src/First.vue: fetch failed', 'https://example.test/view?token=fixture-render']) {
+  await log.warning({ module: 'nuxt', target: 'frontend.render', event: 'console_message', message })
+}
+// 主进程关闭时排干最后一条回执，宿主随后才关闭原生下载服务和文件。
+await writer.close()
+
+// 存储用例让第一次窗口排队并重启，第二次必须已经在新位置取得下载服务锁。
+const destination = process.env.SSMT4_TEST_STORAGE_RESTART
+if (destination) {
+  const storage = (...args) => JSON.parse(execFileSync(process.env.SSMT4_HOST_BINARY, ['ui-storage', ...args]))
+  const { active } = storage()
+  // 两次启动都必须在打开档案前收到当前主目录对应的 Chromium 参数。
+  if (process.argv[2] !== `--user-data-dir=${join(active.data, 'electron')}`) {
+    throw new Error('窗口启动参数缺少活动档案目录')
+  }
+  if (active.data === destination) {
+    await writeFile(join(destination, 'restarted'), active.config)
+  } else {
+    // 若租约未成功交接，第二次进入旧目录会立即失败，避免测试循环启动窗口。
+    await writeFile(join(active.data, 'restart-attempt'), '', { flag: 'wx' })
+    storage('set', 'data', destination)
+    await writeFile(process.env.SSMT4_RESTART_FILE, 'restart', { flag: 'wx' })
+  }
+}
