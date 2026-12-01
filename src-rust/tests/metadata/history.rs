@@ -149,6 +149,13 @@ fn terminal_retry_clear_and_interrupted_maintenance_create_read_only_revisions()
         let inserted =
             source.execute("INSERT INTO game_maintenance_runs VALUES(1,'fixture',?1,'',?2,100)", (PARENT, running.to_string()))?;
         assert_eq!(inserted, 1);
+        // 只有活动身份落盘、传输器尚未接单；重启须把中断写入同一份下载历史。
+        let record = json!({"id":70,"release_id":"fixture:1:installer","filename":"setup.exe","size":128});
+        let queued = source.execute(
+            "INSERT INTO download_tasks(job_id,kind,record,updated_ns) VALUES(70,'launcher_installer',?1,0)",
+            [record.to_string()],
+        );
+        assert_eq!(queued.map_err(|e| format!("登记中断的启动器任务失败：{e}"))?, 1);
     }
     assert!(archive(&h)?.iter().all(|r| r["kind"] != MAINTENANCE));
     // 启动前 running 不入档；宿主确认中断才生成历史的已结回执。
@@ -175,6 +182,8 @@ fn terminal_retry_clear_and_interrupted_maintenance_create_read_only_revisions()
     // 清空只隐藏最新一代；上一代仍可以按原时间线只读查看。
     let task = rows.iter().filter(|r| r["kind"] == DOWNLOAD && r["jobId"].as_str() == Some(retry.as_str())).collect::<Vec<_>>();
     assert_eq!(task.iter().map(|r| r["hidden"].as_bool().unwrap()).collect::<Vec<_>>(), [true, false]);
+    let launcher = rows.iter().filter(|r| r["jobId"] == "70" && r["subjectKind"] == "launcher_installer" && r["status"] == "failed");
+    assert_eq!(launcher.map(|r| r["hidden"].as_bool()).collect::<Vec<_>>(), [Some(true), Some(false)]);
     assert!(rows.iter().any(|r| r["kind"] == CLEAR && r["revision"] == "1" && r["jobId"].is_null()));
     // 不能只检查 UI 输出：即使页面已脱敏，固定库中的恢复原件也不得包含凭据。
     for object in fs::read_dir(h.metadata().join("objects"))? {
@@ -203,9 +212,11 @@ fn replacing_database_keeps_archives_without_recreating_tasks_or_trigger_effects
     let report = h.check()?;
     let history = row(&report, DOWNLOAD, &PARENT.to_string());
     assert!(history["actions"].as_array().unwrap().iter().all(|a| a != "restore"));
-    let schema = row(&report, "database", "schema");
-    h.choose(&report, schema["id"].as_str().unwrap(), "restore")?;
-    h.ok(&["ui-metadata", "apply"], None)?;
+    let preview = report["rebuild"]["items"].as_array().expect("缺少整库重建预览");
+    assert!(preview.iter().any(|r| r["kind"] == DOWNLOAD && r["status"] == "archive"));
+    h.ok(&["ui-metadata", "rebuild"], Some(&json!({"reportId":report["reportId"]})))?;
+    let finished = h.json(&["ui-metadata", "apply"])?;
+    assert!(finished["rebuiltAt"].is_number() && finished["pending"] == false);
     let source = Connection::open(db(&h))?;
     // 同时检查原表、可见视图和触发器的派生表，不能单凭历史页仍可打开断定没有重放。
     const REPLAYED: &str = "SELECT (SELECT count(*) FROM install_history)+(SELECT count(*) FROM visible_install_history)

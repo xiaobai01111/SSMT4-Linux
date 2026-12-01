@@ -1,5 +1,5 @@
-import type { OnboardingSnapshot } from '@/desktop'
-import { handledFailure } from '@/diagnostics'
+import type { OnboardingSnapshot } from '@/desktop/bridge'
+import { handledFailure } from '@/diagnostics/operations'
 
 export function useOnboarding(recovery: Ref<boolean>) {
   const router = useRouter()

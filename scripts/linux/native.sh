@@ -11,22 +11,25 @@ version=$3
 [[ -d $payload && -d $output ]]
 scripts=$(dirname -- "$(realpath -- "$0")")
 source "$scripts/docker-mount.sh"
+source "$scripts/time-stage.sh"
 # 输出先写入同一文件系统的临时目录，失败时不交付半套原生包。
 staging=$(mktemp -d -- "$output/.native.XXXXXX")
 trap 'rm -rf -- "$staging"' EXIT
 
 package_target() {
   local arch=$1 image=$2 ext=$3
+  shift 3
   local file=SSMT4-Linux_${version}_$arch.$ext
   printf '构建 %s 原生包\n' "$file" >&2
   # 只输出包字节，宿主侧不产生 root 所有的文件。
-  docker run --rm --platform linux/amd64 --mount "$(mount_bind "$scripts/native" /scripts readonly)" \
+  time_stage "$ext 打包" docker run --rm --platform linux/amd64 "$@" --mount "$(mount_bind "$scripts/native" /scripts readonly)" \
     --mount "$(mount_bind "$payload" /payload readonly)" \
     "$image" bash /scripts/build.sh "$version" "$ext" > "$staging/$file"
 }
 
 package_target amd64 debian:12-slim deb
-package_target x86_64 fedora:44 rpm
+rpm_image=$(time_stage 'RPM 工具镜像' docker build --platform linux/amd64 --quiet -f "$scripts/native/rpm.Dockerfile" "$scripts/native")
+package_target x86_64 "$rpm_image" rpm --network none
 package_target x86_64 archlinux:base-devel pkg.tar.zst
 
 # 全部原生包构建成功后再交付。

@@ -21,7 +21,7 @@ sandbox=$root/runtime/chrome-sandbox
 links=$(stat -c %h -- "$sandbox")
 [ "$links" = 1 ]
 chmod 4755 "$sandbox"
-ln -s /opt/ssmt4-linux/launch "$tree/usr/bin/ssmt4-linux"
+ln -s /opt/ssmt4-linux/launch "$tree/usr/bin/SSMT4-Linux"
 install -Dm644 "$root/integration/ssmt4-linux.desktop" "$tree/usr/share/applications/ssmt4-linux.desktop"
 # 原图尺寸不属于 hicolor 的固定分辨率目录，使用桌面图标的 pixmaps 回退路径。
 install -Dm644 "$root/public/icon.png" "$tree/usr/share/pixmaps/ssmt4-linux.png"

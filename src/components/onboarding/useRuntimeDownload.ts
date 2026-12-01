@@ -1,9 +1,9 @@
 import { computed, onScopeDispose, ref, shallowRef } from 'vue'
 import type { UiTranslator } from '@/composables/useUiText'
-import { handledFailure } from '@/diagnostics'
-import { replyValue, type DownloadJob, type ProtonReply } from '@/desktop'
-import { activeDownloadJob } from '@/downloadJobs'
-import { downloadFailureText } from '@/downloadNotices'
+import { handledFailure } from '@/diagnostics/operations'
+import { replyValue, type DownloadJob, type ProtonReply } from '@/desktop/bridge'
+import { activeDownloadJob } from '@/features/downloads/jobs'
+import { downloadFailureText } from '@/features/downloads/notices'
 
 type Downloads = NonNullable<Window['ssmt4Desktop']>['downloads']
 const failures = {

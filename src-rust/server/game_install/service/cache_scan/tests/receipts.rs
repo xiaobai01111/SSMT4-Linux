@@ -105,7 +105,7 @@ fn archive_wizard(db: &Connection, cache: &Path, wizard: &Wizard) -> io::Result<
     let image = File::open(&setup)?;
     image.set_times(FileTimes::new().set_modified(clock))?;
     task_record::save(db, (ID, task), &record)?;
-    let sql = "UPDATE game_tasks SET updated_ns=10000000000 WHERE job_id=?1";
+    let sql = "UPDATE download_tasks SET updated_ns=10000000000 WHERE job_id=?1 AND kind='game'";
     let updated = db.execute(sql, [ID]).map_err(io::Error::other)?;
     assert_eq!(updated, 1);
     snapshot(db, cache, (&record, clock))?;

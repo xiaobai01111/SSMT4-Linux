@@ -6,8 +6,12 @@ use std::{os::unix::fs::PermissionsExt, process::Child};
 
 #[path = "runtime_capture_migoto.rs"]
 mod migoto;
+#[path = "runtime_capture_prefix_launcher.rs"]
+mod prefix_launcher;
 #[path = "runtime_capture_proton.rs"]
 mod proton;
+#[path = "runtime_capture_raw.rs"]
+mod raw;
 #[path = "runtime_capture_session.rs"]
 mod session;
 
@@ -52,6 +56,7 @@ fn app(home: &Path) -> Command {
         .env("XDG_STATE_HOME", home.join("state"))
         .env("XDG_CONFIG_HOME", home.join("config"))
         .env("SSMT4_RUNTIME_NODE", "/usr/bin/node")
+        .env_remove("SSMT4_RAW_GAME_LOG")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

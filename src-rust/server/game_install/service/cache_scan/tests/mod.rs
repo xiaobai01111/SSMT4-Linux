@@ -129,6 +129,7 @@ fn plan() -> Plan {
         folder: "GameFixture".into(),
         revision: "ab".repeat(32),
         required_launcher: None,
+        prefix_launcher: None,
         channel: "cn".into(),
         quality: "hd".into(),
         version: "1".into(),

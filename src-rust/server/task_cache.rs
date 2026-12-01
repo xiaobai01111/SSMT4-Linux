@@ -187,6 +187,7 @@ fn occupied_high_water(root: &Path, db: Option<&rusqlite::Connection>) -> io::Re
         let (_, dir) = open_task(root, id)?;
         highest = highest.max(task_record::legacy_high_water(db, id, &dir)?);
         highest = highest.max(super::migoto::downloads::high_water(id, &dir)?);
+        highest = highest.max(super::game_install::media_high_water(id, &dir)?);
     }
     Ok(highest)
 }

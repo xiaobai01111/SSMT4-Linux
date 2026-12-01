@@ -17,17 +17,21 @@ use std::{
 
 // 重新安装后，旧任务仍能通过成功历史定位；未登记目录不属于任何清理操作。
 // 只有仍登记的任务可能开始新会话；历史任务只检查既有目录。
-const JOBS: &str = "WITH jobs(game_id,job_id) AS (
+const JOBS: &str = "WITH active(game_id,job_id) AS (
+    SELECT game_id,job_id FROM game_installations WHERE ?1 IS NULL OR game_id=?1
+    UNION SELECT game_id,job_id FROM game_directory_imports
+        WHERE workspace_token IS NOT NULL AND (?1 IS NULL OR game_id=?1)
+), jobs(game_id,job_id) AS (
     SELECT release_id,job_id FROM install_history WHERE kind='game' AND phase='complete'
         AND (?1 IS NULL OR release_id=?1)
-    UNION SELECT game_id,job_id FROM game_installations WHERE ?1 IS NULL OR game_id=?1
+    UNION SELECT game_id,job_id FROM active
 ) SELECT jobs.game_id, CAST(jobs.job_id AS TEXT),
-    (SELECT enabled FROM migoto_global WHERE id=1) AND i.job_id IS NOT NULL AND
+    (SELECT enabled FROM migoto_global WHERE id=1) AND active.job_id IS NOT NULL AND
     CASE WHEN json_valid(p.profile) THEN coalesce(
         json_extract(p.profile,'$.launch.migotoEnabled')=1
         AND coalesce(json_extract(p.profile,'$.runtime.mode'),'proton')<>'native', 0)
     ELSE 0 END
-FROM jobs LEFT JOIN game_installations i ON i.job_id=jobs.job_id
+FROM jobs LEFT JOIN active USING(game_id,job_id)
 LEFT JOIN game_launch_profiles p ON p.game_id=jobs.game_id";
 
 pub(crate) struct Cleanup {

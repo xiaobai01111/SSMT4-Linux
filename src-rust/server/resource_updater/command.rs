@@ -15,6 +15,15 @@ use std::{
     path::Path,
 };
 
+// 桌面内部状态、列表及图像回执不属于公开的资源维护用法。
+pub const RESOURCE_UPDATE_USAGE: &[&str] = &[
+    "SSMT4-Linux resource-update status",
+    "SSMT4-Linux resource-update check [来源 id]",
+    "SSMT4-Linux resource-update apply <提交号> [来源摘要]",
+    "SSMT4-Linux resource-update restore [来源 id]",
+    "SSMT4-Linux resource-update <check-local-git|local-git|restore-local-git> <仓库目录> <引用>",
+];
+
 fn status(action: &str) -> io::Result<serde_json::Value> {
     if action == "games" {
         return game::list();
@@ -151,10 +160,7 @@ fn git_response(action: &str, repo: &Path, reference: &OsStr) -> io::Result<serd
 }
 
 fn usage() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::InvalidInput,
-        "用法：resource-update status、check [来源 id]、apply <提交号> [来源摘要]、restore [来源 id] 或 <check-local-git|local-git|restore-local-git> <仓库目录> <引用>",
-    )
+    io::Error::new(io::ErrorKind::InvalidInput, format!("用法：\n  {}", RESOURCE_UPDATE_USAGE.join("\n  ")))
 }
 
 // 省略选择时使用配置顺序中的第一项，只有明确给定参数才解析其编码。

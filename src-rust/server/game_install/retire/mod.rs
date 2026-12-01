@@ -52,9 +52,9 @@ pub(super) fn finished(db: &Connection, id: i64) -> io::Result<bool> {
 
 // 介质和持久校验源均已提交；独占的任务写者已排空所有子工作，数据库行不能跨任务借用。
 fn scope(db: &Connection, id: i64, task: &File) -> io::Result<Option<String>> {
-    let sql = "SELECT json_extract(t.record,'$.attempt') FROM game_tasks t
+    let sql = "SELECT json_extract(t.record,'$.attempt') FROM download_tasks t
         JOIN game_installed_metadata m USING(job_id) JOIN game_media_snapshots s USING(job_id)
-        WHERE t.job_id=?1 AND s.task_identity=?2 AND json_extract(t.record,'$.directory')=?3
+        WHERE t.job_id=?1 AND t.kind='game' AND s.task_identity=?2 AND json_extract(t.record,'$.directory')=?3
         AND json_extract(t.record,'$.phase') IN ('publishing','complete')
         AND json_extract(t.record,'$.plan_sha256')=m.plan_sha256 AND m.stage_name IS NULL
         AND m.plan_sha256=s.plan_sha256 AND m.integrity_sha256 IS s.integrity_sha256";
@@ -81,9 +81,9 @@ pub(crate) fn finish(root: &Path, id: i64) -> io::Result<()> {
 
 // 此时父头可仍是 publishing；成功来自与正式登记同一事务的历史，不依赖可见历史或游戏正文。
 fn authorize(db: &Connection, id: i64) -> io::Result<()> {
-    let sql = "SELECT 1 FROM game_tasks t JOIN install_history h USING(job_id)
+    let sql = "SELECT 1 FROM download_tasks t JOIN install_history h USING(job_id)
         JOIN game_media_snapshots s USING(job_id) LEFT JOIN game_installations i USING(job_id)
-        WHERE t.job_id=?1 AND h.kind='game' AND h.phase='complete' AND h.error IS NULL
+        WHERE t.job_id=?1 AND t.kind='game' AND h.kind='game' AND h.phase='complete' AND h.error IS NULL
         AND h.release_id=json_extract(t.record,'$.game_id') AND h.display_name=json_extract(t.record,'$.folder')
         AND h.total_bytes IS json_extract(t.record,'$.total')
         AND NOT EXISTS(SELECT 1 FROM sophon_candidates WHERE job_id=?1)

@@ -1,4 +1,6 @@
-//! 单个请求固定一个操作；版本标识与任务标识分开解析，协议中不存在路径和底层任务号。
+//! 单个请求固定一个操作；目录导入只接受已选根与根内入口，不接受宿主目标路径。
+
+mod game;
 
 use super::{
     jobs::{Center, Control, DownloadJob, Page, RemoteMod},
@@ -43,6 +45,35 @@ enum Request {
     GameStatus {
         game_id: String,
     },
+    BindGameDirectory {
+        game_id: String,
+        root: String,
+        #[serde(deserialize_with = "choice")]
+        channel: String,
+        entry: String,
+    },
+    ForgetGameDirectory(Installation),
+    // 检查只收画质；渠道、资源版本与源目录都从宿主登记重新读取。
+    CheckGameDirectoryUpdate {
+        game_id: String,
+        job_id: Id,
+        #[serde(deserialize_with = "choice")]
+        quality: String,
+    },
+    ApplyGameDirectoryUpdate {
+        game_id: String,
+        job_id: Id,
+        #[serde(deserialize_with = "update_token")]
+        token: String,
+    },
+    // 每页上限由宿主固定，避免请求或回执过大耗尽控制通道。
+    GameDirectoryUpdateFiles {
+        game_id: String,
+        job_id: Id,
+        #[serde(deserialize_with = "update_token")]
+        token: String,
+        offset: u32,
+    },
     // 预览所绑定的资源修订仅用于后续应用；还原由安装代次定位本地日志。
     PreviewRules(Installation),
     ApplyRules {
@@ -61,9 +92,8 @@ enum Request {
         #[serde(deserialize_with = "choice")]
         quality: String,
     },
-    InstallerDetails {
-        job_id: Id,
-    },
+    EnqueueLauncherInstaller(Installation),
+    InstallerDetails(JobTarget),
     ConfirmInstaller {
         job_id: Id,
         #[serde(deserialize_with = "runtime_key")]
@@ -75,18 +105,10 @@ enum Request {
         #[serde(default, deserialize_with = "cursor")]
         cursor: Option<Id>,
     },
-    Get {
-        job_id: Id,
-    },
-    Pause {
-        job_id: Id,
-    },
-    Resume {
-        job_id: Id,
-    },
-    Cancel {
-        job_id: Id,
-    },
+    Get(JobTarget),
+    Pause(JobTarget),
+    Resume(JobTarget),
+    Cancel(JobTarget),
 }
 
 // 所有维护命令共享游戏与安装代次的身份；
@@ -102,6 +124,13 @@ impl Installation {
     fn maintain(self, center: &Center<'_>, action: service::Action, revision: String) -> io::Result<Value> {
         center.games.maintain((&self.game_id, self.job_id.0), action, revision).map(Value::Maintenance)
     }
+}
+
+// 任务操作只接收公共任务号，拒绝路径或其他附加字段。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct JobTarget {
+    job_id: Id,
 }
 
 // 业务 ID 仅在协议入口解析一次，内部始终使用 SQLite 主键。
@@ -140,7 +169,12 @@ fn runtime_key<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     checked_string(d, |value| manifest::hex(value, 64), "本地 Proton 标识无效")
 }
 
-// 两类固定选项统一在反序列化时拒绝，业务层不用再接收临时字符串。
+fn update_token<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    // 只收工人生成的固定长度令牌，不能把输出槽或文件名交给客户端选取。
+    checked_string(d, |value| manifest::hex(value, 32), "外部游戏更新令牌无效")
+}
+
+// 固定选项统一在反序列化时拒绝，业务层不用再接收临时字符串。
 fn checked_string<'de, D: Deserializer<'de>>(d: D, valid: impl FnOnce(&str) -> bool, error: &'static str) -> Result<String, D::Error> {
     let value = String::deserialize(d)?;
     valid(&value).then_some(value).ok_or_else(|| D::Error::custom(error))
@@ -153,6 +187,8 @@ fn checked_string<'de, D: Deserializer<'de>>(d: D, valid: impl FnOnce(&str) -> b
 pub(super) enum Value {
     Cache(serde_json::Value),
     Cleared(()),
+    DirectoryChanged { ok: bool },
+    DirectoryUpdateFiles(service::FilePage),
     Job(Box<DownloadJob>),
     Page(Page),
     Status(Box<service::GameStatus>),
@@ -171,22 +207,19 @@ impl Value {
 // 清空仅影响列表的可见世代，不是对其中任何一个任务的控制命令。
 pub(super) fn dispatch(center: &Center<'_>, line: &[u8]) -> io::Result<Value> {
     match serde_json::from_slice(line)? {
-        // 分页携带游标，单项回执只按父任务号查找。
-        Request::List { scope, cursor } => page(center, scope, cursor),
-        Request::Get { job_id } => center.lookup(job_id.0).map(Value::job),
-        request => game_request(center, request),
+        Request::GameStatus { game_id } => center.game_status(&game_id).map(Box::new).map(Value::Status),
+        Request::InstallerDetails(target) => center.installer_details(target.job_id.0).map(Value::Installer),
+        request => ledger_request(center, request),
     }
 }
 
-// 游戏本体的入队、安装器和状态查询依赖同一个原生游戏服务。
-fn game_request(center: &Center<'_>, request: Request) -> io::Result<Value> {
+// 历史清空和任务分页都针对下载账本，不参与游戏目录或安装登记。
+fn ledger_request(center: &Center<'_>, request: Request) -> io::Result<Value> {
     match request {
-        Request::EnqueueGame { game_id, channel, quality } => center.enqueue_game(&game_id, (&channel, &quality)).map(Value::job),
-        Request::GameStatus { game_id } => center.game_status(&game_id).map(Box::new).map(Value::Status),
-        Request::InstallerDetails { job_id } => center.installer_details(job_id.0).map(Value::Installer),
-        Request::PreviewRules(i) => crate::server::game_install::rules::preview(&i.game_id, i.job_id.0).map(Value::Rules),
-        Request::ConfirmInstaller { job_id, runtime_key } => center.confirm_installer(job_id.0, &runtime_key).map(Value::job),
-        command => change(center, command),
+        Request::List { scope, cursor } => page(center, scope, cursor),
+        Request::Get(target) => center.lookup(target.job_id.0).map(Value::job),
+        Request::ClearHistory {} => center.clear_history().map(Value::Cleared),
+        command => game::dispatch(center, command),
     }
 }
 
@@ -198,7 +231,6 @@ fn change(center: &Center<'_>, command: Request) -> io::Result<Value> {
         Request::RestoreRules(i) => (i, Action::Restore, String::new()),
         Request::VerifyGame(i) => (i, Action::Verify, String::new()),
         Request::UninstallGame(i) => (i, Action::Uninstall, String::new()),
-        Request::ClearHistory {} => return center.clear_history().map(Value::Cleared),
         queue => return change_queue(center, queue).map(Value::job),
     };
     installation.maintain(center, action, revision)
@@ -212,6 +244,7 @@ fn change_queue(center: &Center<'_>, request: Request) -> io::Result<DownloadJob
         Request::EnqueueRemoteMod { game, task, provider, item, file, name, grant } => {
             center.enqueue_remote_mod(RemoteMod { game, task: task.0, provider, item, file, name }, grant)
         }
+        Request::ConfirmInstaller { job_id, runtime_key } => center.confirm_installer(job_id.0, &runtime_key),
         control => apply_control(center, control),
     }
 }
@@ -219,16 +252,84 @@ fn change_queue(center: &Center<'_>, request: Request) -> io::Result<DownloadJob
 // 三条控制命令都先解析任务号，再由宿主选择对应执行槽。
 fn apply_control(center: &Center<'_>, request: Request) -> io::Result<DownloadJob> {
     let (id, command) = match request {
-        Request::Pause { job_id } => (job_id, Control::Pause),
-        Request::Resume { job_id } => (job_id, Control::Resume),
-        Request::Cancel { job_id } => (job_id, Control::Cancel),
+        Request::Pause(target) => (target, Control::Pause),
+        Request::Resume(target) => (target, Control::Resume),
+        Request::Cancel(target) => (target, Control::Cancel),
         _ => {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "只读下载命令不可执行写操作"));
         }
     };
-    center.control(id.0, command)
+    center.control(id.job_id.0, command)
 }
 
 fn page(center: &Center<'_>, scope: Scope, cursor: Option<Id>) -> io::Result<Value> {
     center.list(matches!(scope, Scope::History), cursor.map(|c| c.0)).map(Value::Page)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reject(invalid: &str) {
+        assert!(serde_json::from_str::<Request>(invalid).is_err(), "{invalid}");
+    }
+
+    #[test]
+    fn launcher_installer_request_accepts_only_game_and_installation_identity() {
+        let op = r#"{"op":"enqueueLauncherInstaller","gameId":"fixture","jobId":"9007199254740993""#;
+        let valid = format!("{op}}}");
+        let Request::EnqueueLauncherInstaller(request) = serde_json::from_str(&valid).unwrap() else {
+            panic!("启动器下载应使用游戏安装身份");
+        };
+        assert_eq!((request.game_id.as_str(), request.job_id.0), ("fixture", 9_007_199_254_740_993));
+        for extra in ["url", "filename", "sha256", "destinationPath", "channel"] {
+            reject(&format!(r#"{op},"{extra}":"invalid"}}"#));
+        }
+    }
+
+    #[test]
+    fn import_request_cannot_supply_managed_paths_or_numeric_generation() {
+        let bind = r#"{"op":"bindGameDirectory","gameId":"fixture","root":"/资料盘/游戏 A","channel":"","entry":""}"#;
+        let Request::BindGameDirectory { root, channel, entry, .. } = serde_json::from_str(bind).unwrap() else {
+            panic!("应允许目录优先导入");
+        };
+        assert_eq!((root.as_str(), channel.as_str(), entry.as_str()), ("/资料盘/游戏 A", "", ""));
+        let forget = r#"{"op":"forgetGameDirectory","gameId":"fixture","jobId":"9007199254740993"}"#;
+        let Request::ForgetGameDirectory(installation) = serde_json::from_str(forget).unwrap() else {
+            panic!("解除关联必须使用登记代次");
+        };
+        assert_eq!(installation.job_id.0, 9_007_199_254_740_993);
+        for invalid in [
+            bind.replace(r#","channel":"""#, ""),
+            bind.replace('}', r#","prefix":"/outside"}"#),
+            forget.replace(r#""9007199254740993""#, "9007199254740993"),
+            forget.replace('}', r#","root":"/outside"}"#),
+        ] {
+            reject(&invalid);
+        }
+    }
+
+    #[test]
+    fn update_requests_accept_identity_without_client_target_inputs() {
+        let check = r#"{"op":"checkGameDirectoryUpdate","gameId":"fixture","jobId":"9007199254740993","quality":"高清"}"#;
+        let Request::CheckGameDirectoryUpdate { job_id, quality, .. } = serde_json::from_str(check).unwrap() else {
+            panic!("检查须接受无损代次和发布画质");
+        };
+        assert_eq!((job_id.0, quality.as_str()), (9_007_199_254_740_993, "高清"));
+        let page =
+            r#"{"op":"gameDirectoryUpdateFiles","gameId":"fixture","jobId":"1","token":"1234567890abcdef1234567890abcdef","offset":100}"#;
+        let Request::GameDirectoryUpdateFiles { offset, .. } = serde_json::from_str(page).unwrap() else {
+            panic!("分页必须接受零基偏移量");
+        };
+        assert_eq!(offset, 100);
+        for invalid in [
+            check.replace('}', r#","channel":"other"}"#),
+            check.replace('}', r#","version":"3.0"}"#),
+            page.replace("1234567890abcdef1234567890abcdef", "../../game.exe"),
+            page.replace("100}", "-1}"),
+        ] {
+            // 桌面预加载之外的直接 socket 客户端也不能附加路径或扩大页大小。
+            reject(&invalid);
+        }
+    }
 }

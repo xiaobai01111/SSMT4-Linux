@@ -2,7 +2,10 @@
 
 use super::super::invalid;
 pub(super) use super::super::templates::digest;
-use crate::server::game_install::manifest::{hex, validate_folder, validate_path};
+use crate::server::game_install::{
+    manifest::{hex, validate_folder, validate_path},
+    prefix_launcher::PrefixLauncher,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -172,10 +175,39 @@ pub(super) struct Config {
     #[serde(default)]
     default_quality: String,
     #[serde(default)]
-    channels: BTreeMap<String, toml::Value>,
+    channels: BTreeMap<String, Channel>,
     #[serde(default)]
     quality_names: BTreeMap<String, String>,
     entrypoints: Entries,
+}
+
+#[derive(Deserialize)]
+struct Channel {
+    name: Option<String>,
+    prefix_launcher: Option<ChannelLauncher>,
+}
+
+// 启动配置采用封闭字段，不能把脚本、参数或宿主路径附带给运行时。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChannelLauncher {
+    name: String,
+    path: String,
+    installer: String,
+}
+
+// 保留未声明启动器的渠道键，区分明确撤销与无法定位旧渠道。
+pub(super) type ChannelLaunchers = BTreeMap<String, Option<(PrefixLauncher, String)>>;
+
+impl ChannelLauncher {
+    fn validate(&self) -> io::Result<()> {
+        PrefixLauncher::validate_fields(&self.name, &self.path)?;
+        let filename = self.installer.strip_prefix("manifests/launchers/").unwrap_or_default();
+        if !filename.ends_with(".json") || !component(filename) || validate_path(filename).is_err() {
+            return Err(invalid("前缀启动器安装清单必须是 manifests/launchers/ 下的 JSON 文件"));
+        }
+        Ok(())
+    }
 }
 
 /// 可选的显示名称由稳定键索引，不参与发布项选择或数据库登记。
@@ -187,20 +219,33 @@ pub(crate) struct ReleaseNames {
 
 impl Config {
     pub(super) fn from_bytes(bytes: &[u8]) -> io::Result<Self> {
-        toml::from_slice(bytes).map_err(invalid)
+        let config: Self = toml::from_slice(bytes).map_err(invalid)?;
+        for launcher in config.channels.values().filter_map(|channel| channel.prefix_launcher.as_ref()) {
+            launcher.validate()?;
+        }
+        Ok(config)
     }
 
     pub(super) fn release_names(&self) -> ReleaseNames {
         // 兼容只声明渠道键的旧包；渠道表的其他字段由资源维护工具读取。
-        let channels = self
-            .channels
-            .iter()
-            .filter_map(|(key, channel)| {
-                let name = channel.get("name")?.as_str()?;
-                Some((key.clone(), name.to_owned()))
-            })
-            .collect();
+        let channels =
+            self.channels.iter().filter_map(|(key, channel)| channel.name.as_ref().map(|name| (key.clone(), name.clone()))).collect();
         ReleaseNames { channels, qualities: self.quality_names.clone() }
+    }
+
+    pub(super) fn has_prefix_launcher(&self) -> bool {
+        self.channels.values().any(|channel| channel.prefix_launcher.is_some())
+    }
+
+    pub(super) fn take_prefix_launchers(&mut self) -> ChannelLaunchers {
+        self.channels
+            .iter_mut()
+            .map(|(key, channel)| {
+                let launcher =
+                    channel.prefix_launcher.take().map(|value| (PrefixLauncher { name: value.name, path: value.path }, value.installer));
+                (key.clone(), launcher)
+            })
+            .collect()
     }
 }
 

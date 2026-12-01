@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import type { RemoteModPage } from '../../../src/mods'
+import type { RemoteModPage } from '../../../src/features/mods/model'
 import { indexUrl, remoteHost, remoteItem, remoteReady, sites } from './remote'
 import { button, diagnosticId, element, enter, game, mountMods, notifications, otherGame, select, t } from './workspace'
 

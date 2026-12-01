@@ -21,8 +21,11 @@ pub fn ui_metadata(args: &[OsString], input: impl Read, out: impl Write) -> io::
 
 // 写入选择和实际应用是不同动作；只有后者须先取得独占布局租约。
 fn dispatch(parts: &[&str], input: impl Read) -> io::Result<Value> {
+    if let ["rebuild", flags @ ..] = parts {
+        return queue(input.take(257), browser_available(flags)?, plan::rebuild);
+    }
     match parts {
-        ["plan", flags @ ..] => select(input, browser_available(flags)?),
+        ["plan", flags @ ..] => queue(input.take(1_048_577), browser_available(flags)?, plan::select),
         ["cancel"] => cancel(),
         ["apply"] => locations::exclusive(|| browser::maintenance(apply)),
         _ => inspect(parts),
@@ -89,10 +92,18 @@ fn observe<T>(browser_available: bool, complete: impl FnOnce(&mut Store, scan::R
     })
 }
 // 选择不应用。报告里的指纹必须与本轮回读相符，才能保存重启待办。
-fn select(input: impl Read, browser: bool) -> io::Result<Value> {
-    let req = serde_json::from_reader(input.take(1_048_577))?;
+fn queue<T: serde::de::DeserializeOwned>(
+    mut input: io::Take<impl Read>,
+    browser: bool,
+    submit: impl FnOnce(&mut Store, scan::Report, T) -> io::Result<()>,
+) -> io::Result<Value> {
+    let req = serde_json::from_reader(&mut input)?;
+    // 即使超长部分全部是空白，也不能把截断的输入当作有效确认。
+    if input.limit() == 0 {
+        return Err(invalid("恢复请求过长"));
+    }
     observe(browser, |store, report| {
-        plan::select(store, report, req)?;
+        submit(store, report, req)?;
         session::current(store)?.ok_or_else(|| invalid("尚未完成启动校验"))
     })
 }

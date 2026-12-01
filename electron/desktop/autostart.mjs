@@ -34,7 +34,7 @@ async function entry(root, setting, { args, installed }) {
   const layout = installed ? [installedOwner]
     : ['Path=' + desktopValue(root), 'Icon=' + desktopValue(join(root, 'public/icon.png'))]
   const exec = 'Exec=/usr/bin/env -- ' + quoted(binary) + (args ? ' ' + args : '')
-  return ['[Desktop Entry]', 'Type=Application', 'Name=SSMT4 Linux', owner, exec,
+  return ['[Desktop Entry]', 'Type=Application', 'Name=SSMT4-Linux', owner, exec,
     ...layout, 'Terminal=false', setting, ''].join('\n')
 }
 

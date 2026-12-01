@@ -1,4 +1,4 @@
-import type { ResourceCheck } from '@/desktop'
+import type { ResourceCheck } from '@/desktop/bridge'
 
 function manifestVersionKey(version: string) {
   const parts = version.split('.')

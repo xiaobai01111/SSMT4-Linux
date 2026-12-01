@@ -10,6 +10,8 @@ pub(super) use catalog::{artwork, list, worktree_versions};
 mod files;
 mod install_source;
 pub(crate) use install_source::{InstallRegistration, InstallSource};
+mod launcher_installer;
+pub(crate) use launcher_installer::LauncherInstaller;
 mod model;
 pub(crate) use model::ReleaseNames;
 pub(in crate::server) mod recovery_metadata;

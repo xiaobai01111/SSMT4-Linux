@@ -74,20 +74,28 @@ impl Plan {
         Err(invalid(format!("文件树缺少声明的入口或安装器：{path}")))
     }
 
+    fn check_installer(&self, setup: &str, digest: &str) -> io::Result<()> {
+        setup_path(setup)?;
+        if !hex(digest, 64) {
+            return Err(invalid("缺少安装产物 SHA-256"));
+        }
+        if let Some(path) = self.install.prefix_entry() {
+            super::super::prefix_launcher::validate_exe(path)?;
+            if self.prefix_launcher.is_some() {
+                return Err(invalid("已声明安装产物入口，不能再以独立前置启动器覆盖"));
+            }
+        }
+        self.require_asset(setup)
+    }
+
     pub(super) fn check_action(&self) -> io::Result<()> {
         // 直接文件引用产物入口；其他模式只允许其专属的冻结元数据参与部署。
         match &self.install {
             Install::Files {} => self.require_asset(&self.entry),
             Install::Sophon { .. } => Err(invalid("Sophon 索引必须展开后才能冻结")),
             Install::Blocks { files, unpacked_bytes } => super::blocks::validate(self, files, *unpacked_bytes),
-            Install::Installer { setup, entry_sha256 } => {
-                // 介质所在路径不能代替产物入口，也不能免除验收摘要。
-                setup_path(setup)?;
-                if !hex(entry_sha256, 64) {
-                    return Err(invalid("缺少安装产物 SHA-256"));
-                }
-                self.require_asset(setup)
-            }
+            Install::PatcherPak { packs, unpacked_bytes } => super::patcher_pak::validate(self, packs, *unpacked_bytes),
+            Install::Installer { setup, entry_sha256, .. } => self.check_installer(setup, entry_sha256),
             Install::Archive { format, parts, root, setup, entry_sha256, .. } => {
                 archive_action(&self.assets, (*format, parts, root), (setup.as_deref(), entry_sha256.as_deref()))
             }

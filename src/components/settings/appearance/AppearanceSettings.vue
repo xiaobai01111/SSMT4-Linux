@@ -5,7 +5,7 @@ import AppearanceRange from '@/components/settings/appearance/AppearanceRange.vu
 import SettingsSwitch from '@/components/settings/shared/SettingsSwitch.vue'
 import ContentBackdrop from '@/components/layout/ContentBackdrop.vue'
 import { usePreferencesStore } from '@/stores/preferences'
-import type { SwitchKey } from '@/preferences'
+import type { SwitchKey } from '@/desktop/preferences'
 
 const preferences = usePreferencesStore()
 const t = useUiText()

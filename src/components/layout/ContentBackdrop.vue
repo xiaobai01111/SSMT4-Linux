@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { GameBackground } from '@/game-settings/info'
+import type { GameBackground } from '@/features/games/info'
 import { usePreferencesStore } from '@/stores/preferences'
 
 const preferences = usePreferencesStore()

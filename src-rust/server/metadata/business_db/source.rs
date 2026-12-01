@@ -23,7 +23,7 @@ pub(super) fn readonly(path: &Path) -> io::Result<Connection> {
 
 fn reject_unmigrated_tasks(db: &Connection) -> io::Result<()> {
     // 只检查对象类型和有无行，不从损坏结构解释任何任务字段。
-    let lookup = "SELECT type FROM pragma_table_list WHERE schema='main' AND name='game_tasks' COLLATE NOCASE";
+    let lookup = "SELECT type FROM pragma_table_list WHERE schema='main' AND name='download_tasks' COLLATE NOCASE";
     let table = db.query_row(lookup, [], database::first_column::<String>).optional();
     let kind = match table {
         // 完全不能打开的原件仍由替换清单保全；这里没有可读的 SQLite 任务。
@@ -33,12 +33,37 @@ fn reject_unmigrated_tasks(db: &Connection) -> io::Result<()> {
     let Some(kind) = kind else {
         return Ok(());
     };
-    // 父任务单独复制不能保全冻结计划和缓存归属；只能检查普通表是否确实为空。
-    let rows = "SELECT EXISTS(SELECT 1 FROM main.game_tasks)";
+    // 活动任务单独复制不能保全计划或缓存归属；只检查普通表确实为空。
+    let rows = "SELECT EXISTS(SELECT 1 FROM main.download_tasks)";
     if kind == "table" && matches!(db.query_row(rows, [], database::first_column::<bool>), Ok(false)) {
         return Ok(());
     }
-    Err(invalid("原库的游戏任务及关联状态无法安全迁移，请先离线修复业务库"))
+    Err(invalid("原库的下载任务及关联状态无法安全迁移，请先离线修复业务库"))
+}
+
+// 结构已部分损坏时，缺表和不可读不能解释为“没有任务”。只有当时版本的真实表可作证明。
+pub(super) fn settled(db: &Connection) -> io::Result<()> {
+    let version = database::verify_history(db).map_err(io::Error::other)?;
+    const WORK: &[(&str, &str, usize)] = &[
+        ("download_tasks", "1", 1),
+        ("remote_mod_jobs", "1", 1),
+        ("game_removals", "1", 1),
+        ("game_retirements", "done=0", 1),
+        ("game_installed_metadata", "stage_name IS NOT NULL", 1),
+        ("game_maintenance_runs", "json_extract(report,'$.phase')='running'", 1),
+        ("game_directory_updates", "(current=1 OR publishing=1) AND phase IN ('checking','ready','applying','interrupted')", 3),
+    ];
+    for &(table, condition, since) in WORK.iter().filter(|entry| entry.2 <= version) {
+        if !database::known_table(db, version, table).map_err(io::Error::other)? {
+            return Err(invalid(format!("不能核验 V{since} 起的 {table} 任务记录；原库保留")));
+        }
+        // 表名和谓词全部来自上方固定清单，不执行数据库提供的 SQL。
+        let query = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE {condition})");
+        if db.query_row(&query, [], database::first_column::<bool>).map_err(sql)? {
+            return Err(invalid(format!("{table} 仍有未结任务，不能切换数据库")));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn writer(path: &Path) -> io::Result<Connection> {
@@ -102,11 +127,12 @@ pub(super) enum Source {
     Absent,
     Current(Mark),
     Earlier(Connection),
+    PreRefactor(Connection),
     Damaged(Option<Connection>),
 }
 
 impl Source {
-    pub(super) fn inspect(path: &Path, main: Option<Mark>) -> io::Result<Self> {
+    pub(super) fn inspect(path: &Path, main: Option<Mark>, rebuild: bool) -> io::Result<Self> {
         let Some(main) = main else {
             return Ok(Self::Absent);
         };
@@ -116,6 +142,9 @@ impl Source {
             Err(error) => return Err(invalid(diagnostic(&error))),
         };
         // 能打开不等于健康：合法旧版保留整库内容供正常迁移，坏库只迁出可验证的行。
+        if rebuild && database::pre_refactor(&reader).map_err(io::Error::other)? {
+            return Ok(Self::PreRefactor(reader));
+        }
         Self::classify(reader, main)
     }
 
@@ -124,6 +153,10 @@ impl Source {
             // 已发布的旧结构可整库迁移，不能把它当作逐行重建。
             Self::Earlier(reader) => {
                 backup_sqlite_snapshot(&reader, path).map_err(sql)?;
+                Ok(None)
+            }
+            Self::PreRefactor(reader) => {
+                database::stage_pre_refactor(&reader, path).map_err(io::Error::other)?;
                 Ok(None)
             }
             Self::Damaged(reader) => {

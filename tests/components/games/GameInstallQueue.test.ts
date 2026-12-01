@@ -1,9 +1,9 @@
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { h } from 'vue'
-import GameInstallSettings from '../../../src/components/games/GameInstallSettings.vue'
-import { useGameInstallStatus } from '../../../src/composables/useGameInstallStatus'
-import type { GameDownloadJob, GameReleaseChoice } from '../../../src/desktop'
-import { useVersionJobsStore } from '../../../src/stores/versionJobs'
+import GameInstallSettings from '../../../src/components/games/install/GameInstallSettings.vue'
+import { useGameInstallStatus } from '../../../src/composables/games/useGameInstallStatus'
+import type { GameDownloadJob, GameReleaseChoice } from '../../../src/desktop/bridge'
+import { useVersionJobsStore } from '../../../src/stores/downloads/versionJobs'
 import { mountSurface } from '../support/mount'
 import { button, installed, installStatus, t } from './fixtures'
 

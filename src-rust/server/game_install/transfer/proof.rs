@@ -183,7 +183,7 @@ pub(super) fn verify_member(manager: &DownloadManager, source: (&Frozen, usize),
     if !manager.game_member_proof(frozen, i, &file)? {
         // 跨进程证明只标识已完成的原始 inode；
         // 重新计算官方摘要，不按路径命中缓存。
-        verify_checksum(&file, &asset.hash, before.size)?;
+        verify_checksum(&file, (&asset.hash, before.size), &|| false)?;
     }
     // 末次 fstat 防止将扫描期间的同 inode 写入当作完整证明。
     if before != Stamp::capture(&file)? {
@@ -192,10 +192,10 @@ pub(super) fn verify_member(manager: &DownloadManager, source: (&Frozen, usize),
     Ok(before)
 }
 
-fn verify_checksum(file: &File, hash: &Hash, size: u64) -> io::Result<()> {
+pub(in crate::server::game_install) fn verify_checksum(file: &File, (hash, size): (&Hash, u64), stop: &dyn Fn() -> bool) -> io::Result<()> {
     let matches = match hash {
-        Hash::Sha256(s) => crate::server::download::hash_span(file, 0..size, &|| false)? == decode::<32>(s)?,
-        Hash::Md5(s) => verify_md5(file, size)? == decode::<16>(s)?,
+        Hash::Sha256(s) => crate::server::download::hash_span(file, 0..size, stop)? == decode::<32>(s)?,
+        Hash::Md5(s) => verify_md5(file, size, stop)? == decode::<16>(s)?,
     };
     if !matches {
         return Err(invalid("游戏成员内容与冻结摘要不符"));
@@ -203,12 +203,16 @@ fn verify_checksum(file: &File, hash: &Hash, size: u64) -> io::Result<()> {
     Ok(())
 }
 
-fn verify_md5(file: &File, size: u64) -> io::Result<[u8; 16]> {
+fn verify_md5(file: &File, size: u64, stop: &dyn Fn() -> bool) -> io::Result<[u8; 16]> {
     let mut md5 = md5::Md5::new();
     // 定位读取不改变消费者稍后用于归档读取的共享文件偏移量。
     let mut pos = 0u64;
     let mut buf = [0u8; 64 * 1024];
     while pos < size {
+        // 恢复时校验大文件也须响应宿主关闭，不必先读完正文。
+        if stop() {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "文件摘要校验已中断"));
+        }
         let n = (size - pos).min(buf.len() as u64) as usize;
         file.read_exact_at(&mut buf[..n], pos)?;
         md5.update(&buf[..n]);

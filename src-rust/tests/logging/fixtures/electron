@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 使用正式的 Electron 主进程通道，替换窗口便可在无图形环境下检查宿主生命周期。
 import { openLogChannel } from '../../../../electron/shared/channel.mjs'
-import { createLogger } from '../../../../src/logging.ts'
+import { createLogger } from '../../../../src/diagnostics/logging.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { writeFile } from 'node:fs/promises'

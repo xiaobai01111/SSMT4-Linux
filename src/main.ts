@@ -1,8 +1,8 @@
 import './assets/css/main.css'
 import { usePreferencesStore } from './stores/preferences'
-import { checkBrowserStorage } from './browser-storage.ts'
+import { checkBrowserStorage } from './features/storage/browser.ts'
 
-const appTitle = 'SSMT4 Linux'
+const appTitle = 'SSMT4-Linux'
 const appPlugin = defineNuxtPlugin(async () => {
   const preferences = usePreferencesStore()
   const recovery = useState<boolean>('metadata-recovery', () => false)

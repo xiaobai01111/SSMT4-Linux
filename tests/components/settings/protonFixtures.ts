@@ -1,8 +1,8 @@
 import { expect, vi } from 'vitest'
 import { h, onBeforeUnmount, onMounted } from 'vue'
 import ProtonSettings from '@/components/settings/proton/ProtonSettings.vue'
-import type { DownloadJob, LocalProton, ProtonFamily, ProtonRelease, VersionKind } from '@/desktop'
-import { useVersionJobsStore } from '@/stores/versionJobs'
+import type { DownloadJob, LocalProton, ProtonFamily, ProtonRelease, VersionKind } from '@/desktop/bridge'
+import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
 import { mountSurface } from '../support/mount'
 
 type Desktop = NonNullable<Window['ssmt4Desktop']>

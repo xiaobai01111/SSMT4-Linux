@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { BrowserSaveUnprotected } from '@/browser-storage'
-import { handledFailure } from '@/diagnostics'
+import { BrowserSaveUnprotected } from '@/features/storage/browser'
+import { handledFailure } from '@/diagnostics/operations'
 import 'daisyui/components/button.css'
 import 'daisyui/components/input.css'
-import { accessBookmarks, BookmarkRejection, type Bookmark } from '@/bookmarks'
-import { showNotification } from '@/feedback'
+import { accessBookmarks, BookmarkRejection, type Bookmark } from '@/features/storage/bookmarks'
+import { showNotification } from '@/features/feedback/notifications'
 
 const emit = defineEmits<{ saved: [links: Bookmark[]], closed: [] }>()
 const t = useUiText()

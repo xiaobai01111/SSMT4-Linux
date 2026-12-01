@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import type { GameResource } from '@/desktop'
-import { mediaSource } from '@/game-settings/info'
+import type { GameResource } from '@/desktop/bridge'
+import { mediaSource } from '@/features/games/info'
 
 const props = defineProps<{ game: GameResource }>()
 const saved = useSavedGameInfo()

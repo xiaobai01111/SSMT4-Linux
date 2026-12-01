@@ -273,6 +273,7 @@ impl Store {
     fn terminal(&mut self, id: i64) -> io::Result<DownloadJob> {
         let mut job =
             history::lookup(self.connection()?, id)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "没有这个下载任务"))?;
+        self.locate_download(&mut job)?;
         self.measure_stopped(&mut job);
         Ok(job)
     }
@@ -311,6 +312,7 @@ impl Store {
     pub(super) fn history_page(&mut self, cursor: Option<i64>) -> io::Result<(Vec<DownloadJob>, i64)> {
         let (mut page, revision) = history::page(self.connection()?, cursor).map_err(io::Error::other)?;
         for item in &mut page {
+            self.locate_download(item)?;
             self.measure_stopped(item);
         }
         Ok((page, revision))

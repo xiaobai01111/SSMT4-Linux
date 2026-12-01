@@ -276,10 +276,18 @@ impl Scheduler {
         let (lanes, token, database) = run;
         let stop = || self.closing.load(std::sync::atomic::Ordering::Acquire) || token.is_cancelled();
         catch_unwind(AssertUnwindSafe(|| {
-            let scoped = database.member_is_migoto(task.key().task).map(|migoto| self.client.member(migoto));
+            let scoped = self.scoped_client(task, database);
             job::run_task(scoped.as_ref().unwrap_or(&self.client), task, (lanes, &stop, database))
         }))
         .unwrap_or_else(|_| Err(io::Error::other("下载工人意外结束").into()))
+    }
+
+    // 业务源策略与停止捕获分开；恢复使用同一份冻结的传输约束。
+    fn scoped_client(&self, task: &Task, database: &TransferJournal) -> Option<Client> {
+        if task.spec.launcher_installer {
+            return Some(self.client.launcher_installer());
+        }
+        database.member_is_migoto(task.key().task).map(|migoto| self.client.member(migoto))
     }
 
     /// 创建部分工人后遇到系统线程上限时，将原始错误交回作用域并触发收尾。

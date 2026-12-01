@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import { h, nextTick, ref } from 'vue'
-import GamePrefixSettings from '../../../src/components/games/GamePrefixSettings.vue'
-import type { GamePrefixAction, IpcFailure } from '../../../src/desktop'
+import GamePrefixSettings from '../../../src/components/games/profile/GamePrefixSettings.vue'
+import type { GamePrefixAction, IpcFailure } from '../../../src/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, enter, installed, notice, t } from './fixtures'
 

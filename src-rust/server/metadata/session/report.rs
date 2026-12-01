@@ -16,6 +16,7 @@ fn envelope(store: Option<&Store>, value: &mut Value) -> io::Result<()> {
         let stored = store.map(|s| state::<Value>(&s.db, field)).transpose()?.flatten();
         value[field] = stored.unwrap_or(Value::Null);
     }
+    value["rebuiltAt"] = json!(store.map(|s| state::<u64>(&s.db, "rebuiltAt")).transpose()?.flatten());
     let pending = store.map(|s| plan::pending(&s.db)).transpose()?.unwrap_or(false);
     value["pending"] = json!(pending);
     Ok(())
@@ -35,6 +36,9 @@ pub(in crate::server::metadata) fn disabled(reason: &str) -> io::Result<Value> {
 pub(in crate::server::metadata) fn publish(store: &mut Store, report: &Report) -> io::Result<Value> {
     let mode = if report.recovery() { "recovery" } else { "normal" };
     let mut value = json!({"reportId": report.id, "items": report.rows, "mode": mode});
+    if let Some(preview) = &report.rebuild {
+        value["rebuild"] = json!(preview);
+    }
     envelope(Some(store), &mut value)?;
     // 更新的是最近检查结果，不切换可信头；备份候选不改活动项的结果。
     let tx = store.db.transaction().map_err(sql)?;

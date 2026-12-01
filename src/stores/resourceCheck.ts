@@ -1,10 +1,10 @@
 import { defineStore } from 'pinia'
 import { nextTick, reactive, ref } from 'vue'
-import { resourceErrorKey, useMissingResourceDirectory } from '@/composables/useMissingResourceDirectory'
+import { resourceErrorKey, useMissingResourceDirectory } from '@/composables/settings/useMissingResourceDirectory'
 import { useUiText } from '@/composables/useUiText'
-import { handledFailure } from '@/diagnostics'
-import type { ResourceAction, ResourceCheck, ResourceProgress } from '@/desktop'
-import { showNotification } from '@/feedback'
+import { handledFailure } from '@/diagnostics/operations'
+import type { ResourceAction, ResourceCheck, ResourceProgress } from '@/desktop/bridge'
+import { showNotification } from '@/features/feedback/notifications'
 
 function transfersResources(action: ResourceAction): action is 'apply' | 'restore' {
   return action === 'apply' || action === 'restore'

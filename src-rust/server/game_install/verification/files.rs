@@ -1,4 +1,4 @@
-//! 每个名字在已固定的本体目录下打开；不枚举附加内容，也不接触同级的 Wine Prefix。
+//! 校验游戏树中的登记成员。Prefix 只可读取收据明确选中的单个入口，不得遍历。
 
 use super::{Member, Sum, cancelled, invalid};
 use crate::server::{
@@ -26,6 +26,7 @@ fn matches(digest: &[u8], expected: &str) -> bool {
 // 一轮校验仅分配一份 MD5 读取缓冲；文件即使超过内存也不增加空间开销。
 pub(super) struct Verifier<'a> {
     game: &'a File,
+    pub drive: Option<&'a File>,
     pub overlay: Option<Applied>,
     pub stop: &'a dyn Fn() -> bool,
     pub progress: Option<&'a mut dyn FnMut() -> io::Result<()>>,
@@ -33,7 +34,7 @@ pub(super) struct Verifier<'a> {
 }
 impl<'a> Verifier<'a> {
     pub fn new(game: &'a File, stop: &'a dyn Fn() -> bool) -> Self {
-        Self { game, stop, progress: None, overlay: None, buffer: [0; 64 * 1024] }
+        Self { game, stop, drive: None, progress: None, overlay: None, buffer: [0; 64 * 1024] }
     }
 
     pub fn member(&mut self, row: Member<'_>) -> io::Result<()> {
@@ -47,6 +48,10 @@ impl<'a> Verifier<'a> {
     }
 
     fn baseline(&self, path: &str) -> io::Result<File> {
+        if let Some(relative) = path.strip_prefix("C:/") {
+            let drive = self.drive.ok_or_else(|| invalid("安装收据未授权校验前缀入口"))?;
+            return pinned(drive, relative);
+        }
         // 已应用资源规则时，登记摘要仍指向原件；由规则账本给出已固定的原件位置。
         let source = self.overlay.as_ref().map(|state| state.original(path)).transpose()?.flatten();
         let (dir, name) = source.unwrap_or((self.game, path));
@@ -54,7 +59,7 @@ impl<'a> Verifier<'a> {
     }
 
     fn check(&mut self, Member(path, size, hash): Member<'_>) -> io::Result<()> {
-        manifest::validate_path(path)?;
+        manifest::validate_path(path.strip_prefix("C:/").unwrap_or(path))?;
         let file = self.baseline(path)?;
         let before = Stamp::capture(&file)?;
         let meta = file.metadata()?;

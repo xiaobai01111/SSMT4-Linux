@@ -31,19 +31,21 @@ fn json_child<'a>(raw: &'a RawValue, key: &Value) -> io::Result<&'a RawValue> {
     found.ok_or_else(|| invalid(format!("字段不存在 {key}")))
 }
 
-fn json_range(input: &str, keys: &[Value], from: &Value) -> io::Result<Range<usize>> {
+fn json_range(input: &str, keys: &[Value], from: Option<&Value>) -> io::Result<Range<usize>> {
     // 使用借用的原始值定位替换范围，
     // 带转义的键仍按解码后的字段名匹配。
-    let root: &RawValue = serde_json::from_str(input)?;
+    let root: &RawValue = serde_json::from_str(input.strip_prefix('\u{feff}').unwrap_or(input))?;
     let leaf = keys.iter().try_fold(root, json_child)?.get();
-    if serde_json::from_str::<Value>(leaf)? != *from {
+    if let Some(from) = from
+        && serde_json::from_str::<Value>(leaf)? != *from
+    {
         return Err(invalid("字段原值不符"));
     }
     let offset = leaf.as_ptr() as usize - input.as_ptr() as usize;
     Ok(offset..offset + leaf.len())
 }
 
-fn toml_range(input: &str, keys: &[Value], from: &Value) -> io::Result<Range<usize>> {
+fn toml_range(input: &str, keys: &[Value], from: Option<&Value>) -> io::Result<Range<usize>> {
     use toml::de::DeTable;
     // 解析器返回 UTF-8 字节偏移，
     // 含中文或多行字符串时也不必重新排版。
@@ -63,15 +65,17 @@ fn toml_range(input: &str, keys: &[Value], from: &Value) -> io::Result<Range<usi
     checked_range(input, node.span(), from)
 }
 
-fn checked_range(input: &str, range: Range<usize>, from: &Value) -> io::Result<Range<usize>> {
+fn checked_range(input: &str, range: Range<usize>, from: Option<&Value>) -> io::Result<Range<usize>> {
     let table: toml::Table = toml::from_str(&format!("v = {}", &input[range.clone()])).map_err(invalid)?;
-    if serde_json::to_value(&table["v"])? != *from {
+    if let Some(from) = from
+        && serde_json::to_value(&table["v"])? != *from
+    {
         return Err(invalid("字段原值不符"));
     }
     Ok(range)
 }
 
-fn set(input: &str, (format, keys): (Format, &[Value]), (from, to): (&Value, &Value)) -> io::Result<String> {
+fn set(input: &str, (format, keys): (Format, &[Value]), (from, to): (Option<&Value>, &Value)) -> io::Result<String> {
     if keys.is_empty() {
         return Err(invalid("字段路径不能为空"));
     }
@@ -79,7 +83,7 @@ fn set(input: &str, (format, keys): (Format, &[Value]), (from, to): (&Value, &Va
         Format::Json => (json_range(input, keys, from)?, serde_json::to_string(to)?),
         Format::Toml => (toml_range(input, keys, from)?, toml::Value::try_from(to).map_err(invalid)?.to_string()),
     };
-    // 到这里原值已核对；替换失败不会向调用方交付半份正文。
+    // 只有既有字段能到这里；缺失或校验失败时不生成半份正文。
     let mut out = input.to_owned();
     out.replace_range(range, &replacement);
     Ok(out)
@@ -119,7 +123,7 @@ fn replace(input: &str, (mode, count): (Match, usize), (from, to): (&str, &str))
 
 pub(super) fn apply(rule: &Action, input: &str) -> io::Result<String> {
     match rule {
-        Action::SetField { format, key_path, from, to, .. } => set(input, (*format, key_path), (from, to)),
+        Action::SetField { format, key_path, from, to, .. } => set(input, (*format, key_path), (from.as_ref(), to)),
         Action::ReplaceText { mode, expected_matches, from, to, .. } => replace(input, (*mode, *expected_matches), (from, to)),
         _ => Err(invalid("文件修改动作无效")),
     }

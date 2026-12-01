@@ -219,7 +219,7 @@ fn check_original_hash(journal: &Journal, index: usize, location: &File) -> io::
     }
 }
 
-pub(super) fn publish_with(root: &File, staged: &File, before: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+pub(super) fn publish_with(root: &File, staged: &File, before: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     let journal = read_journal(root, staged)?;
     let archive = directory(&descriptor(staged).join(ORIGINAL))?;
     validate_private(&archive)?;
@@ -227,7 +227,14 @@ pub(super) fn publish_with(root: &File, staged: &File, before: impl FnOnce() -> 
     let (after, staged_present) = check_candidate(root, staged, &journal)?;
     let moves = originals.plan(&journal, after)?;
     // 整组身份与摘要通过后，才恢复数据库引用的外部校验文件。
-    before()?;
+    // SQLite 的 NOFOLLOW 不接受 /proc/self/fd 的别名；父目录已固定，末级仍由 SQLite 禁止跟随。
+    let (parent, leaf) = if after { (root, DATABASE_FILE) } else { (staged, REPLACEMENT) };
+    let candidate = fs::read_link(descriptor(parent))?.join(leaf);
+    before(&candidate)?;
+    // 外部安装证据或候选的整库回读可能耗时；不能用回读之前的原件检验结果移动文件。
+    if check_candidate(root, staged, &journal)? != (after, staged_present) || originals.plan(&journal, after)? != moves {
+        return Err(invalid("核验期间数据库或原件发生变化"));
+    }
     originals.preserve(moves)?;
     // 同卷硬链接原子创建新主库；如果目标被第三方占用，不能悄悄覆盖。
     if !after {
@@ -242,7 +249,7 @@ pub(super) fn publish_with(root: &File, staged: &File, before: impl FnOnce() -> 
     Ok(())
 }
 
-pub(in crate::server::metadata) fn resume_with(config: &Path, id: &str, before: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+pub(in crate::server::metadata) fn resume_with(config: &Path, id: &str, before: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
     // 上层只交付单个本程序标识，不接收路径组件或任意暂存位置。
     let valid =
         id.strip_prefix(PREFIX).is_some_and(|tail| tail.len() == NAME_BYTES && tail.bytes().all(|byte| byte.is_ascii_alphanumeric()));

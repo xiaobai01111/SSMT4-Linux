@@ -54,6 +54,7 @@ pub(super) struct Counts {
     incomplete: bool,
     sources: Option<Sources>,
     pipe_eof: Option<PipeEof>,
+    pub(super) raw_output: Option<RawOutput>,
 }
 
 impl Counts {
@@ -108,6 +109,14 @@ enum SourceState {
 struct PipeEof {
     stdout: bool,
     stderr: bool,
+}
+
+// 原始正文不进入帧流；只确认是否超额或未写全。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RawOutput {
+    pub(super) truncated: bool,
+    pub(super) incomplete: bool,
 }
 
 // 包装器只可报告一个实际系统终态，信号与非零码都不是异常归因。

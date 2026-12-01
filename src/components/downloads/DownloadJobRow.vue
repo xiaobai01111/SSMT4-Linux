@@ -2,9 +2,9 @@
 import 'daisyui/components/progress.css'
 import 'daisyui/components/modal.css'
 import 'daisyui/components/steps.css'
-import { downloadKindLabel, type DownloadJob } from '@/desktop'
+import { downloadKindLabel, type DownloadJob } from '@/desktop/bridge'
 import InstallerConfirmation from './InstallerConfirmation.vue'
-import { downloadPercent, formatDownloadDuration, formatBytes, jobProgress, installSteps, jobPhaseLabels } from '@/downloadJobs'
+import { downloadPercent, formatDownloadDuration, formatBytes, jobProgress, installSteps, jobPhaseLabels } from '@/features/downloads/jobs'
 
 const props = defineProps<{ job: DownloadJob, pending: boolean, featured?: boolean }>()
 const emit = defineEmits<{ control: [op: 'pause' | 'resume' | 'cancel'] }>()
@@ -14,7 +14,7 @@ const cancelTitle = useId()
 const review = ref(false)
 const display = computed(() => jobProgress(props.job, t))
 const percent = computed(() => downloadPercent(props.job))
-const step = computed(() => installSteps.findIndex(phase => phase === props.job.phase))
+const step = computed(() => props.job.kind === 'launcherInstaller' ? -1 : installSteps.findIndex(phase => phase === props.job.phase))
 const canPause = computed(() => props.job.kind !== 'remoteMod' && ['downloading', 'queued', 'paused'].includes(props.job.phase))
 const canCancelMod = computed(() => props.job.kind === 'remoteMod' && ['queued', 'downloading'].includes(props.job.phase))
 const waitingForConsent = computed(() => props.job.kind === 'game' && props.job.phase === 'awaiting_installer')
@@ -56,6 +56,9 @@ function cancel() {
       </ol>
       <p class="detail">{{ t(job.kind === 'migoto' ? 'migoto.download.finishing' : 'download.job.cannotCancelInstall') }}<template v-if="!job.installProgress && display.detail"> · {{ display.detail }}</template></p>
     </template>
+    <p v-if="job.kind === 'launcherInstaller' && job.phase === 'complete'" class="detail">
+      {{ t('download.launcherInstaller.destination') }} <bdi dir="ltr"><code>{{ job.destinationPath }}</code></bdi>
+    </p>
     <details v-if="job.error || job.phase === 'failed'" class="detail">
       <summary>{{ t('download.job.details') }}</summary>
       <p>

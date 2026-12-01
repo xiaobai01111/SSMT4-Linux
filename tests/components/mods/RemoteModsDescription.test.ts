@@ -1,8 +1,8 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import { defaults } from '@/preferences'
+import { defaults } from '@/desktop/preferences'
 import { usePreferencesStore } from '@/stores/preferences'
-import type { RemoteModImage } from '../../../src/mods'
+import type { RemoteModImage } from '../../../src/features/mods/model'
 import { remoteHost, remoteItem, remoteReady, sites } from './remote'
 import { button, diagnosticId, element, game, mountMods, notifications, otherGame, select, t } from './workspace'
 

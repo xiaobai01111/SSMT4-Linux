@@ -1,7 +1,7 @@
 import { expect, onTestFinished, test, vi } from 'vitest'
-import GameSettingsDialog from '../../../src/components/games/GameSettingsDialog.vue'
-import type { IpcFailure } from '../../../src/desktop'
-import { profileDefaults, profileKey } from '../../../src/game-settings/profile'
+import GameSettingsDialog from '../../../src/components/games/profile/GameSettingsDialog.vue'
+import type { IpcFailure } from '../../../src/desktop/bridge'
+import { profileDefaults, profileKey } from '../../../src/features/games/profile'
 import { mountSurface } from '../support/mount'
 import { button, enter, field, installed, installStatus, notice, resource, t } from './fixtures'
 
@@ -44,10 +44,11 @@ test('修改真实草稿；保存等待期间不可关闭，失败保留修改�
   const read = vi.fn(async () => ({ value: profileDefaults(target.id, target.name) }))
   const save = vi.fn<(id: string, payload: string) => Promise<IpcFailure | { value: null }>>()
   const closed = vi.fn()
+  const write = vi.fn<NonNullable<Window['ssmt4Logging']>['write']>().mockResolvedValue(undefined)
   const { root } = await mountSurface(GameSettingsDialog, {
     props: { game: target, status: installStatus({ installed }), initialSection: 'info',
       readError: '', reading: false, refresh: vi.fn(), onClosed: closed },
-    globals: { ssmt4Desktop: { gameProfiles: { read, save } } },
+    globals: { ssmt4Desktop: { gameProfiles: { read, save } }, ssmt4Logging: { write } },
   })
   const dialog = root.querySelector('dialog')!
   await vi.waitFor(() => expect(root.querySelector('.editor-sync')?.textContent).toBe(t('game.settings.synchronized')))
@@ -65,18 +66,25 @@ test('修改真实草稿；保存等待期间不可关闭，失败保留修改�
   const cancel = new Event('cancel', { cancelable: true })
   dialog.dispatchEvent(cancel)
   expect(cancel.defaultPrevented).toBe(true)
+  expect(write).not.toHaveBeenCalled()
   // 该取消事件是 Escape 的原生入口；拒绝保存后才恢复可关闭状态。
-  pending.resolve({ error: '测试：配置文件不可写' })
+  const operationId = 'aa2c81ec-c245-49cb-bd11-132a976c9704'
+  pending.resolve({ error: '测试：配置文件不可写 [诊断 ' + operationId + ']', operationId })
   await notice('测试：配置文件不可写')
   expect(dialog.open).toBe(true)
   expect(field<HTMLInputElement>(root, 'game.info.displayName').value).toBe('Atlas Edited')
   // 保存失败既保留当前编辑，也绝不能把它标记为同步。
   expect(root.querySelector('.editor-sync')?.textContent).toBe(t('game.settings.unsaved'))
+  expect(write).not.toHaveBeenCalled()
 
   // 只有第二次成功的回执前移已同步的快照；它不自动关闭编辑器。
   button(root, 'game.settings.save').click()
   await vi.waitFor(() => expect(dialog.querySelector('.el-message')?.textContent).toContain(t('game.profile.saved')))
   expect(root.querySelector('.editor-sync')?.textContent).toBe(t('game.settings.synchronized'))
+  expect(write).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    level: 'INFO', module: 'ui', event: 'game.profile.saved', message: '游戏配置已保存。',
+  }))
+  expect(JSON.stringify(write.mock.calls)).not.toContain('Atlas Edited')
   const [id, payload] = save.mock.lastCall!
   expect(id).toBe(target.id)
   expect(JSON.parse(payload)).toMatchObject({ info: { configName: target.id, displayName: 'Atlas Edited' } })

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ElDialog } from 'element-plus'
+import { ElDialog } from 'element-plus/es/components/dialog/index'
 import { usePreferencesStore } from '@/stores/preferences'
 import english from '../../../locales/onboarding/en.json'
 import chinese from '../../../locales/onboarding/zh-CN.json'

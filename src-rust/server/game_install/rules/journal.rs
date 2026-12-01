@@ -27,6 +27,13 @@ pub(super) struct Change {
     pub before: Option<Blob>,
     pub after: Option<Blob>,
 }
+
+impl Change {
+    fn replace_asset(&mut self, mut blob: Blob) {
+        blob.mode = self.after.as_ref().map_or(blob.mode, |old| old.mode);
+        self.after = Some(blob);
+    }
+}
 #[derive(PartialEq, Serialize, Deserialize)]
 pub(super) enum Phase {
     Applying,
@@ -39,6 +46,8 @@ pub(super) struct Journal {
     pub revision: String,
     pub phase: Phase,
     pub launcher: Option<String>,
+    #[serde(default)]
+    pub steam_deck: bool,
     // 顺序单独记录，多个字段动作命中同一文件时仍只需一次原子写入。
     #[serde(default)]
     moves: Vec<(String, String)>,
@@ -54,6 +63,7 @@ impl Journal {
             revision,
             phase: Phase::Applying,
             launcher: None,
+            steam_deck: false,
             moves: Vec::new(),
             order: Vec::new(),
             files: BTreeMap::new(),
@@ -129,16 +139,16 @@ impl Journal {
             Action::Disable { path } => self.disable(dirs, path),
             Action::Install { path, url, size, sha256 } => {
                 let file = self.touch(dirs, path)?;
-                let mut blob = disk::download(manager, dirs.1, (url, *size, sha256))?;
-                if let Some(old) = &file.after {
-                    blob.mode = old.mode;
-                }
-                file.after = Some(blob);
+                file.replace_asset(disk::download(manager, dirs.1, (url, *size, sha256))?);
                 Ok(())
             }
             Action::SetField { path, .. } | Action::ReplaceText { path, .. } => self.modify(dirs, path, rule),
             Action::Launcher { path } => {
                 self.launcher = Some(path.clone());
+                Ok(())
+            }
+            Action::SteamDeck {} => {
+                self.steam_deck = true;
                 Ok(())
             }
             Action::Middleware { .. } => Ok(()),

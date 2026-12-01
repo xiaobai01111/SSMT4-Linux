@@ -4,10 +4,10 @@ mod capture;
 mod publication;
 mod source;
 
-pub(super) use capture::capture;
+pub(super) use capture::{candidate, capture};
 pub(super) use publication::resume_with;
 
-use super::{Item, Snapshot, installs, invalid, personal, sql};
+use super::{Item, Snapshot, directory_imports, installs, invalid, personal, sql};
 use crate::server::{
     config::DATABASE_FILE,
     database::{self, Database},
@@ -32,10 +32,10 @@ pub(super) const KIND: &str = "database";
 pub(super) const KEY: &str = "schema";
 
 pub(super) fn is_kind(kind: &str) -> bool {
-    kind == KIND || personal::is_kind(kind) || installs::is_kind(kind)
+    kind == KIND || kind == directory_imports::KIND || personal::is_kind(kind) || installs::is_kind(kind)
 }
 
-fn schema_value() -> Value {
+pub(super) fn schema_value() -> Value {
     // 已验证的旧版与当前版具有相同逻辑身份，自动升级本身不是外部编辑。
     json!({"formatVersion": 1, "schema": "embedded"})
 }
@@ -102,6 +102,7 @@ fn apply_row(data: &Path, db: &Connection, item: &Item) -> io::Result<()> {
         KIND if item.key == KEY && item.value == schema_value() => Ok(()),
         kind if personal::is_kind(kind) => personal::restore_db(db, item),
         kind if installs::is_kind(kind) => installs::restore_db(data, db, item),
+        directory_imports::KIND => directory_imports::restore(data, db, item),
         _ => Err(invalid("不允许重放此类数据库记录")),
     }
 }
@@ -175,14 +176,14 @@ fn work_directory(config: &Path) -> io::Result<TempDir> {
 }
 
 pub(super) fn stage<'a>(
-    data: &Path,
-    config: &Path,
+    (data, config): (&Path, &Path),
+    rebuild: bool,
     checked: impl FnOnce(Snapshot) -> io::Result<Vec<&'a Item>>,
 ) -> io::Result<Option<(Staged, Vec<&'a Item>)>> {
     let root = directory(config)?;
     let before = group(&root)?;
     let path = config.join(DATABASE_FILE);
-    let source = Source::inspect(&path, before[0])?;
+    let source = Source::inspect(&path, before[0], rebuild)?;
     let merge = prepare_merge((config, &path), (&root, &source))?;
     let snapshot = capture::before_publication((data, config), merge.as_ref().map(|(db, _)| db))?;
     let items = checked(snapshot)?;
@@ -215,7 +216,7 @@ impl Staged {
         self.work.path().file_name().and_then(OsStr::to_str)
     }
 
-    pub(super) fn publish(self) -> io::Result<()> {
+    pub(super) fn publish(self, before: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
         let Self { config, root, work, mode } = self;
         match mode {
             Publish::Merge { db, main } => {
@@ -229,7 +230,7 @@ impl Staged {
             Publish::Replace => {
                 let work = work.keep();
                 identified(&config, &root)?;
-                publish_with(&root, &directory(&work)?, || Ok(()))
+                publish_with(&root, &directory(&work)?, before)
             }
         }
     }
@@ -260,16 +261,16 @@ mod tests {
             sidecar?;
         }
         let item = Item { kind: KIND.into(), key: KEY.into(), value: schema_value() };
-        let (mut staged, _) = stage(config, config, |_| Ok(vec![&item]))?.expect("选择应生成替换暂存");
+        let (mut staged, _) = stage((config, config), false, |_| Ok(vec![&item]))?.expect("选择应生成替换暂存");
         let id = staged.id().expect("替换需要日志标识").to_owned();
         drop(staged);
         let archive = config.join(&id).join(ORIGINAL);
         // 模拟第一条日志已持久移动、主库尚未发布时被中断。
         let moved = fs::rename(config.join(FILES[1]), archive.join(FILES[1]));
         moved?;
-        resume_with(config, &id, || Ok(()))?;
+        resume_with(config, &id, |_| Ok(()))?;
         // 再执行一次，不应重新保全已移动的任何一个成员。
-        resume_with(config, &id, || Ok(()))?;
+        resume_with(config, &id, |_| Ok(()))?;
         // 保存下来的日志字节应和现场一致，且不能留在新主库旁。
         for name in &FILES[1..] {
             let saved = fs::read(archive.join(name))?;

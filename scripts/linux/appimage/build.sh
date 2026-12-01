@@ -14,8 +14,8 @@ bash /pack/appimage/stage-libraries.sh "$appdir/app"
 # FUSE 挂载不支持 setuid；便携包使用 Chromium 的用户命名空间沙箱。
 rm -f -- "$appdir/app/runtime/chrome-sandbox"
 install -m 755 /pack/appimage/AppRun "$appdir/AppRun"
-install -m 644 /payload/integration/ssmt4-linux.desktop "$appdir/ssmt4-linux.desktop"
-# 根目录图标名与 Desktop Entry 的 Icon 键一致，不重复存放原图。
+# 桌面集成工具会将 AppDir 入口替换为宿主上的 AppImage 路径。
+sed 's/^Exec=.*/Exec=AppRun/' /payload/integration/ssmt4-linux.desktop > "$appdir/ssmt4-linux.desktop"
 ln -s app/public/icon.png "$appdir/ssmt4-linux.png"
 ln -s ssmt4-linux.png "$appdir/.DirIcon"
 

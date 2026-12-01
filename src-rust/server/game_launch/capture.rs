@@ -1,6 +1,7 @@
 //! 游戏执行器的私有帧被转发到当前全局写者。
 
 mod protocol;
+mod raw_output;
 mod warning;
 mod writer;
 
@@ -14,8 +15,8 @@ use std::{
     time::Instant,
 };
 use warning::{Loss, Warning};
-use writer::Writer;
-pub(super) use writer::{FD_ENV, native_settings};
+pub(super) use writer::FD_ENV;
+use writer::{Writer, native_settings};
 
 // 进程终态与日志通道状态独立，写入失败不改变启动结果。
 pub(super) struct Capture<'a> {
@@ -37,6 +38,17 @@ impl<'a> Capture<'a> {
     fn with_writer(app: &'a str, writer: Writer) -> Self {
         // 启动准备阶段还没有监督器 PID，转发故障仍属于本次会话。
         Self { writer, app, pid: None, exited: false, counted: false, loss: Loss::default(), failed: false, start: Instant::now() }
+    }
+
+    pub(super) fn settings(&mut self, token: &str) -> Value {
+        let mut settings = native_settings();
+        // 私密日志位置失效时，仍交付原有采集配置和实际启动回执。
+        match raw_output::settings(self.app, token) {
+            Ok(Some(raw)) => settings["rawOutput"] = raw,
+            Ok(None) => (),
+            Err(_) => self.loss.raw_output_incomplete = true,
+        }
+        settings
     }
 
     pub(super) fn opened(&self, name: Option<&str>) {
@@ -127,6 +139,11 @@ impl<'a> Capture<'a> {
         // Node 只发送一次累计快照；重复或补发的终帧不能把计数翻倍。
         self.counted = true;
         self.loss.collector_dropped = self.loss.collector_dropped.max(counts.discarded());
+        // 原始字节的写入结果不改变统一日志的弃置计数。
+        if let Some(raw) = &counts.raw_output {
+            self.loss.raw_output_truncated |= raw.truncated;
+            self.loss.raw_output_incomplete |= raw.incomplete;
+        }
         let message = if counts.incomplete() {
             self.collector_incomplete();
             "采集器已报告统计，但未确认排空"

@@ -103,7 +103,7 @@ fn assert_imported_member_is_skipped(
     assert!(journal.recover().is_err());
     let old = fs::File::open(path.join("game.json"))?;
     let stamp = serde_json::to_string(&FileMark::capture(&old)?)?;
-    let sql = "UPDATE game_tasks SET legacy_mark=?2 WHERE job_id=?1";
+    let sql = "UPDATE download_tasks SET legacy_mark=?2 WHERE job_id=?1 AND kind='game'";
     let updated = db.execute(sql, params![id, stamp])?;
     assert_eq!(updated, 1);
     // 模拟导入已经解绑旧文件；回放不能被迫回读已清理的日志。

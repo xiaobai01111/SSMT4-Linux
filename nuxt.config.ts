@@ -3,7 +3,7 @@ import type { Server } from 'node:net'
 import { addTemplate, createResolver, resolveFiles } from 'nuxt/kit'
 import type { Nuxt } from 'nuxt/schema'
 import { translate } from './locales/translate.mjs'
-import { validateRoutes } from './src/router'
+import { validateRoutes } from './src/router/validate.ts'
 
 const { resolve } = createResolver(import.meta.url)
 const viewsDir = resolve('./src/views')
@@ -23,7 +23,7 @@ async function setStartupMark(nuxt: Nuxt) {
 
   nuxt.options.devServer.loadingTemplate = renderStartup
   // iframe 内的动画不负责页面导航，移除独立编译页专有的重载探针。
-  const animation = renderStartup({ loading: 'SSMT4 Linux' })
+  const animation = renderStartup({ loading: 'SSMT4-Linux' })
     .replace(/<script>if\(!window\.frameElement\)[\s\S]*?<\/script>/, '')
     .replaceAll('&', '&amp;').replaceAll('"', '&quot;')
   // 放在 Vue 挂载根外，由 Nuxt 在初始路由的 Suspense 结束时移除。
@@ -35,7 +35,7 @@ async function setStartupMark(nuxt: Nuxt) {
       body:has(> #__nuxt-loader) > #__nuxt { visibility: hidden; }
     </style>
     ${orbit}
-    <iframe title="SSMT4 Linux" sandbox="allow-scripts" srcdoc="${animation}"></iframe>
+    <iframe title="SSMT4-Linux" sandbox="allow-scripts" srcdoc="${animation}"></iframe>
   ` }))
   nuxt.options.spaLoadingTemplate = template.dst
 }
@@ -82,7 +82,7 @@ const config = defineNuxtConfig({
   app: {
     cdnURL: './',
     head: {
-      title: 'SSMT4 Linux',
+      title: 'SSMT4-Linux',
       link: [{ rel: 'icon', type: 'image/png', href: './icon.png' }],
     },
   },
@@ -90,7 +90,11 @@ const config = defineNuxtConfig({
   devtools: { enabled: false },
   $development: { devtools: { enabled: true } },
   experimental: { spaLoadingTemplateLocation: 'body' },
+  // 开发端提前发现按需向导的组件依赖，避免首次显示时再次打包并整页重载。
+  vite: { optimizeDeps: { entries: [resolve('./src/components/onboarding/OnboardingWizard.vue')] } },
   srcDir: 'src/',
+  imports: { dirs: ['composables/**'] },
+  pinia: { storesDirs: ['stores/**'] },
   typescript: { nodeTsConfig: { compilerOptions: { types: ['node'] } } },
   modules: ['@pinia/nuxt'],
   plugins: ['~/main'],

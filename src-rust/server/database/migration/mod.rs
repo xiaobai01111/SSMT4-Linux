@@ -3,11 +3,15 @@
 mod backup;
 mod catalog;
 mod history;
+mod legacy;
 mod snapshot;
 
 use super::{DatabaseError, DatabaseResult, guarded};
 use crate::server::logging::{Event, Level};
+#[cfg(ssmt4_database_dev)]
+pub(super) use catalog::require_development_marker;
 use catalog::{Catalog, State};
+pub(in crate::server) use legacy::{pre_refactor, stage_pre_refactor};
 use refinery_core::{Report, Runner};
 use rusqlite::{Connection, Transaction};
 use std::{io::Write, path::Path};

@@ -232,6 +232,7 @@ fn rejects_retired_or_unverified_history_without_write() -> TestResult {
     for (names, details) in [
         (&["baseline"][..], ["旧版数据库需要手动重建", "备份并移开原 ssmt4.sqlite3"]),
         (&["library"][..], ["迁移历史不匹配", "校验和"]),
+        (&["launcher"][..], ["迁移历史不匹配", "校验和"]),
     ] {
         let app = App::new()?;
         let path = app.database();

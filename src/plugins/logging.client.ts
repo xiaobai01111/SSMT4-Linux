@@ -1,4 +1,4 @@
-import { createLogger, errorDetails, rendererErrors } from '../logging.ts'
+import { createLogger, errorDetails, rendererErrors } from '../diagnostics/logging.ts'
 
 // 只接收会影响页面执行或显示的资源，地址服从统一日志的字段限额。
 function resourceFailure(event: Event) {
@@ -59,6 +59,15 @@ export default defineNuxtPlugin({
     nuxtApp.hook('vue:error', (error, _instance, info) => frameworkError(error, rendererErrors.vue, info))
     nuxtApp.hook('app:error', error => frameworkError(error, rendererErrors.app))
     nuxtApp.vueApp.onUnmount(collectWindowErrors(log, seen))
+    // 首次加载及应用启动时恢复深链接不属于用户切换。
+    nuxtApp.hook('app:mounted', () => {
+      // 只记录已提交的页面切换；名称来自路由表，不读取 URL、参数或历史状态。
+      const stop = nuxtApp.$router.afterEach((to, from, failure) => {
+        if (failure || typeof to.name !== 'string' || typeof from.name !== 'string' || to.name === from.name) return
+        void log.info({ module: 'frontend.router', event: 'navigation', message: `页面导航：${from.name} → ${to.name}` })
+      })
+      nuxtApp.vueApp.onUnmount(stop)
+    })
     return { provide: { log } }
   },
 })

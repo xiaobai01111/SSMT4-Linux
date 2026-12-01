@@ -41,8 +41,10 @@ python3 -B src-rust/tests/fixtures/http/download_server.py /tmp/独占测试目�
 先启动上面的服务并等 `ports` 出现。然后在仓库根目录运行：
 
 ```sh
-python3 -B src-rust/tests/fixtures/download_center_seed.py target/debug/ssmt4-linux "$h" "$http"
+python3 -B src-rust/tests/fixtures download.seed target/debug/ssmt4-linux "$h" "$http"
 ```
+
+从其他工作目录运行时可使用夹具目录的绝对路径；二进制及数据目录仍相对于调用者的工作目录解析。
 
 `$h` 必须是空的临时 HOME；`$http` 是上述进程独占的服务目录。脚本为三类组件准备活动来源和缓存；无后缀 URL 通过 `"archive": "proton.tar.gz"` 等规则绑定本目录的归档，支持 Range、ETag 和请求日志。默认 Proton 为含可执行入口的 gzip tar；DXVK 为带 `x64/dxgi.dll` 的 ZIP（SHA-512）；VKD3D 为带 `x86/d3d12.dll` 和 `x64/d3d12core.dll` 的 zstd tar。测试 DLL 具有 PE/COFF 头，不是改名的文本。
 

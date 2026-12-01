@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics'
+import { handledFailure } from '@/diagnostics/operations'
 import 'daisyui/components/button.css'
 import 'daisyui/components/badge.css'
 import 'daisyui/components/card.css'
-import type { SystemInfo } from '@/desktop'
+import type { SystemInfo } from '@/desktop/bridge'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
 import SystemAdapterCard from '@/components/settings/system/SystemAdapterCard.vue'

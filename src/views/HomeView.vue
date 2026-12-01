@@ -3,9 +3,9 @@ import 'daisyui/components/button.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import ContentBackdrop from '@/components/layout/ContentBackdrop.vue'
 import GameIcon from '@/components/games/GameIcon.vue'
-import GameSettingsDialog from '@/components/games/GameSettingsDialog.vue'
-import { gameBackground } from '@/game-settings/info'
+import { gameBackground } from '@/features/games/info'
 
+const GameSettingsDialog = defineAsyncComponent(() => import('@/components/games/profile/GameSettingsDialog.vue'))
 const settingsSection = ref<'info' | 'install' | null>(null)
 const menu = useTemplateRef<HTMLElement>('menu')
 const pins = useTemplateRef<HTMLElement>('pins')
@@ -18,13 +18,22 @@ const customBackground = computed(() => gameBackground(saved.infoFor(current.val
 
 const t = useUiText()
 const { status, reading, readError, refresh: loadStatus } = useGameInstallStatus(() => current.value?.id)
-const label = computed(() => status.value?.installed ? 'game.home.manageInstall' : 'game.settings.installTab')
+const installed = computed(() => status.value?.installed), imported = computed(() => status.value?.imported)
+const label = computed(() => imported.value ? `game.import.${imported.value.state}`
+  : installed.value ? 'game.home.manageInstall' : 'game.settings.installTab')
 const { available, configured, phase, start, stop } = useGameStart(
   () => current.value, () => settingsSection.value !== null,
 )
-const showGameAction = computed(() => available && current.value && (phase.value !== 'idle' || configured.value || status.value?.installed?.online))
-const gameActionEnabled = computed(() => !busy.value && (phase.value === 'running'
-  || (phase.value === 'idle' && status.value?.maintenance?.phase !== 'running')))
+const launchable = computed(() => {
+  // 正文离线不影响独立的 C: 启动器；普通外部绑定必须通过宿主的根目录和入口检查。
+  if (installed.value?.entryInPrefix) return installed.value.online
+  if (imported.value) return !imported.value.associated && imported.value.state === 'ready'
+  return configured.value || installed.value?.online
+})
+const showGameAction = computed(() => available && current.value && (phase.value !== 'idle' || launchable.value))
+const launchLocked = computed(() => status.value?.maintenance?.phase === 'running' ||
+  ['checking', 'applying'].includes(status.value?.externalUpdate?.phase ?? ''))
+const gameActionEnabled = computed(() => !busy.value && (phase.value === 'running' || (phase.value === 'idle' && !launchLocked.value)))
 const gameActionLabels: Record<typeof phase.value, string> = {
   checking: 'game.launch.checking',
   unavailable: 'game.launch.statusUnavailable',
@@ -134,7 +143,7 @@ useHead(() => ({ title: t('game.home.title') }))
       <div class="launch-bar__actions">
         <button v-if="showGameAction" class="launch-bar__download" type="button" aria-live="polite"
           :disabled="!gameActionEnabled" @click="phase === 'running' ? stop() : start()">
-          {{ t(gameActionLabels[phase]) }}
+          {{ t(phase === 'idle' && (installed?.entryInPrefix || imported?.prefixLauncher) ? 'game.import.startLauncher' : gameActionLabels[phase]) }}
         </button>
         <button
           type="button"
@@ -144,7 +153,7 @@ useHead(() => ({ title: t('game.home.title') }))
           :disabled="!loaded || busy || !current"
           @click="settingsSection = 'install'"
         >
-          <AppIcon name="download" />
+          <AppIcon :name="imported ? 'folder' : 'download'" />
           {{ t(label) }}
         </button>
         <span class="launch-bar__divider" aria-hidden="true"></span>
@@ -159,7 +168,8 @@ useHead(() => ({ title: t('game.home.title') }))
     </div>
 
     <GameSettingsDialog v-if="settingsSection" :key="current?.id" :initial-section="settingsSection" :game="current"
-      :status="status" :read-error="readError" :reading="reading" :refresh="loadStatus" @closed="closeSettings" />
+      :status="status" :read-error="readError" :reading="reading" :refresh="loadStatus"
+      :start-launcher="available && phase === 'idle' ? start : undefined" @closed="closeSettings" />
     <div id="game-menu" ref="menu" class="app-popover app-popover--menu home__popover--menu" popover="auto">
       <button v-if="current" type="button" :disabled="busy" @click="removeCurrent">{{ t('game.home.remove') }}</button>
       <NuxtLink :to="{ name: 'about' }">{{ t('game.home.about') }}</NuxtLink>

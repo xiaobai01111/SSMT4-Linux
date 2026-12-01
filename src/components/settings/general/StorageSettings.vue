@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import AppearanceGroup from '@/components/settings/shared/AppearanceGroup.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import { useStorageStore } from '@/stores/storage'
+import { useStorageStore } from '@/stores/storage/locations'
 
 const storage = useStorageStore()
 const t = useUiText()

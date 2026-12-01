@@ -1,5 +1,6 @@
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { nextTick } from 'vue'
+import { guidedGame, importedDirectory, installed, installStatus } from '../games/fixtures'
 import { atlas, button, diagnosticId, element, game, gameDirectory, localReady, localRows, loose, mountMods, notifications, sectionTab, select, snapshot, t, taskId, workspaceHost, zebra } from './workspace'
 
 const path = '/mods?tab=settings'
@@ -128,6 +129,31 @@ test.each([
   expect(toggle.disabled).toBe(true)
   toggle.click()
   expect(host.gameProfiles.save).not.toHaveBeenCalled()
+})
+
+test.each([
+  { name: 'C: 仅关联目录', installed: { ...installed, entryInPrefix: true } as const,
+    imported: { ...importedDirectory, jobId: installed.jobId, associated: true, entry: '' },
+    enabled: false, hint: 'game.launch.publisherBodyRequired' },
+  { name: 'C: 正文可用', installed: { ...installed, entryInPrefix: true } as const,
+    imported: { ...importedDirectory, jobId: installed.jobId, associated: true },
+    enabled: true, hint: 'game.launch.prefixLauncher.migoto' },
+  { name: 'Prefix 启动器', installed: guidedGame.installation, imported: null,
+    enabled: true, hint: 'game.launch.prefixLauncher.migoto' },
+  { name: 'Prefix 启动器离线', installed: { ...guidedGame.installation, online: false }, imported: null,
+    enabled: false, hint: 'game.launch.migotoUnavailable' },
+])('官方启动器 Mod 开关根据当前任务的本体状态更新（$name）', async (row) => {
+  const host = workspaceHost()
+  host.downloads.gameStatus.mockResolvedValue({ value: installStatus({ gameId: game.id, installed: row.installed, imported: row.imported }) })
+  const { root } = await mountMods(host, path)
+  const panel = element(root, '.mod-settings-panel')
+  const toggle = element<HTMLInputElement>(panel, '.game-toggle-control input')
+  await vi.waitFor(() => expect(panel.textContent).toContain(t(row.hint)))
+  expect(toggle.disabled).toBe(!row.enabled)
+  // 从模组页打开开关应直接保存同一游戏；不可用状态不能发起保存。
+  toggle.click()
+  if (row.enabled) await vi.waitFor(() => expect(toggle.checked).toBe(true))
+  else expect(host.gameProfiles.save).not.toHaveBeenCalled()
 })
 
 test('设置显示受管目录，下载与导入器管理跳转到不同设置分区', async () => {

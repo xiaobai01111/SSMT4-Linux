@@ -131,7 +131,7 @@ pub(in crate::server::game_install) fn check_evidence(file: &File, record: &Inst
     inspect_verified(BufReader::new(file), record, |Member(path, _, sum)| {
         use super::member::Sum;
         use crate::server::game_install::manifest;
-        manifest::validate_path(path)?;
+        manifest::validate_path(path.strip_prefix("C:/").unwrap_or(path))?;
         let valid = match sum {
             Sum::Sha256(hash) => manifest::hex(hash, 64),
             Sum::Md5(hash) => manifest::hex(hash, 32),
@@ -142,6 +142,19 @@ pub(in crate::server::game_install) fn check_evidence(file: &File, record: &Inst
         Ok(())
     })
     .map(|_| ())
+}
+
+fn prefix_member(record: &Installed, member: Member<'_>, seen: &mut bool) -> io::Result<()> {
+    if !member.0.starts_with("C:/") {
+        return Ok(());
+    }
+    // 认证整份清单并不赋予遍历 Prefix 的权限；只认登记入口的一条 SHA-256。
+    if member.0 != record.entry || *seen || !matches!(member.2, super::Sum::Sha256(_)) {
+        return Err(invalid("校验清单包含未获授权的前缀成员"));
+    }
+    record.validate_entry()?;
+    *seen = true;
+    Ok(())
 }
 
 fn inspect_verified(
@@ -157,10 +170,15 @@ fn inspect_verified(
         return Err(invalid("校验清单不属于此安装"));
     }
     let mut count = 0;
+    let mut saw_prefix = false;
     while next(&mut r, &mut bytes)? {
         let member: Member<'_> = serde_json::from_slice(&bytes)?;
+        prefix_member(record, member, &mut saw_prefix)?;
         member_check(member)?;
         count += 1;
+    }
+    if record.prefix_entry().is_some() != saw_prefix {
+        return Err(invalid("校验清单缺少已登记的前缀入口"));
     }
     if count == 0 {
         return Err(invalid("校验清单没有游戏文件"));

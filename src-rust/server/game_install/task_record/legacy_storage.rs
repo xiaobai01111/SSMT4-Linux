@@ -26,8 +26,8 @@ pub(super) fn register(db: &Connection, (id, stage): (i64, &Isolation<'_>), sour
     let location = serde_json::to_string(&(stage.token(), stage.identity()?))?;
     let stamp = serde_json::to_string(original)?;
     // 父记录、原印记和隔离身份不可分批提交，否则强杀后无法定位已移走的原件。
-    let sql = "INSERT INTO game_tasks(job_id,record,updated_ns,legacy_mark,legacy_stage)
-        VALUES(?1,?2,?3,?4,?5)";
+    let sql = "INSERT INTO download_tasks(job_id,kind,record,updated_ns,legacy_mark,legacy_stage)
+        VALUES(?1,'game',?2,?3,?4,?5)";
     let changed = db.execute(sql, params![id, text, nanos(time)?, stamp, location]).map_err(io::Error::other)?;
     if changed != 1 {
         return Err(io::Error::other("未能提交旧游戏父任务"));
@@ -36,7 +36,7 @@ pub(super) fn register(db: &Connection, (id, stage): (i64, &Isolation<'_>), sour
 }
 
 pub(super) fn resume(db: &Connection, (id, dir): Task<'_>) -> io::Result<()> {
-    let sql = "SELECT legacy_mark,legacy_stage FROM game_tasks WHERE job_id=?1 AND legacy_stage IS NOT NULL";
+    let sql = "SELECT legacy_mark,legacy_stage FROM download_tasks WHERE job_id=?1 AND kind='game' AND legacy_stage IS NOT NULL";
     let waiting: Option<(String, String)> = db.query_row(sql, [id], |row| row.try_into()).optional().map_err(io::Error::other)?;
     let Some((stamp, location)) = waiting else {
         return Ok(());
@@ -98,7 +98,7 @@ fn move_original(stage: &Isolation<'_>, original: &FileMark) -> io::Result<()> {
 
 fn finish(db: &Connection, id: i64) -> io::Result<()> {
     // 只清隔离位置；未来的下载恢复仍需从原印记识别旧版已完成记录。
-    let sql = "UPDATE game_tasks SET legacy_stage=NULL WHERE job_id=?1";
+    let sql = "UPDATE download_tasks SET legacy_stage=NULL WHERE job_id=?1 AND kind='game'";
     let changed = db.execute(sql, [id]).map_err(io::Error::other)?;
     if changed != 1 {
         return Err(invalid());

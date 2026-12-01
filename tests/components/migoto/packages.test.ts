@@ -1,8 +1,8 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import MigotoPackages from '@/components/settings/MigotoPackages.vue'
-import type { IpcFailure } from '@/desktop'
-import type { MigotoVersion } from '@/migoto'
+import MigotoPackages from '@/components/settings/migoto/MigotoPackages.vue'
+import type { IpcFailure } from '@/desktop/bridge'
+import type { MigotoVersion } from '@/features/mods/migoto'
 import { mountSurface } from '../support/mount'
 import { action, at, core, desktopMigoto, expectFailure, failure, gimi, panel, row, t, version } from './fixtures'
 

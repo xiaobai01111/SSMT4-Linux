@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics'
-import { showNotification } from '@/feedback'
+import { handledFailure } from '@/diagnostics/operations'
+import { showNotification } from '@/features/feedback/notifications'
 import 'daisyui/components/card.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 

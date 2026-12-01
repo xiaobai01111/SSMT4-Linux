@@ -46,12 +46,12 @@ fn range_end(id: i64, range: Range) -> io::Result<i64> {
     }
 }
 
-// 编号空间独立于物理目录；已清理的终态记录也保留整个预约区间。
+// 父记录的预约区间在缓存删除后仍有效；其他下载只占用自己的编号，不解析其正文。
 pub(crate) fn high_water(db: &Connection) -> io::Result<i64> {
-    // SQL 枚举已脱离缓存的任务，每行只解码编号区间，不创建完整父记录。
-    let mut stmt = db.prepare("SELECT job_id,record FROM game_tasks").map_err(io::Error::other)?;
+    let mut stmt = db.prepare("SELECT job_id,record FROM download_tasks WHERE kind='game'").map_err(io::Error::other)?;
     let mut rows = stmt.query([]).map_err(io::Error::other)?;
-    let mut highest = 0;
+    let floor = "SELECT ifnull(max(job_id),0) FROM download_tasks";
+    let mut highest: i64 = db.query_row(floor, [], crate::server::database::first_column).map_err(io::Error::other)?;
     while let Some(row) = rows.next().map_err(io::Error::other)? {
         let id = row.get(0).map_err(io::Error::other)?;
         let value = row.get_ref(1).map_err(io::Error::other)?;
@@ -63,7 +63,7 @@ pub(crate) fn high_water(db: &Connection) -> io::Result<i64> {
 
 pub(crate) fn legacy_high_water(db: Option<&Connection>, id: i64, dir: &File) -> io::Result<i64> {
     if let Some(db) = db {
-        let sql = "SELECT EXISTS(SELECT 1 FROM game_tasks WHERE job_id=?1)";
+        let sql = "SELECT EXISTS(SELECT 1 FROM download_tasks WHERE job_id=?1 AND kind='game')";
         let present: bool = db.query_row(sql, [id], crate::server::database::first_column).map_err(io::Error::other)?;
         if present {
             return Ok(id);
@@ -83,9 +83,9 @@ pub(crate) fn members_retired(db: &Connection, id: i64, dir: &File) -> io::Resul
 // 父目录一旦搬盘便不再借旧卷授权；其他同号任务也不能借游戏成功历史回避检查。
 // 快照头只在任务长期凭据落盘后保存，历史又在其后提交；不解析任何过程文件。
 fn archived(db: &Connection, id: i64, dir: &File) -> io::Result<bool> {
-    let sql = "SELECT json_extract(t.record,'$.directory') FROM game_tasks t
+    let sql = "SELECT json_extract(t.record,'$.directory') FROM download_tasks t
         JOIN game_retirements r USING(job_id) JOIN install_history h USING(job_id)
-        WHERE t.job_id=?1 AND h.kind='game' AND h.phase='complete'
+        WHERE t.job_id=?1 AND t.kind='game' AND h.kind='game' AND h.phase='complete'
         AND h.release_id=json_extract(t.record,'$.game_id')
         AND json_type(t.record,'$.directory')='array'";
     let row: Option<String> = db.query_row(sql, [id], crate::server::database::first_column).optional().map_err(io::Error::other)?;

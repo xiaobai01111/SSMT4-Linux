@@ -24,7 +24,7 @@ function quality() {
   // 使用 shell 重定向原始 JSON，分析器和报告文件打开失败都保留非零退出状态。
   const args = ['-c', 'exec fuck-u-code analyze . --format json > "$1"', 'quality', filename]
   if (!check('代码质量分析', 'sh', args)) return
-  check('代码质量门禁', 'jq', ['-ers', '-f', 'scripts/quality-gate.jq', filename])
+  check('代码质量门禁', 'jq', ['-ers', '-f', 'scripts/checks/quality-gate.jq', filename])
 }
 
 // Node 覆盖率包含从未加载的源码；不将测试夹具和声明文件混入分母。
@@ -35,8 +35,8 @@ function unitTests() {
     '--test-coverage-include=locales/*.mjs', '--test-coverage-exclude=electron/tests/**',
     '--test-coverage-exclude=**/*.d.ts', '--test-coverage-lines=80',
     '--test-reporter=spec', '--test-reporter-destination=stdout',
-    '--test-reporter=./scripts/node-test-results.mjs', `--test-reporter-destination=${join(reports, 'unit.json')}`,
-    'electron/tests/*.test.mjs',
+    '--test-reporter=./scripts/checks/node-test-results.mjs', `--test-reporter-destination=${join(reports, 'unit.json')}`,
+    'electron/tests/**/*.test.mjs',
   ])
 }
 
@@ -53,7 +53,7 @@ function integrationTests() {
   // 探针固定读取 .output/public 和 target/debug，使用相同的构建路径。
   if (!check('Nuxt 静态构建', pnpm, ['generate'])) return null
   if (!check('桌面测试宿主构建', 'cargo', ['build', '--locked', '--bin', 'ssmt4-linux', '--target-dir', 'target'])) return null
-  const passed = check('桌面集成与渲染性能', node, ['scripts/test-live-logs.mjs'], {
+  const passed = check('桌面集成与渲染性能', node, ['scripts/checks/desktop/test-live-logs.mjs'], {
     env: { ...process.env, SSMT4_TEST_LOG_SETTINGS_ONLY: '0' },
   })
   return { passed: Number(passed), failed: Number(!passed), skipped: 0 }

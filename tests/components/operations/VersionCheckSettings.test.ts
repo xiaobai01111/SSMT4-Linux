@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import VersionCheckSettings from '@/components/settings/maintenance/VersionCheckSettings.vue'
-import type { ProgramVersions } from '@/desktop'
+import type { ProgramVersions } from '@/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, notice, readText } from './dom'
 

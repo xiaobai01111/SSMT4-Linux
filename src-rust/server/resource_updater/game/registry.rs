@@ -3,7 +3,7 @@
 
 use super::{
     GameVersion, files,
-    model::{DESCRIPTOR, FILE_LIMIT, Game},
+    model::{Config, DESCRIPTOR, FILE_LIMIT, Game, Package, digest},
 };
 use crate::server::database::Database;
 use rusqlite::{Statement, params};
@@ -12,7 +12,7 @@ use std::{collections::BTreeMap, fs::File, io};
 /// 本机手动放入的纯数据包也可注册，不要求携带仓库维护工具。
 pub(super) fn from_folder(root: &File, name: &str) -> io::Result<Option<Game>> {
     let folder = files::directory(root, name)?;
-    let Some((mut game, config)) = read_configuration(&folder, name)? else {
+    let Some((mut game, config, has_prefix_launcher)) = read_configuration(&folder, name)? else {
         return Ok(None);
     };
     // 图标或背景单独被替换时，也要通知前端重新读取资源。
@@ -23,14 +23,31 @@ pub(super) fn from_folder(root: &File, name: &str) -> io::Result<Option<Game>> {
         hashes.push(super::model::digest(&data));
     }
     game.revision = super::model::digest(hashes.join("\n").as_bytes());
+    if has_prefix_launcher && let Some(stamp) = package_stamp(&folder, &game.id, &config)? {
+        // 带启动授权的资源修订还绑定交付单，普通资源保持原有展示修订。
+        game.revision.push(':');
+        game.revision.push_str(&stamp);
+    }
     Ok(Some(game))
 }
 
-pub(super) fn configuration(root: &File, name: &str) -> io::Result<Option<Game>> {
-    Ok(read_configuration(&files::directory(root, name)?, name)?.map(|(game, _)| game))
+fn package_stamp(folder: &File, id: &str, config: &[u8]) -> io::Result<Option<String>> {
+    // 散放的游戏信息仍可展示；只有发布描述符与已读配置一致时才固定交付摘要。
+    let Some(raw) = files::optional(files::read_data(folder, DESCRIPTOR, super::stage::descriptor_limit()))? else {
+        return Ok(None);
+    };
+    let Ok(package) = Package::from_bytes(&raw) else {
+        return Ok(None);
+    };
+    let matches = package.id == id && package.files.iter().any(|file| file.path == "sources.toml" && file.matches(config));
+    Ok(matches.then(|| digest(&raw)))
 }
 
-fn read_configuration(folder: &File, name: &str) -> io::Result<Option<(Game, Vec<u8>)>> {
+pub(super) fn configuration(root: &File, name: &str) -> io::Result<Option<Game>> {
+    Ok(read_configuration(&files::directory(root, name)?, name)?.map(|(game, _, _)| game))
+}
+
+fn read_configuration(folder: &File, name: &str) -> io::Result<Option<(Game, Vec<u8>, bool)>> {
     let Some(config) = files::optional(files::read_data(folder, "sources.toml", 1024 * 1024))? else {
         return Ok(None);
     };
@@ -39,7 +56,9 @@ fn read_configuration(folder: &File, name: &str) -> io::Result<Option<(Game, Vec
     if header.get("type").and_then(toml::Value::as_str) != Some("game") {
         return Ok(None);
     }
-    Ok(Some((Game::from_bytes(name, &config)?, config)))
+    let parsed = Config::from_bytes(&config)?;
+    let has_prefix_launcher = parsed.has_prefix_launcher();
+    Ok(Some((Game::from_config(name, parsed)?, config, has_prefix_launcher)))
 }
 
 /// 在改动活动文件前拒绝另一个目录抢占同一游戏 ID。
@@ -133,16 +152,12 @@ pub(super) fn list(db: &mut Database) -> io::Result<Vec<Game>> {
     games.collect::<rusqlite::Result<_>>().map_err(io::Error::other)
 }
 
+pub(super) type InstallEntry = (String, String, GameVersion, String);
+
 /// 单个安装任务按稳定 ID 查询，不枚举其余游戏的配置和渠道。
-pub(super) fn install_entry(conn: &rusqlite::Connection, id: &str) -> io::Result<Option<(String, String, GameVersion)>> {
+pub(super) fn install_entry(conn: &rusqlite::Connection, id: &str) -> io::Result<Option<InstallEntry>> {
     use rusqlite::OptionalExtension;
-    let decode = |r: &rusqlite::Row<'_>| {
-        let folder = r.get(0)?;
-        let catalog = r.get(1)?;
-        let version = r.get(2)?;
-        Ok((folder, catalog, version))
-    };
-    conn.query_row("SELECT folder, catalog, config_version FROM game_resources WHERE id=?1", [id], decode)
+    conn.query_row("SELECT folder, catalog, config_version, revision FROM game_resources WHERE id=?1", [id], |r| r.try_into())
         .optional()
         .map_err(io::Error::other)
 }

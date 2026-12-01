@@ -4,7 +4,7 @@ import ModOverviewCard from '@/components/mods/ModOverviewCard.vue'
 import ModSettingsPanel from '@/components/mods/ModSettingsPanel.vue'
 import ModSidebar from '@/components/mods/ModSidebar.vue'
 import RemoteModsPanel from '@/components/mods/RemoteModsPanel.vue'
-import { resolveModSection, type ModSection } from '@/mods'
+import { resolveModSection, type ModSection } from '@/features/mods/model'
 
 const route = useRoute()
 const router = useRouter()

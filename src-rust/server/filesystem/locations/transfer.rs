@@ -3,7 +3,7 @@
 //! 下载服务锁必须覆盖源校验、复制以及索引切换；否则两份数据库可能继续各自写入。
 //! 迁移标记只用于识别未提交的目标副本，不能授权删除源目录或占用固定目录。
 
-use super::super::descriptor;
+use super::super::{LAUNCHER_INSTALLERS, descriptor};
 use super::archive::{archive, clear_marker, marker, marker_name, move_entries, sync_renamed, workspace};
 use super::{INDEX, LEGACY_INDEX, METADATA, Paths, Root, copy, user_dir};
 use crate::{
@@ -58,8 +58,8 @@ fn overlaps_control_directories(home: &Path, layout: &Paths) -> bool {
 }
 
 fn separate(new: &Paths) -> bool {
-    let reserved = [new.data.join("electron"), new.data.join("cache"), new.data.join("Game")];
-    // 配置不能落进日志目录、下载缓存或游戏的 Prefix；第三方向导可修改自己的安装目录。
+    let reserved = [new.data.join("electron"), new.data.join("cache"), new.data.join("Game"), new.data.join(LAUNCHER_INSTALLERS)];
+    // 配置不能落进日志目录、下载缓存、启动器安装包目录或游戏的 Prefix。
     let folders = [&new.config, &new.logs];
     !overlap(&new.config, &new.logs) && folders.iter().all(|p| !new.data.starts_with(p) && reserved.iter().all(|root| !overlap(p, root)))
 }
@@ -282,6 +282,7 @@ fn preflight(old: &Paths, new: &Paths) -> io::Result<()> {
     if old.data != new.data || old.config != new.config {
         // 卸载凭据绑定原卷上的目录，不能先复制该登记，再让新卷猜测删除对象。
         crate::server::game_install::registry::check_removal_relocation(&old.config)?;
+        crate::server::game_install::check_external_update_relocation(&old.config)?;
     }
     if old.data != new.data {
         // 游戏发布和整树恢复也按旧卷 inode 确认身份，不复制尚未结清的恢复现场。

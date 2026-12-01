@@ -30,7 +30,7 @@ export async function accessPreferences(root, args, id) {
   return { theme, language, closeToTray, confirmExit, checkUpdatesOnStart, appearance: appearanceSnapshot(appearance) }
 }
 
-export function bindPreferences(contents, page, { root, access, previewTitlebarHeight }) {
+export function bindPreferences(contents, page, { root, initial, access, previewTitlebarHeight }) {
   bindGithubToken(contents, page, { root })
   let pending = Promise.resolve()
   // 拖动只改当前窗口。和持久化通道一样，预览也须核对调用文档和数值范围。
@@ -49,8 +49,11 @@ export function bindPreferences(contents, page, { root, access, previewTitlebarH
     if (args.length && !(args.length === 2 && allowed(args[0], args[1]))) return null
     // 失败回执只属于本次写入；队列继续接受后续读写。
     const saving = args.length > 0
+    // 首次合法读取复用建窗时已应用的快照；先写入也会作废快照，刷新仍重新读盘。
+    const startup = saving ? null : initial
+    initial = null
     const trace = operation(contents, { module: 'preferences', event: saving ? 'save' : 'read', code: 'ELECTRON_PREFERENCES' }, !saving)
-    pending = pending.then(async () => trace.success(await access(args, trace.id), true))
+    pending = pending.then(async () => trace.success(startup ?? await access(args, trace.id), true))
       .catch(error => trace.failure(error, { native: error.native, message: error.native ? error.message : (saving ? '保存界面偏好失败。' : '读取界面偏好失败。') }))
     return pending
   })

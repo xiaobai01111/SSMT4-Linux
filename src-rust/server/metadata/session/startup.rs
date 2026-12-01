@@ -85,6 +85,7 @@ pub(super) fn exclusive(id: &str) -> io::Result<Report> {
     objects::check(&store)?;
     // 恢复跨卷写入中断的回执后才比较；合法的源提交无需再由用户认可。
     groups::reconcile(&mut store, &snapshot)?;
+    scan::adopt_imports(&mut store, &mut snapshot)?;
     mark_started(&mut store, id)?;
     let report = scan::build(&store, snapshot)?;
     let report = apply_pending(&mut store, report)?;

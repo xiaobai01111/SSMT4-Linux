@@ -1,7 +1,6 @@
-//! 应用入口在启动服务前建立日志会话，库探测助手保留独立的退出协议。
+//! 应用入口先处理只读参数与探测协议，启动服务时才建立日志会话。
 
 mod desktop;
-mod desktop_output;
 mod helper_reply;
 mod opengl;
 use helper_reply::finish as storage_reply;
@@ -10,26 +9,38 @@ use ssmt4_linux::logging::{Event, Level, Logger, Policy};
 use std::{
     env,
     ffi::{OsStr, OsString},
-    io,
+    io::{self, Write},
     process::ExitCode,
     time::Instant,
 };
 
 fn main() -> ExitCode {
+    let mut args = env::args_os().skip(1).peekable();
+    // 顶层查询不需要探针、日志或用户目录；即使没有图形会话也能直接回答。
+    if let Some(reply) = public_query(args.peek().and_then(|arg| arg.to_str())) {
+        return storage_reply(reply);
+    }
     helper_reply::start();
-    let status = run(env::args_os().skip(1));
+    let status = run(args);
     // 只等待本进程的原生助手诊断；不把业务 stdout 当作日志通道。
     ssmt4_linux::logging::flush_native_redirect();
     status
 }
 
-fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
+fn public_query(command: Option<&str>) -> Option<io::Result<()>> {
+    match command? {
+        "--help" | "-h" => Some(write_help(io::stdout().lock())),
+        "--version" => Some(writeln!(io::stdout().lock(), "{}", env!("SSMT4_VERSION"))),
+        _ => None,
+    }
+}
+
+fn run(mut args: std::iter::Peekable<impl Iterator<Item = OsString>>) -> ExitCode {
     // 动态库助手的退出码和输出属于探测协议，不能创建应用会话。
     if let Some(status) = ssmt4_linux::library_probe_exit().or_else(ssmt4_linux::game_installer_exit) {
         return status;
     }
     // 探针和维护命令即使参数无效也不能启动普通日志会话。
-    let mut args = args.peekable();
     match args.peek().and_then(|command| command.to_str()) {
         Some("ui-opengl") => return storage_reply(opengl::reply(args.skip(1), io::stdout().lock())),
         #[cfg(ssmt4_database_dev)]
@@ -38,6 +49,26 @@ fn run(args: impl Iterator<Item = OsString>) -> ExitCode {
         _ => (),
     }
     launch_with_policy(args)
+}
+
+fn write_help(mut out: impl Write) -> io::Result<()> {
+    writeln!(
+        out,
+        "用法：
+  SSMT4-Linux desktop    启动桌面（公开启动器无参数时默认）
+  SSMT4-Linux --help     显示帮助（也可用 -h）
+  SSMT4-Linux --version  显示版本"
+    )?;
+    #[cfg(debug_assertions)]
+    writeln!(
+        out,
+        "  SSMT4-Linux dev cargo run   启动开发桌面
+  SSMT4-Linux dev [Nuxt 参数]  启动浏览器开发服务"
+    )?;
+    for usage in ssmt4_linux::DATABASE_USAGE.iter().chain(ssmt4_linux::RESOURCE_UPDATE_USAGE) {
+        writeln!(out, "  {usage}")?;
+    }
+    Ok(())
 }
 
 fn launch_with_policy(args: impl Iterator<Item = OsString>) -> ExitCode {
@@ -63,6 +94,7 @@ fn launch(policy: Policy, args: Vec<OsString>) -> ExitCode {
     if matches!(command, Some("desktop" | "dev")) {
         return launch_desktop(policy, command == Some("dev"), args);
     }
+    // 公开启动器显式传入 desktop；直接运行内部宿主仍保留无参数 Core 入口。
     if command.is_none() {
         return ssmt4_linux::native_exit(&Logger::for_user(policy).share());
     }

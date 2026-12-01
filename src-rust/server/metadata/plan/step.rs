@@ -85,7 +85,10 @@ impl Step {
     pub fn reached(&self, report: &Report) -> bool {
         let blocked = self.trusted(report).is_some_and(|r| matches!(r.state.as_str(), "unavailable" | "runtime-pending"));
         // 秘密不会进入恢复对象，业务投影相同即可；不可读永远不等于删除。
-        !blocked && scan::equivalent(self.actual(report).map(|i| &i.value), self.target.as_ref().map(|_| &self.item.value))
+        !blocked && self.matches_value(self.actual(report).map(|i| &i.value))
+    }
+    pub fn matches_value(&self, actual: Option<&Value>) -> bool {
+        scan::equivalent(actual, self.target.as_ref().map(|_| &self.item.value))
     }
     fn intermediate(&self, data: &Path, current: Option<&Row>) -> io::Result<bool> {
         if self.done {

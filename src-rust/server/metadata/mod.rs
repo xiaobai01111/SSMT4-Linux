@@ -11,6 +11,7 @@ pub(super) mod layout;
 mod objects;
 pub(super) mod personal;
 mod plan;
+mod rebuild;
 mod receipts;
 pub(super) mod resources;
 mod scan;
@@ -21,6 +22,7 @@ mod groups;
 mod package_issue;
 pub(crate) use groups::{Delta, finish_batch, prepare_batch, prepare_deletion};
 
+use crate::server::game_install::import_recovery as directory_imports;
 pub use command::ui_metadata;
 pub(crate) use fixed::is_managed_fixed;
 pub(crate) use receipts::{finish, prepare_change, prepared_deletion, unprotected};
@@ -42,6 +44,8 @@ pub(crate) struct Item {
 }
 #[derive(Default)]
 pub(crate) struct Snapshot {
+    // 仅库结构不能直接使用时采集；不兼容旧库仍不得作为普通逐项还原的目标。
+    rebuild: Option<rebuild::Origin>,
     /// 大原件只持有打开的文件，待用户选择或初次建库时按摘要流式归档。
     pub blobs: BTreeMap<String, File>,
     /// 浏览器来源未挂载、运行态交接未完成；不能将这些缺少的值解析为删除。

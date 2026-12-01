@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import ResourceCheckSettings from '@/components/settings/maintenance/ResourceCheckSettings.vue'
-import type { ResourceCheck } from '@/desktop'
+import type { ResourceCheck } from '@/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, notice, readText } from './dom'
 

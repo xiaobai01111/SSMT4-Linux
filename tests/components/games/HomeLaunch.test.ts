@@ -1,9 +1,9 @@
 import { expect, test, vi } from 'vitest'
 import HomeView from '../../../src/views/HomeView.vue'
-import type { GameSession, IpcFailure } from '../../../src/desktop'
-import type { GameCaptureWarning } from '../../../src/shared/game-capture-warning'
+import type { GameSession, IpcFailure } from '../../../src/desktop/bridge'
+import type { GameCaptureWarning } from '../../../src/shared/diagnostics/game-capture-warning'
 import { mountSurface } from '../support/mount'
-import { button, installed, installStatus, notice, resource, t } from './fixtures'
+import { button, importedDirectory, installed, installStatus, notice, resource, t } from './fixtures'
 
 function host(downloads = { gameStatus: vi.fn(async () => ({ value: installStatus({ installed }) })) }) {
   return {
@@ -70,4 +70,57 @@ test('状态未知不可启动，安装对话框关闭后重新读取安装登�
   button(root, 'game.common.close').click()
   await vi.waitFor(() => expect(root.querySelector('dialog')).toBeNull())
   expect(desktop.downloads.gameStatus.mock.calls.length).toBeGreaterThan(reads)
+})
+
+test('Dock 和游戏资料区分普通导入离线与官方启动器就绪', async () => {
+  let status = installStatus({ imported: importedDirectory })
+  const desktop = host({ gameStatus: vi.fn(async () => ({ value: status })) })
+  const launch = vi.fn().mockResolvedValue({ value: { completed: true } })
+  const { root } = await mountSurface(HomeView, { globals: { ssmt4Desktop: { ...desktop, gameProfiles: {
+    read: async () => ({ value: null }), session: async () => ({ value: { phase: 'idle' } }), launch,
+  } } } })
+  // 普通导入无需填写额外的配置文件路径即可使用宿主的默认入口。
+  const play = await vi.waitFor(() => button(root, 'game.launch.start'))
+  play.click()
+  await vi.waitFor(() => expect(play.disabled).toBe(false))
+  expect(launch).toHaveBeenCalledExactlyOnceWith('atlas')
+
+  const offline = { ...importedDirectory, state: 'offline' } as const
+  status = installStatus({ imported: offline })
+  window.dispatchEvent(new Event('focus'))
+  await vi.waitFor(() => expect(root.textContent).toContain(t('game.import.offline')))
+  expect(root.textContent).not.toContain(t('game.launch.start'))
+  expect(root.textContent).not.toContain(t('game.settings.installTab'))
+
+  // 关联的外部本体断盘时，与已核实的 C: 启动器依然是两个状态。
+  status = installStatus({ installed: { ...installed, entryInPrefix: true },
+    imported: { ...offline, associated: true, jobId: installed.jobId } })
+  window.dispatchEvent(new Event('focus'))
+  await vi.waitFor(() => expect(button(root, 'game.import.startLauncher').disabled).toBe(false))
+  button(root, 'game.settings.title').click()
+  await vi.waitFor(() => {
+    expect(root.querySelector('.editor-content')?.textContent).toContain(t('game.import.launcherReady'))
+    expect(root.querySelector('.editor-rail')?.textContent).toContain(t('game.import.offline'))
+  })
+  expect(root.textContent).not.toContain(installed.version)
+  // 安装页应通过站内保存的启动路由，不能点击按钮后绕过配置或偷偷下载。
+  button(root, 'game.common.close').click()
+  await vi.waitFor(() => expect(root.querySelector('dialog')).toBeNull())
+  // 正文未挂载时仍走启动器自己的工作区，不把原目录当启动参数。
+  button(root, 'game.import.offline').click()
+  const update = await vi.waitFor(() => {
+    const action = button(root.querySelector('dialog')!, 'game.update.openLauncher')
+    expect(action.disabled).toBe(false)
+    return action
+  })
+  expect(root.textContent).not.toContain(t('game.update.check'))
+  update.click()
+  expect(launch).toHaveBeenNthCalledWith(2, 'atlas')
+
+  // 没有 C: 安装收据时，独立导入冻结的启动器也不能退到本体更新。
+  status = installStatus({ imported: { ...importedDirectory, prefixLauncher: true } })
+  window.dispatchEvent(new Event('focus'))
+  await vi.waitFor(() => expect(root.querySelector('dialog')?.textContent).toContain(t('game.import.ready')))
+  expect(button(root.querySelector('dialog')!, 'game.update.openLauncher').disabled).toBe(false)
+  expect(root.textContent).not.toContain(t('game.update.check'))
 })

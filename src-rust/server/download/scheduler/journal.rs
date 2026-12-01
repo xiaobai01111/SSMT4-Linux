@@ -10,18 +10,18 @@ impl Scheduler {
         self.store.share()
     }
 
-    pub(in super::super) fn retire_migoto_members(&self, frozen: &dyn MemberPlan) -> io::Result<()> {
+    pub(in super::super) fn retire_private_members(&self, frozen: &dyn MemberPlan) -> io::Result<()> {
         let db = self.journal()?;
         {
             let queue = locked(&self.queue);
             for member in db.registered_members(frozen)? {
                 if queue.tasks.contains_key(&frozen.id_at(member)?) {
-                    return Err(io::Error::other("导入器附件的传输工人尚未排空"));
+                    return Err(io::Error::other("私有成员的传输工人尚未排空"));
                 }
             }
         }
         // 不在队列锁内执行磁盘回收；日志回调仅在释放任务锁后通知调度器。
-        db.retire_migoto_members(frozen, |id| {
+        db.retire_private_members(frozen, |id| {
             let mut queue = locked(&self.queue);
             // 启动可能未还原已结算的父任务，不借磁盘 ID 清除其他任务。
             let was_member = queue.members.remove(&id);

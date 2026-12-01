@@ -11,7 +11,6 @@ if [[ ! $snap_version =~ $snap_version_re ]]; then
     snap_version=${version:0:19}-${checksum:0:12}
     printf 'Snap 包版本：%s（完整应用版本：%s）\n' "$snap_version" "$version" >&2
 fi
-[[ $snap_version =~ $snap_version_re ]]
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 stage=$work/snap
@@ -27,6 +26,6 @@ install -m 755 /pack/snap/run "$stage/run"
     printf "version: '%s'\n" "$snap_version"
     cat /pack/snap/snap.yaml
 } > "$stage/meta/snap.yaml"
-awk '/^Icon=/{print "Icon=${SNAP}/app/public/icon.png"; next} {print}' \
+awk '/^Exec=/{print "Exec=ssmt4-linux"; next} /^Icon=/{print "Icon=${SNAP}/app/public/icon.png"; next} {print}' \
     /payload/integration/ssmt4-linux.desktop > "$stage/meta/gui/ssmt4-linux.desktop"
 snap pack --filename="${name}_amd64.snap" "$stage" /output

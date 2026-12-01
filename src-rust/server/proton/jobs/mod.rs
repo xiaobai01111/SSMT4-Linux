@@ -3,6 +3,7 @@
 mod acquisition;
 mod control;
 mod games;
+mod launcher_installer;
 mod migoto;
 pub(super) mod publication;
 mod remote_mod;
@@ -117,20 +118,12 @@ impl<'a> Center<'a> {
         move || self.run_worker(KINDS[index], self.replayed[index])
     }
 
-    fn maintain_games(&self) -> io::Result<()> {
-        self.games.run_maintenance(self.manager, &|| self.stopping())
-    }
-
     // 这些执行槽不参与兼容层类别锁；向导等待、缓存清理和资源包下载互不阻塞。
-    // 返回固定长度的句柄组，退出时才能等待所有工人交回状态或报告错误。
-    // 资源包与其他任务共用传输管理器，另开业务槽不增加网络配额。
-    fn business_workers<'s, 'env>(&'s self, scope: &'s thread::Scope<'s, 'env>) -> [thread::ScopedJoinHandle<'s, io::Result<()>>; 6] {
+    // 游戏工作组独立领取任务；所有工人共用同一传输配额。
+    fn business_workers<'s, 'env>(&'s self, scope: &'s thread::Scope<'s, 'env>) -> [thread::ScopedJoinHandle<'s, io::Result<()>>; 3] {
         [
             scope.spawn(|| self.run_migoto()),
             scope.spawn(|| self.run_remote_mods()),
-            scope.spawn(|| self.games.run(self.manager)),
-            scope.spawn(|| self.games.observe_installers(self.manager)),
-            scope.spawn(|| self.maintain_games()),
             scope.spawn(|| self.cache.work(self.manager, &self.games)),
         ]
     }
@@ -140,9 +133,10 @@ impl<'a> Center<'a> {
             // 线程数只依赖组件类别，与连接数或队列长度无关。
             let workers = std::array::from_fn::<_, 3, _>(|i| scope.spawn(self.component_worker(i)));
             let business = self.business_workers(scope);
+            let games = self.game_workers(scope);
             // 回调停止接单并唤醒空闲线程；这里等待所有不可取消的安装发布。
             let result = run();
-            workers.into_iter().chain(business).try_for_each(join_worker)?;
+            workers.into_iter().chain(business).chain(games).try_for_each(join_worker)?;
             result
         })
     }
@@ -185,6 +179,9 @@ impl<'a> Center<'a> {
 
     fn other_job(&self, id: i64) -> io::Result<DownloadJob> {
         let mut store = self.ledger()?;
+        if let Some(row) = store.launcher_job(self.manager, id)? {
+            return Ok(row);
+        }
         if let Some(row) = store.remote_job(id)? {
             return Ok(row.snapshot(&store.remote));
         }
@@ -197,17 +194,21 @@ impl<'a> Center<'a> {
     pub(super) fn clear_history(&self) -> io::Result<()> {
         let mut store = self.ledger()?;
         self.accepting()?;
+        store.sync_launchers(self.manager)?;
         store.clear_history()
     }
 
     // 投影与传输计量分开读取；任务历史不再依赖临时归档仍然存在。
     pub(super) fn list(&self, history: bool, cursor: Option<i64>) -> io::Result<Page> {
+        let mut store = self.ledger()?;
         let (mut items, history_revision) = if history {
-            let (items, revision) = self.ledger()?.history_page(cursor)?;
+            store.sync_launchers(self.manager)?;
+            let (items, revision) = store.history_page(cursor)?;
             (items, Some(Decimal(revision)))
         } else {
-            let mut store = self.ledger()?;
+            let launchers = store.active_launchers(self.manager, cursor)?;
             let mut items = store.active_page(cursor)?;
+            items.extend(launchers);
             // 各来源最多取游标后的 51 项；合并排序之后才裁切公共的一页。
             items.extend(self.migoto_page(&mut store, cursor)?);
             items.extend(store.remote_page(cursor)?);

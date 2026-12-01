@@ -1,4 +1,4 @@
-import { diagnostics } from './diagnostics.mjs'
+import { diagnostics } from './capture/diagnostics.mjs'
 import { processStatus } from './process-status.mjs'
 import { spawn } from 'node:child_process'
 import { constants } from 'node:fs'
@@ -9,6 +9,7 @@ import { LaunchError, launchEnvironment } from './environment.mjs'
 import { bundledGraphicsPath, stageGraphics } from './graphics.mjs'
 import { launchWithMigotoCompiler, planMigoto, prepareMigoto, windowsPath } from './migoto.mjs'
 import { directory, isFile, program, resolveGraphics, resolveProton } from './options.mjs'
+import { checkPrefixLauncherOptions, prefixLauncherEntry } from './prefix-launcher.mjs'
 import { payloadFailure, runScope, withoutOwner } from './scope.mjs'
 
 const versions = new Set(['7', '10', '11'])
@@ -16,14 +17,32 @@ const screen = /^([1-9][0-9]{0,4})x([1-9][0-9]{0,4})$/i
 const gameFailure = status => '游戏启动命令非正常退出（' + status + '）。'
 const protonVerb = 'waitforexitandrun'
 
-export async function gameFiles(target, launch, native) {
-  // 本地配置的主程序可独立存在；未指定时才使用当前安装收据的入口。
+async function gameEntry(target, config, lockedPrefix) {
+  const { launch, runtime } = config
+  if (target?.prefixLauncher !== undefined && target.prefixLauncher !== null) {
+    return prefixLauncherEntry(target, config, lockedPrefix || launch.prefix || target.prefix)
+  }
+  // 普通安装保留已保存的自定义主程序优先级。
   const input = launch.executable || (target ? join(target.gameDir, target.entry) : '')
   const invalid = '请安装游戏或指定有效的主程序。'
-  if (!isAbsolute(input) || !await isFile(input, native ? constants.X_OK : constants.R_OK)) throw new LaunchError(invalid)
-  const executable = await realpath(input)
-  const cwd = await directory(launch.cwd || dirname(executable), '游戏工作目录不可用。')
-  return { executable, cwd }
+  if (!isAbsolute(input) || !await isFile(input, runtime.mode === 'native' ? constants.X_OK : constants.R_OK)) throw new LaunchError(invalid)
+  return realpath(input)
+}
+
+async function installedPrefixEntry(prefix, entry) {
+  const unavailable = '受管 Wine Prefix 内的游戏入口不可用。'
+  if (!prefix || !isAbsolute(prefix) || !/\.exe$/i.test(entry)) throw new LaunchError(unavailable)
+  const path = `${prefix}/drive_c/${entry}`
+  // 比较原始路径，禁止规范化后接受上级分量，或通过链接改选另一个入口。
+  if (await realpath(path).catch(() => '') !== path || !await isFile(path)) throw new LaunchError(unavailable)
+  return path
+}
+
+export async function gameFiles(target, config, lockedPrefix) {
+  const entryInPrefix = target?.entry?.startsWith('C:/') === true
+  const executable = entryInPrefix ? await installedPrefixEntry(target.prefix, target.entry.slice(3)) : await gameEntry(target, config, lockedPrefix)
+  const cwd = await directory(config.launch.cwd || dirname(executable), '游戏工作目录不可用。')
+  return { executable, cwd, entryInPrefix }
 }
 
 async function configFile(path, message, mode = constants.R_OK) {
@@ -78,24 +97,26 @@ function runtimeEntry({ umu }, path) {
   return umu ? [umu] : [join(path, 'proton'), protonVerb]
 }
 
-async function prepareDirectPrefix(prefix) {
+async function prepareDirectPrefix(prefix, entryInPrefix) {
   // UMU 的 Wine 根与兼容数据目录相同；直启只补链接，不搬动目录或覆盖现有链接。
   const path = join(prefix, 'pfx')
   const entry = await lstat(path).catch(error => { if (error.code !== 'ENOENT') throw error })
-  if (!entry) await symlink('.', path)
-  else if (!entry.isDirectory() && !(entry.isSymbolicLink() && await realpath(path).catch(() => '') === prefix)) {
-    throw new LaunchError('Proton 直启的 pfx 必须是目录或指向当前 Wine Prefix。')
-  }
+  if (!entry) return symlink('.', path)
+  if (!entryInPrefix && entry.isDirectory()) return
+  if (entry.isSymbolicLink() && await realpath(path).catch(() => '') === prefix) return
+  throw new LaunchError(entryInPrefix ? 'Proton 直启的 pfx 必须指向安装时的受管 Wine Prefix。'
+    : 'Proton 直启的 pfx 必须是目录或指向当前 Wine Prefix。')
 }
 
-async function updateRegistry({ proton, command, runtimeIndex }, context) {
+async function updateRegistry({ proton, command, runtimeIndex, bridge }, context, target) {
   const entry = runtimeEntry(proton, context.env.PROTONPATH)
   if (!proton.umu) {
-    await prepareDirectPrefix(context.prefix)
+    await prepareDirectPrefix(context.prefix, context.entryInPrefix)
     // 注册表和游戏都用同一份 Proton，包含本次选中的 DXVK 等覆盖。
     command[runtimeIndex] = entry[0]
   }
-  const exe = basename(context.executable)
+  // 即使官方启动器是 Proton 入口，Windows 版本仍按实际游戏进程配置。
+  const exe = basename(bridge?.publisherBody ?? (!context.entryInPrefix && target?.prefixLauncher ? target.entry : context.executable))
   const appKey = 'HKCU\\Software\\Wine\\AppDefaults\\' + exe
   // 禁用本次注册表辅助进程的 Proton 日志，避免覆盖最后一次游戏日志。
   const env = { ...context.env, PROTON_LOG: '0' }
@@ -117,10 +138,10 @@ async function componentPath(kind, config, files) {
   if (config.launch.args.includes(token)) return files.graphics[kind]?.path ?? bundledGraphicsPath(files.proton, kind)
 }
 
-async function argv(config, files) {
+async function argv(config, files, gameDir) {
   const [dxvk, vkd3d] = await Promise.all(['dxvk', 'vkd3d'].map(kind => componentPath(kind, config, files)))
   const parsed = gameArguments(config.launch.args, {
-    GAME_DIR: files.cwd, PREFIX: files.prefix, PROTON_DIR: files.proton,
+    GAME_DIR: gameDir, PREFIX: files.prefix, PROTON_DIR: files.proton,
     DXVK_DIR: dxvk, VKD3D_DIR: vkd3d,
   })
   const { runtime } = config
@@ -186,23 +207,36 @@ async function commandPlan({ files, proton, windowsLauncher, args, wrap, bridge 
   return { command, commandRole, runtimeIndex, windowsArgv: proton ? command.slice(windowsStart) : undefined }
 }
 
-export async function planGame(root, { config, target, lockedPrefix, migoto }) {
+export async function planGame(root, request) {
+  const { config, target, lockedPrefix, migoto } = request
   const native = config.runtime.mode === 'native'
-  const files = await gameFiles(target, config.launch, native)
+  const files = await gameFiles(target, config, lockedPrefix)
   // 启动会沿用 Rust 已持锁的规范路径，预览才按草稿重新计算目录。
-  const prefixPath = lockedPrefix || config.launch.prefix || target?.prefix || ''
+  const prefixPath = files.entryInPrefix ? target.prefix : lockedPrefix || config.launch.prefix || target?.prefix || ''
+  if (files.entryInPrefix && (native || (lockedPrefix && lockedPrefix !== prefixPath))) {
+    throw new LaunchError('此主程序需要使用安装时的受管 Wine Prefix 和 Proton。')
+  }
   const proton = native ? null : await prepareProton(root, config, { files, prefixPath })
-  const parsed = await argv(config, files)
+  const sidecar = !files.entryInPrefix && target?.prefixLauncher
+  const parsed = await argv(config, files, sidecar ? target.gameDir : files.cwd)
+  if (sidecar) checkPrefixLauncherOptions(target, parsed.args)
   const bridge = await planMigoto(migoto, { config, target, files, args: parsed.args })
   const windowsLauncher = bridge ? undefined : await windowsEntry(target, proton)
   const invocation = await commandPlan({ files, proton, windowsLauncher, bridge, ...parsed })
-  return { config, files, proton, bridge, ...invocation, ...launchEnvironment(config, files) }
+  return { config, files, proton, bridge, ...invocation, ...launchEnvironment(request, files) }
 }
 
 async function runScript(path, options, label) {
   if (!path) return
   const { status, category } = await runProcess([path], options)
   if (status !== 0) throw phaseError(label + ' (' + status + ')', category)
+}
+
+function payloadLaunchError(bridge, status) {
+  if (bridge?.publisherBody) {
+    return new LaunchError(`3DMigoto Bridge 官方启动链失败（${status}）。请查看 Bridge 日志，并确认部署的是支持官方启动器的新版 Bridge。`)
+  }
+  return new LaunchError(bridge ? `3DMigoto Bridge 启动失败（${status}）。` : gameFailure(status))
 }
 
 export async function runPayload(plan, { settings, target, pre }, report) {
@@ -212,11 +246,11 @@ export async function runPayload(plan, { settings, target, pre }, report) {
   await runScript(pre, context, '游戏启动前脚本失败。')
   if (bridge) {
     report.stage = 'preparation'
-    await prepareMigoto(bridge, files.cwd)
+    await prepareMigoto(bridge, bridge.publisherBody ? dirname(bridge.publisherBody) : files.cwd)
   }
   // 原生模式不需要在专用会话内执行 Wine 注册表命令。
   report.stage = 'registry'
-  if (proton) await updateRegistry(plan, context)
+  if (proton) await updateRegistry(plan, context, target)
   report.stage = 'spawn'
   // 注册表及启动前后脚本仍使用原环境，只有 Bridge 及其后代看到签名编译器。
   const launch = await launchWithMigotoCompiler(plan)
@@ -230,7 +264,7 @@ export async function runPayload(plan, { settings, target, pre }, report) {
   // 已观察到的非零退出不再生成第二条启动失败记录。
   // 组内执行器仍会用专用退出码把非零结果交给父进程，以便执行后置脚本。
   report.stage = null
-  if (status !== 0) throw new LaunchError(bridge ? `3DMigoto Bridge 启动失败（${status}）。` : gameFailure(status))
+  if (status !== 0) throw payloadLaunchError(bridge, status)
 }
 
 export async function runGame(plan, { settings, target, session }, report) {

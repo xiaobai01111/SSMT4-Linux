@@ -11,6 +11,7 @@ mod game_members;
 pub(crate) mod http_fixture;
 mod integrity;
 mod job;
+mod launcher;
 mod limits;
 #[cfg(test)]
 mod mirror_tests;
@@ -81,6 +82,8 @@ pub struct DownloadSpec {
     // 官方整文件 MD5 仅用于本成员的验收，不能作为跨源 Range 分块凭据。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) md5: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) launcher_installer: bool,
     pub chunks: Option<ChunkManifest>,
     /// 留空时继承服务设置；每个任务仍须取得全局资源配额。
     pub connections: Option<u16>,
@@ -206,6 +209,7 @@ impl DownloadSpec {
             expected_length: None,
             sha256: None,
             md5: None,
+            launcher_installer: false,
             chunks: None,
             connections: None,
             bytes_per_second: None,
@@ -226,6 +230,7 @@ impl DownloadSpec {
         let mut unique = HashSet::new();
         self.sources = self.sources.iter().map(|s| source_url(s)).collect::<io::Result<_>>()?;
         self.sources.retain(|url| unique.insert(url.clone()));
+        launcher::check(&self)?;
         Ok(self)
     }
 }

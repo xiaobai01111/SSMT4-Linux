@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import { h, nextTick, reactive } from 'vue'
-import GameInfoSettings from '../../../src/components/games/GameInfoSettings.vue'
-import { infoDefaults } from '../../../src/game-settings/info'
+import GameInfoSettings from '../../../src/components/games/profile/GameInfoSettings.vue'
+import { infoDefaults } from '../../../src/features/games/info'
 import { mountSurface } from '../support/mount'
 import { button, enter, field, notice, resource, t } from './fixtures'
 
@@ -13,7 +13,9 @@ async function mountInfo(withArtwork = false) {
   const info = reactive(infoDefaults(game.id, game.name))
   // 挂起登记图片请求，让读取中和未配置两种状态可单独观察。
   const artwork = Promise.withResolvers<string>()
-  const { root } = await mountSurface({ render: () => h(GameInfoSettings, { modelValue: info, game, installedVersionText: '2.1.0' }) }, {
+  const { root } = await mountSurface({ render: () => h(GameInfoSettings, {
+    modelValue: info, game, installLabel: 'game.info.installedVersion', installText: '2.1.0',
+  }) }, {
     globals: { ssmt4Desktop: withArtwork ? { gameResources: { artwork: () => artwork.promise } } : undefined },
   })
   return { root, info, artwork }

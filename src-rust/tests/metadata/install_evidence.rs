@@ -162,7 +162,7 @@ fn installs_recover_exact_missing_index_and_only_verified_registration() -> Resu
     let live = Connection::open(db(&h)).context("打开恢复后的游戏登记库")?;
     let association: (i64, i64, i64) = live.query_row(
         "SELECT (SELECT job_id FROM game_installation_proofs), (SELECT count(*) FROM install_history),
-                (SELECT count(*) FROM game_tasks)",
+                (SELECT count(*) FROM download_tasks WHERE kind='game')",
         [],
         |r| r.try_into(),
     )?;

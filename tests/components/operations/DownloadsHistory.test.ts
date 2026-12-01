@@ -1,10 +1,10 @@
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import App from '@/App.vue'
-import type { ProtonReply } from '@/desktop'
+import type { ProtonReply } from '@/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, notice, readText } from './dom'
-import { downloadsHost, job } from './downloads'
+import { downloadsHost, job, launcherInstallerJob } from './downloads'
 
 // 两个真实范围内的长任务号会超出 JS 的数字安全整数。
 const newest = '9223372036854775806'
@@ -41,6 +41,23 @@ test('历史深链接展开并聚焦原始任务号，分页不会丢掉失败�
   expect(bridge.list).toHaveBeenLastCalledWith('history', newest)
   expect(section.querySelector('summary')?.textContent).toBe('历史记录 (2)')
   expect(section.querySelector(`#download-${newest} details[open]`)).toBe(detail)
+})
+
+test('启动器安装包成功历史以下载完成显示宿主保存路径', async () => {
+  const installer = launcherInstallerJob('9223372036854775802', 'complete')
+  // 校验失败的任务可留下计划路径，但未发布的文件不能标为已保存。
+  const failed = { ...launcherInstallerJob(older, 'failed'), error: 'checksum mismatch' }
+  const { bridge } = downloadsHost([], [installer, failed])
+  const { root } = await mountSurface(App, { path: `/downloads?job=${installer.jobId}`,
+    globals: { ssmt4Desktop: { downloads: bridge } } })
+  await vi.waitFor(() => expect(document.activeElement?.id).toBe(`download-${installer.jobId}`))
+  // 用成功任务的深链接定位保存路径，任务名相同也不能匹配到失败回执。
+  const completed = root.querySelector(`#download-${installer.jobId}`)!
+  expect(completed.textContent).toContain('安装包下载完成')
+  expect(completed.querySelector('code')?.textContent).toBe(installer.destinationPath)
+  const failure = root.querySelector(`#download-${older}`)!
+  expect(failure.textContent).toContain('安装包下载失败')
+  expect(failure.querySelector('code')).toBeNull()
 })
 
 test('仅确认清空并收到成功回执后移除历史，不删除仍在排队的任务', async () => {

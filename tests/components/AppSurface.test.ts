@@ -1,7 +1,7 @@
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import App from '@/App.vue'
-import type { ResourceCheck } from '@/desktop'
+import type { ResourceCheck } from '@/desktop/bridge'
 import { usePreferencesStore } from '@/stores/preferences'
 import { mountSurface } from './support/mount'
 
@@ -25,7 +25,7 @@ test('读取开始状态前后都不挂载业务页，直接访问与后续导�
   await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/'))
   await router.push('/downloads')
   expect(router.currentRoute.value.fullPath).toBe('/')
-  expect(root.querySelector('[role="dialog"][aria-modal="true"] .welcome')?.textContent).toContain('2.3.4')
+  await vi.waitFor(() => expect(root.querySelector('[role="dialog"][aria-modal="true"] .welcome')?.textContent).toContain('2.3.4'))
   expect(root.querySelector('nav, dialog, .settings')).toBeNull()
   expect(resourceCheck).not.toHaveBeenCalled()
   expect(list).not.toHaveBeenCalled()
@@ -138,7 +138,7 @@ test('开发浏览器预览在没有桌面桥时保留欢迎页', async () => {
   onTestFinished(() => { vi.unstubAllEnvs() })
   const { root, router } = await mountSurface(App, { path: '/downloads' })
   await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/'))
-  expect(root.querySelector('.welcome')?.textContent).toContain('请在桌面端查看')
+  await vi.waitFor(() => expect(root.querySelector('.welcome')?.textContent).toContain('请在桌面端查看'))
   expect(root.querySelector('nav, #queue-title')).toBeNull()
 })
 

@@ -88,7 +88,7 @@ fn reads_committed_onboarding_state_without_a_write_lock() -> TestResult {
     let worktree = worktree(&app)?;
     migrate(&app, &worktree)?;
     let mut db = rusqlite::Connection::open(database(&worktree))?;
-    assert_eq!(db.pragma_query_value(None, "user_version", |row| row.get::<_, i32>(0))?, 2);
+    assert_launcher_baseline(&db)?;
     let seeded: String = db.query_row("SELECT status FROM ui_onboarding WHERE singleton=1", [], |row| row.get(0))?;
     assert_eq!(seeded, "started");
     let command = || development_command(&app, &worktree);
@@ -110,7 +110,7 @@ fn completion_is_durable_and_development_only() -> TestResult {
     let worktree = worktree(&app)?;
     migrate(&app, &worktree)?;
     let path = database(&worktree);
-    // 默认档案准备成可写的同构副本；如果助手误选此路径，不能只靠 V1 缺表挡住写入。
+    // 默认档案准备成可写的同构副本；不能依靠缺少引导表阻止误写。
     fs::copy(&path, app.database())?;
     let production = fs::read(app.database())?;
     let command = || development_command(&app, &worktree);
@@ -145,7 +145,7 @@ fn does_not_migrate_existing_production_schema_in_development_layout() -> TestRe
     let worktree = worktree(&app)?;
     let path = database(&worktree);
     fs::create_dir_all(path.parent().expect("开发数据库目录"))?;
-    // 独立同名库可以仍停在 V1；完成动作不能代替宿主的开发迁移。
+    // 即使结构已是当前发行版本，完成动作也不能代替开发宿主为数据库标记环境。
     fs::copy(app.database(), &path)?;
     assert_unavailable_without_mutation(&app, &worktree, &path)
 }

@@ -163,11 +163,15 @@ impl Catalog {
     }
 
     fn check_environment(&self, db: &Connection) -> DatabaseResult<()> {
-        let marker = application_id(db)?;
-        if marker == 0 || (self.mode == "开发" && marker == DEV_DATABASE_ID) {
+        if self.matches_environment(db)? {
             return Ok(());
         }
         Err(incompatible("数据库环境不匹配", "开发数据库不能用于生产；请检查活动配置目录和文件来源".into()))
+    }
+
+    pub(super) fn matches_environment(&self, db: &Connection) -> DatabaseResult<bool> {
+        let marker = application_id(db)?;
+        Ok(marker == 0 || (self.mode == "开发" && marker == DEV_DATABASE_ID))
     }
 
     pub(super) fn label_development(&self, db: &Connection) -> DatabaseResult<()> {
@@ -190,6 +194,15 @@ fn incompatible(stage: &str, reason: String) -> DatabaseError {
 
 fn application_id(db: &Connection) -> DatabaseResult<i32> {
     Ok(db.pragma_query_value(None, "application_id", super::super::first_column)?)
+}
+
+// 开发与生产共用建库基线；引导助手不能把未由开发宿主接管的库当作开发档案。
+#[cfg(ssmt4_database_dev)]
+pub(in crate::server::database) fn require_development_marker(db: &Connection) -> DatabaseResult<()> {
+    if application_id(db)? != DEV_DATABASE_ID {
+        return Err(incompatible("开发数据库尚未初始化", "请先启动开发桌面或执行 db dev-migrate".into()));
+    }
+    Ok(())
 }
 
 fn sorted(files: Files<'_>) -> DatabaseResult<Vec<Migration>> {

@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import StorageSettings from '@/components/settings/general/StorageSettings.vue'
-import type { StorageSnapshot } from '@/desktop'
+import type { StorageSnapshot } from '@/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, failure, notice, operationId, t } from './fixtures'
 

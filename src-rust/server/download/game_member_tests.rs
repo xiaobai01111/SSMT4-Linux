@@ -67,6 +67,7 @@ impl Job {
         ];
         Plan {
             required_launcher: None,
+            prefix_launcher: None,
             game_id: "new-md5-game".into(),
             folder: "未登记游戏".into(),
             revision: "a4".repeat(32),

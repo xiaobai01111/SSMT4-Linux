@@ -22,16 +22,19 @@ use std::{
 };
 
 fn registered(db: &Connection, id: &str) -> io::Result<()> {
-    // 已安装但资源包暂时离线时，仍可读取已保存配置或启动原安装。
-    let sql = if let Some(names) = game::worktree_names()? {
-        if names.contains_key(id) {
-            return Ok(());
+    // 已登记的启动路径不需要重新解析工作树索引，导入的启动策略随绑定冻结。
+    let installed = "SELECT EXISTS(SELECT 1 FROM game_installations WHERE game_id=?1
+        UNION ALL SELECT 1 FROM game_directory_imports WHERE game_id=?1)";
+    if db.query_row(installed, [id], crate::server::database::first_column).map_err(io::Error::other)? {
+        return Ok(());
+    }
+    let present = match game::worktree_names()? {
+        Some(names) => names.contains_key(id),
+        None => {
+            let sql = "SELECT EXISTS(SELECT 1 FROM game_resources WHERE id=?1)";
+            db.query_row(sql, [id], crate::server::database::first_column).map_err(io::Error::other)?
         }
-        "SELECT EXISTS(SELECT 1 FROM game_installations WHERE game_id=?1)"
-    } else {
-        "SELECT EXISTS(SELECT 1 FROM game_resources WHERE id=?1 UNION ALL SELECT 1 FROM game_installations WHERE game_id=?1)"
     };
-    let present: bool = db.query_row(sql, [id], |row| row.get::<_, bool>(0)).map_err(io::Error::other)?;
     if !present {
         return Err(io::Error::other("找不到此游戏的登记。"));
     }

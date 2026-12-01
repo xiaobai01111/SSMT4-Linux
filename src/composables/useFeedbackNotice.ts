@@ -1,5 +1,5 @@
 import { nextTick, onScopeDispose, watch } from 'vue'
-import { showNotification, type FeedbackType, type NotificationOptions } from '@/feedback'
+import { showNotification, type FeedbackType, type NotificationOptions } from '@/features/feedback/notifications'
 
 export type FeedbackNotice = NotificationOptions & { type: FeedbackType, title: string, text: string }
 

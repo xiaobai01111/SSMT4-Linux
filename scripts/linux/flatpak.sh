@@ -67,9 +67,9 @@ install -m644 -- "$work/package.json" "$app/package.json"
 
 # 复用共同桌面条目；图标和文件名遵循 Flatpak 应用 ID 导出规则。
 mkdir -p -- "$files/share/applications" "$files/share/icons/hicolor/256x256/apps"
-awk -v id="$id" '/^Icon=/ { print "Icon=" id; next } !/^(TryExec|Path)=/' \
+awk -v id="$id" '/^Exec=/ { print "Exec=ssmt4-linux"; next } /^Icon=/ { print "Icon=" id; next } !/^(TryExec|Path)=/' \
   "$app/integration/ssmt4-linux.desktop" > "$files/share/applications/$id.desktop"
-grep -Fxq 'Exec=ssmt4-linux' "$files/share/applications/$id.desktop" || fail '桌面启动命令不符合暂存约定。'
+grep -Fxq 'Exec=ssmt4-linux' "$files/share/applications/$id.desktop" || fail '桌面启动命令不符合 Flatpak 入口。'
 "$convert" "$app/public/icon.png" -resize 256x256 "$files/share/icons/hicolor/256x256/apps/$id.png"
 
 # 32 位库及驱动需声明沙箱挂载点；只下载它们并不会让动态链接器找到它们。

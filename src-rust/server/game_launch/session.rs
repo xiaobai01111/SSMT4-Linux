@@ -263,6 +263,11 @@ impl Session {
         self.location.path.join("stopping").is_file()
     }
 
+    // 原始日志沿用正在运行的会话代号，不生成另一套身份。
+    pub(super) fn token(&self) -> &str {
+        &self.location.token
+    }
+
     pub(super) fn worker(&self, command: &mut Command) {
         command.arg(&self.location.path);
         command.env("SSMT4_GAME_OWNER_FD", self.owner.as_raw_fd().to_string());

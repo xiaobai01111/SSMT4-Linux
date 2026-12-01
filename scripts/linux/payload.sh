@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 set -euo pipefail
+source scripts/linux/time-stage.sh
 work=${1:?请指定绝对临时构建目录}
 root=$work/app
 revision=$(< release-resource.rev)
@@ -14,8 +15,8 @@ version=$(git --no-replace-objects --git-dir="$gitdir" show "$revision:SSMT4-Lin
 cache=$PWD/target/linux-bookworm
 mkdir -p "$root/bin" "$cache/cargo" "$cache/target"
 # 使用与安装主机无关的 glibc 基线，不把 Arch 本机编译结果装进 Debian 包。
-docker build --platform linux/amd64 -t ssmt4-linux-rust:bookworm -f scripts/linux/rust.Dockerfile scripts/linux
-docker run --rm --platform linux/amd64 --user "$SSMT4_BUILD_UID" \
+time_stage 'Rust 工具镜像' docker build --platform linux/amd64 -t ssmt4-linux-rust:bookworm -f scripts/linux/rust.Dockerfile scripts/linux
+time_stage 'Rust 编译' docker run --rm --platform linux/amd64 --user "$SSMT4_BUILD_UID" \
     -e HOME=/tmp -e CARGO_HOME=/cache/cargo -e CARGO_TARGET_DIR=/cache/target -e SSMT4_RELEASE_TAG="${SSMT4_RELEASE_TAG:-v$version}" \
     -v "$cache:/cache" -v "$PWD/electron/desktop/appearance.json:/src/electron/desktop/appearance.json:ro" \
     -v "$PWD/electron/downloads/limits.json:/src/electron/downloads/limits.json:ro" \
@@ -26,8 +27,8 @@ docker run --rm --platform linux/amd64 --user "$SSMT4_BUILD_UID" \
     bash -ec 'cargo build --locked --release --bin ssmt4-linux && install -m755 /cache/target/release/ssmt4-linux /work/app/bin/'
 # Cargo 已校验版本和标签；文件名、版本回执与首启资源由同一提交生成。
 printf '%s\n' "$version" > "$root/VERSION"
-pnpm install --frozen-lockfile
-pnpm run generate
+time_stage 'pnpm 安装依赖' pnpm install --frozen-lockfile
+time_stage 'Nuxt 静态生成' pnpm run generate
 bash scripts/linux/stage-app.sh "$root" "$gitdir"
 bash scripts/linux/electron.sh "$root"
 install -m755 scripts/linux/launch "$root/launch"

@@ -1,9 +1,9 @@
-//! 规则只描述托管游戏内的文件；
+//! 规则只描述托管游戏内的文件和固定的启动设置；
 //! 资源不能提交宿主路径或 shell 命令。
 
 use super::invalid;
 use crate::server::game_install::{manifest, manifest::Choice};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::io;
 
@@ -63,6 +63,12 @@ fn required() -> bool {
 fn one() -> usize {
     1
 }
+
+// 缺省和显式 JSON null 是两种不同的原值声明。
+fn present_json<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Format {
@@ -92,6 +98,7 @@ pub(super) enum Action {
     Launcher {
         path: String,
     },
+    SteamDeck {},
     Middleware {
         #[serde(default = "required")]
         required: bool,
@@ -100,7 +107,8 @@ pub(super) enum Action {
         path: String,
         format: Format,
         key_path: Vec<Value>,
-        from: Value,
+        #[serde(default, deserialize_with = "present_json", skip_serializing_if = "Option::is_none")]
+        from: Option<Value>,
         to: Value,
     },
     ReplaceText {
@@ -118,7 +126,7 @@ impl Action {
     // 对被其他渠道筛掉的规则也检查路径和下载凭据。
     fn validate(&mut self) -> io::Result<()> {
         let path = match self {
-            Self::Middleware { .. } => return Ok(()),
+            Self::Middleware { .. } | Self::SteamDeck {} => return Ok(()),
             Self::Disable { path } if path.to_ascii_lowercase().ends_with(".disable") => {
                 return Err(invalid("已含 .disable 后缀"));
             }
@@ -143,6 +151,7 @@ impl Action {
     pub(super) fn path(&self) -> &str {
         match self {
             Self::Middleware { .. } => "Mod",
+            Self::SteamDeck {} => "Steam Deck",
             Self::Disable { path }
             | Self::Launcher { path }
             | Self::SetField { path, .. }

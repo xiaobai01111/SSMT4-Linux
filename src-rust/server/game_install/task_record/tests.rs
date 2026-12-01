@@ -1,5 +1,7 @@
 //! 测试只操作独立目录和内存 SQLite，不解析用户布局。
 
+mod isolation;
+
 use super::*;
 use crate::server::filesystem::Isolation;
 use serde_json::{Value, json};
@@ -41,7 +43,7 @@ impl Fixture {
     }
 
     fn has_pending_archive(&self) -> rusqlite::Result<bool> {
-        let sql = "SELECT legacy_stage IS NOT NULL FROM game_tasks WHERE job_id=?1";
+        let sql = "SELECT legacy_stage IS NOT NULL FROM download_tasks WHERE job_id=?1 AND kind='game'";
         self.db.query_row(sql, [JOB], crate::server::database::first_column)
     }
 }
@@ -65,7 +67,7 @@ fn legacy_import_is_durable_before_removal() -> Test {
     assert!(old.is_file());
     // 触发器模拟 SQLite 写入失败：旧文件仍是下一次启动的凭据。
     f.db.execute_batch(
-        "CREATE TRIGGER refuse_import BEFORE INSERT ON game_tasks
+        "CREATE TRIGGER refuse_import BEFORE INSERT ON download_tasks WHEN NEW.kind='game'
         BEGIN SELECT raise(ABORT,'import failure'); END",
     )?;
     assert!(f.restore().is_err());
@@ -160,8 +162,7 @@ fn hot_open_does_not_create_or_migrate_the_library() -> Test {
     drop(db);
     let original = fs::read(&path)?;
     assert!(open_at(&path).is_err());
-    let after = fs::read(&path)?;
-    assert_eq!(after, original);
+    assert!(fs::read(&path)? == original);
     Ok(())
 }
 

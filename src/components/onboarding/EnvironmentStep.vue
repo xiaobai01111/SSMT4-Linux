@@ -2,9 +2,9 @@
 import 'daisyui/components/alert.css'
 import 'daisyui/components/badge.css'
 import 'daisyui/components/table.css'
-import { ElButton } from 'element-plus'
+import { ElButton } from 'element-plus/es/components/button/index'
 import 'element-plus/es/components/button/style/css'
-import type { SystemDependencies, SystemInfo } from '@/desktop'
+import type { SystemDependencies, SystemInfo } from '@/desktop/bridge'
 
 // 向导只保留阶段与告警数，主机详情跟随本页，不写入设置或数据库。
 // 尚未检查或正在检查时，告警数为零只表示这次还没有结果。

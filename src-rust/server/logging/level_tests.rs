@@ -14,7 +14,7 @@ fn actual_development_command_sets_threshold_for_every_nonfrontend_source() -> i
             assert_eq!(policy.enabled(source, Level::Debug), debug);
             assert!(policy.enabled(source, Level::Info));
         }
-        assert!(!policy.enabled(Source::Nuxt, Level::Info));
+        assert!(policy.enabled(Source::Nuxt, Level::Info));
         assert!(!policy.enabled(Source::Nuxt, Level::Debug));
         assert!(policy.enabled(Source::Nuxt, Level::Warning));
         assert!(policy.enabled(Source::Nuxt, Level::Critical));

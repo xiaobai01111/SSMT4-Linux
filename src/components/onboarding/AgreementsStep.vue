@@ -1,7 +1,8 @@
 <script setup lang="ts">
 import 'daisyui/components/alert.css'
 import 'daisyui/components/table.css'
-import { ElButton, ElCheckbox } from 'element-plus'
+import { ElButton } from 'element-plus/es/components/button/index'
+import { ElCheckbox } from 'element-plus/es/components/checkbox/index'
 import 'element-plus/es/components/button/style/css'
 import 'element-plus/es/components/checkbox/style/css'
 import AppIcon from '@/components/icons/AppIcon.vue'

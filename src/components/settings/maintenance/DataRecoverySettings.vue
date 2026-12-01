@@ -10,7 +10,7 @@ import 'daisyui/components/status.css'
 import 'daisyui/components/table.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
-import type { IpcFailure, MetadataAction, MetadataHistoryPage, MetadataItem, MetadataSelection, MetadataStatus, ProtonReply } from '@/desktop'
+import type { IpcFailure, MetadataAction, MetadataHistoryPage, MetadataItem, MetadataSelection, MetadataStatus, ProtonReply } from '@/desktop/bridge'
 import { usePreferencesStore } from '@/stores/preferences'
 import {
   buildDefaultExpansion,
@@ -23,7 +23,8 @@ import {
 const t = useUiText()
 const preferences = usePreferencesStore()
 const bridge = import.meta.client ? window.ssmt4Desktop?.metadata : undefined
-type Operation = 'status' | 'check' | 'plan' | 'cancel' | 'restart' | 'history'
+type Operation = 'status' | 'check' | 'plan' | 'rebuild' | 'cancel' | 'restart' | 'history'
+type Confirmation = 'plan' | 'rebuild' | 'restart'
 type Action = MetadataAction
 const directions = ['restore', 'accept'] as const
 const report = shallowRef<MetadataStatus>()
@@ -33,8 +34,13 @@ const needsRefresh = ref(false)
 const selected = reactive(new Map<string, Action>())
 const expandedGroups = reactive<Record<string, boolean>>({})
 const expandedClusters = reactive<Record<string, boolean>>({})
-const confirmation = ref<'plan' | 'restart'>()
+const confirmation = ref<Confirmation>()
 const dialog = useTemplateRef<HTMLDialogElement>('recoveryDialog')
+const confirmationCopy = {
+  plan: { title: 'confirmPlan', help: 'planHelp', submit: 'plan' },
+  rebuild: { title: 'rebuild.confirm', help: 'rebuild.confirmHelp', submit: 'rebuild.save' },
+  restart: { title: 'restart', help: 'restartHelp', submit: 'restart' },
+}
 
 const historyOpen = ref(false)
 const history = shallowRef<MetadataHistoryPage>()
@@ -49,6 +55,12 @@ const stateTones: Record<string, [string, string]> = {
   unavailable: ['badge-error', 'status-error'],
   archived: ['badge-ghost', 'status-neutral'],
   'runtime-pending': ['badge-info', 'status-info'],
+}
+const rebuildTones = {
+  trusted: 'badge-success',
+  original: 'badge-warning',
+  unavailable: 'badge-error',
+  archive: 'badge-ghost',
 }
 const historyTones: Record<string, string> = {
   complete: 'badge-success',
@@ -70,6 +82,7 @@ const choices = computed(() => (report.value?.items ?? []).flatMap(item => {
 const mixedLayout = computed(() => choices.value.length > 1 && choices.value.some(({ item }) => item.kind === 'layout'))
 const canChoose = computed(() => !!report.value?.reportId && !report.value.pending && !needsRefresh.value && !busy.value)
 const canPlan = computed(() => canChoose.value && choices.value.length > 0 && !mixedLayout.value)
+const canRebuild = computed(() => canChoose.value && report.value?.rebuild?.blocker === null)
 const canManagePlan = computed(() => !!report.value?.pending && !needsRefresh.value && !busy.value)
 const actionableCount = computed(() => (report.value?.items ?? []).filter(item => available(item).length > 0).length)
 
@@ -204,8 +217,14 @@ function cancelPlan() {
   if (bridge && canManagePlan.value) void run('cancel', () => bridge.cancel(), readReport)
 }
 
-async function open(mode: 'plan' | 'restart') {
-  if (!(mode === 'plan' ? canPlan.value : canManagePlan.value)) return
+function canConfirm(mode: Confirmation) {
+  if (mode === 'plan') return canPlan.value
+  if (mode === 'rebuild') return canRebuild.value
+  return canManagePlan.value
+}
+
+async function open(mode: Confirmation) {
+  if (!canConfirm(mode)) return
   confirmation.value = mode
   await nextTick()
   dialog.value?.showModal()
@@ -219,14 +238,17 @@ function dismiss() {
 function confirm() {
   const mode = confirmation.value
   dismiss()
-  if (!bridge) return
-  if (mode === 'plan' && canPlan.value && report.value) {
+  if (!bridge || !mode || !report.value || !canConfirm(mode)) return
+  const reportId = report.value.reportId
+  if (mode === 'plan') {
     const input: MetadataSelection = {
-      reportId: report.value.reportId,
+      reportId,
       items: choices.value.map(({ item, action }) => ({ id: item.id, action })),
     }
     void run('plan', () => bridge.plan(input), readReport)
-  } else if (mode === 'restart' && canManagePlan.value) {
+  } else if (mode === 'rebuild') {
+    void run('rebuild', () => bridge.rebuild(reportId), readReport)
+  } else {
     void run('restart', () => bridge.restart(), readReport)
   }
 }
@@ -360,6 +382,65 @@ onMounted(() => refresh('status'))
               </button>
             </div>
           </div>
+
+          <p v-if="report.rebuiltAt != null" id="metadata-rebuild-receipt" class="alert alert-soft alert-success recovery-alert" role="status">
+            {{ t('dataRecovery.rebuild.receipt', { time: date(report.rebuiltAt) }) }}
+          </p>
+
+          <section v-if="report.rebuild" id="metadata-rebuild-preview" class="card card-border section-card"
+            aria-labelledby="metadata-rebuild-heading">
+            <div class="card-body">
+              <header class="section-head">
+                <h3 id="metadata-rebuild-heading" class="section-title">{{ t('dataRecovery.rebuild.title') }}</h3>
+                <button id="metadata-rebuild" type="button" class="btn btn-sm" aria-haspopup="dialog"
+                  :disabled="!canRebuild" @click="open('rebuild')">
+                  {{ t('dataRecovery.rebuild.review') }}
+                </button>
+              </header>
+              <p class="section-note">{{ t('dataRecovery.rebuild.description') }}</p>
+              <p v-if="report.rebuild.blocker !== null" class="alert alert-soft alert-warning recovery-alert" role="alert">
+                {{ t('dataRecovery.rebuild.blocked') }} <bdi>{{ report.rebuild.blocker }}</bdi>
+              </p>
+
+              <div v-if="report.rebuild.items.length" class="table-panel">
+                <div class="table-scroll">
+                  <table class="table table-sm recovery-table">
+                    <thead>
+                      <tr>
+                        <th scope="col">{{ t('dataRecovery.item') }}</th>
+                        <th scope="col">{{ t('dataRecovery.stateLabel') }}</th>
+                        <th scope="col">{{ t('dataRecovery.details') }}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="item in report.rebuild.items" :key="`${item.kind}:${item.key}`" :data-rebuild-status="item.status">
+                        <th scope="row" class="item-cell">
+                          <span v-if="item.kind === 'database' && item.key === '*'" class="item-kind">
+                            {{ t('dataRecovery.rebuild.otherDatabaseValues') }}
+                          </span>
+                          <span v-else class="item-identity">
+                            <span class="item-kind">{{ label('kind', item.kind) }}</span>
+                            <code class="item-key"><bdi>{{ item.key }}</bdi></code>
+                          </span>
+                        </th>
+                        <td>
+                          <span class="badge badge-sm badge-soft" :class="rebuildTones[item.status]">
+                            {{ t(`dataRecovery.rebuild.status.${item.status}`) }}
+                          </span>
+                        </td>
+                        <td class="details-cell">
+                          <bdi v-if="item.needsConfiguration.length" class="detail-line detail-line--warn">
+                            {{ t('dataRecovery.needsConfiguration') }} {{ item.needsConfiguration.join(' · ') }}
+                          </bdi>
+                          <span v-else class="muted-dash" aria-hidden="true">—</span>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </section>
 
           <section class="card card-border section-card" aria-labelledby="metadata-items-heading">
             <div class="card-body">
@@ -637,15 +718,15 @@ onMounted(() => refresh('status'))
       aria-describedby="metadata-confirm-help" @cancel.prevent="dismiss">
       <div v-if="confirmation" class="modal-box confirm-box">
         <header class="confirm-head">
-          <span class="confirm-icon" :class="confirmation === 'restart' ? 'confirm-icon--warn' : 'confirm-icon--primary'" aria-hidden="true">
-            <AppIcon :name="confirmation === 'plan' ? 'shield' : 'refresh'" />
+          <span class="confirm-icon" :class="confirmation === 'plan' ? 'confirm-icon--primary' : 'confirm-icon--warn'" aria-hidden="true">
+            <AppIcon :name="confirmation === 'restart' ? 'refresh' : 'shield'" />
           </span>
           <h3 id="metadata-confirm-title" class="confirm-title">
-            {{ t(confirmation === 'plan' ? 'dataRecovery.confirmPlan' : 'dataRecovery.restart') }}
+            {{ t(`dataRecovery.${confirmationCopy[confirmation].title}`) }}
           </h3>
         </header>
         <p id="metadata-confirm-help" class="confirm-help">
-          {{ t(confirmation === 'plan' ? 'dataRecovery.planHelp' : 'dataRecovery.restartHelp') }}
+          {{ t(`dataRecovery.${confirmationCopy[confirmation].help}`) }}
         </p>
         <ul v-if="confirmation === 'plan'" class="confirm-list">
           <li v-for="{ item, action } in choices" :key="item.id" class="confirm-item">
@@ -654,8 +735,8 @@ onMounted(() => refresh('status'))
         </ul>
         <form method="dialog" class="modal-action confirm-actions" @submit.prevent="confirm">
           <button type="button" class="btn btn-sm" autofocus @click="dismiss">{{ t('dataRecovery.goBack') }}</button>
-          <button id="metadata-confirm" type="submit" class="btn btn-sm btn-primary" :disabled="!!busy">
-            {{ t(confirmation === 'plan' ? 'dataRecovery.plan' : 'dataRecovery.restart') }}
+          <button id="metadata-confirm" type="submit" class="btn btn-sm btn-primary" :disabled="!canConfirm(confirmation)">
+            {{ t(`dataRecovery.${confirmationCopy[confirmation].submit}`) }}
           </button>
         </form>
       </div>

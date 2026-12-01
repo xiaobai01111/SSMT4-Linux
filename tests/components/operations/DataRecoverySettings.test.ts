@@ -2,7 +2,7 @@ import { expect, test, vi } from 'vitest'
 import { nextTick, ref } from 'vue'
 import DataRecoverySettings from '@/components/settings/maintenance/DataRecoverySettings.vue'
 import SettingsView from '@/views/SettingsView.vue'
-import type { MetadataItem, MetadataStatus, ProtonReply } from '@/desktop'
+import type { MetadataItem, MetadataStatus, ProtonReply } from '@/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, notice } from './dom'
 
@@ -199,7 +199,7 @@ test('过期报告不留下待办或选择；重新校验后只提交新报告�
   option(row(root, 'config-global'), 'restore').click()
   await nextTick()
   control(await confirmation(root, 'plan'), 'confirm').click()
-  await vi.waitFor(() => expect(notice('报告已过期，请重新校验并针对当前差异选择方向。 [诊断 a-1-b]')).toBeDefined())
+  await vi.waitFor(() => expect(notice('报告已过期，请重新校验并查看新报告后继续。 [诊断 a-1-b]')).toBeDefined())
   expect(control(root, 'cancel')).toBeNull()
   expect(control(root, 'restart')).toBeNull()
   expect(control(root, 'plan').disabled).toBe(true)
@@ -225,7 +225,7 @@ test('取消和重启以宿主待办为准，取消重启确认不触发宿主�
   const { root } = await mount(metadata)
   await vi.waitFor(() => expect(control(root, 'restart')).not.toBeNull())
   expect(control(root, 'plan')).toBeNull()
-  expect(root.textContent).toContain('有一个已保存的还原待办。')
+  expect(root.textContent).toContain('有一个已保存的数据恢复待办。')
   expect(root.textContent).not.toContain('尚未更改活动数据')
   const dialog = await confirmation(root, 'restart')
   expect(dialog.textContent).toContain('重新核对已保存的待办')

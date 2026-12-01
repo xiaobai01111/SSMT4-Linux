@@ -64,6 +64,7 @@ mod game_members;
 mod index;
 mod migoto_retirement;
 use crate::server::game_install::transfer::{Frozen, Stamp};
+use game_members::Kind;
 use index::{Index, Slot};
 
 fn lookup(root: &Path, task: TaskId) -> io::Result<Option<Record>> {
@@ -157,7 +158,7 @@ impl TransferJournal {
         }
     }
 
-    fn slot_entry(&self, id: TaskId) -> Option<(Slot, bool)> {
+    fn slot_entry(&self, id: TaskId) -> Option<(Slot, Kind)> {
         let index = super::task::locked(&self.journal.index);
         // 路径索引只给出逻辑槽，后续仍逐级重新打开同卷的私有目录。
         let entry = index.slots.get(&id);
@@ -178,7 +179,7 @@ impl TransferJournal {
     }
 
     pub(super) fn member_is_migoto(&self, id: TaskId) -> Option<bool> {
-        self.slot_entry(id).map(|(_, migoto)| migoto)
+        self.slot_entry(id).map(|(_, kind)| kind.migoto)
     }
 
     fn task_lock(&self, task: TaskId) -> io::Result<MutexGuard<'_, ()>> {
@@ -238,6 +239,15 @@ impl TransferJournal {
         self.commit_reservation(task, (target, spec), (owner, None))
     }
 
+    pub(super) fn reserve_launcher(&self, task: TaskId, target: &Target, spec: &DownloadSpec) -> io::Result<TaskId> {
+        let _registration = lock(&self.journal.reservations)?;
+        target.vacant()?;
+        if target.path().starts_with(&self.journal.root) || self.active_target(target)?.is_some() {
+            return Err(occupied());
+        }
+        self.commit_reservation(task, (target, spec), (None, None))
+    }
+
     fn commit_reservation(
         &self,
         task: TaskId,
@@ -276,7 +286,7 @@ impl TransferJournal {
         // 内存索引只能从已落盘的提交点接管；崩溃前无提交点的目录不可派工。
         let mut index = super::task::locked(&self.journal.index);
         if let Some(owner) = &record.game {
-            index.slots.insert(task, (owner.slot, owner.migoto));
+            index.slots.insert(task, (owner.slot, owner.kind()));
         }
         index.hold(&record)?;
         Ok(task)

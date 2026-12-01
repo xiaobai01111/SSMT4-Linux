@@ -5,10 +5,10 @@ import AppIcon from '@/components/icons/AppIcon.vue'
 import ContentBackdrop from '@/components/layout/ContentBackdrop.vue'
 import DownloadActivity from '@/components/downloads/DownloadActivity.vue'
 import DownloadJobRow from '@/components/downloads/DownloadJobRow.vue'
-import { versionKindLabel, type DownloadJob } from '@/desktop'
-import { showMessage } from '@/feedback'
-import { formatBytes } from '@/downloadJobs'
-import { useVersionJobsStore } from '@/stores/versionJobs'
+import { versionKindLabel, type DownloadJob } from '@/desktop/bridge'
+import { showMessage } from '@/features/feedback/notifications'
+import { formatBytes } from '@/features/downloads/jobs'
+import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
 
 const t = useUiText()
 const store = useVersionJobsStore()

@@ -11,7 +11,7 @@ pub(super) struct Context<'a> {
 }
 
 // 只有适配器明确支持删除的对象，才可把可信世代的空指针用作还原目标。
-fn allows_tombstone(kind: &str) -> bool {
+pub(super) fn allows_tombstone(kind: &str) -> bool {
     configuration::is_kind(kind)
         || matches!(kind, "proton_imports" | "game_launch_profiles" | "migoto_importer_options")
         || browser::supports_deletion(kind)
@@ -73,24 +73,54 @@ impl Context<'_> {
         if matches!(r.state.as_str(), "consistent" | "runtime-pending") || r.kind == "credential" {
             return;
         }
+        if self.rebuild_only(&r.kind) || !valid_binding(r, current, old.as_ref()) {
+            return;
+        }
         if self.may_accept(r, current, old.as_ref()) {
             r.actions.push("accept");
         }
         if self.restorable_source(r) {
-            let value = old.unwrap_or_else(|| serde_json::json!({"formatVersion":1,"deleted":true}));
-            let item = Item { kind: r.kind.clone(), key: r.key.clone(), value };
-            match validate_target(&item) {
-                Ok(()) => r.actions.insert(0, "restore"),
-                Err(e) => r.reason = Some(e.to_string()),
-            }
+            offer_restore(r, old);
         }
     }
+    fn rebuild_only(&self, kind: &str) -> bool {
+        // 已退役的格式只能通过整库预览确认；不能抽一行绕过未结任务核对。
+        business_db::is_kind(kind) && matches!(self.snapshot.rebuild, Some(rebuild::Origin::Known | rebuild::Origin::Blocked(_)))
+    }
+}
+
+fn offer_restore(r: &mut Row, old: Option<Value>) {
+    let value = old.unwrap_or_else(|| serde_json::json!({"formatVersion":1,"deleted":true}));
+    let item = Item { kind: r.kind.clone(), key: r.key.clone(), value };
+    match validate_target(&item) {
+        Ok(()) => r.actions.insert(0, "restore"),
+        Err(e) => r.reason = Some(e.to_string()),
+    }
+}
+
+fn valid_binding(row: &mut Row, current: Option<&Item>, old: Option<&Value>) -> bool {
+    let Some(item) = current.filter(|_| row.kind == directory_imports::KIND) else { return true };
+    if old.is_some_and(|saved| saved != &item.value) {
+        row.reason = Some("已有不同的外部目录绑定，不能覆盖；请先核对登记".into());
+        return false;
+    }
+    if let Err(error) = validate_target(item) {
+        // 离线的旧导入仍能浏览或解绑；未验证的绑定不能成为新的恢复点。
+        row.state = "unavailable".into();
+        row.reason = Some(error.to_string());
+        return false;
+    }
+    true
 }
 /// 这里只决定能否向用户提供候选。真正写入前还须在独占租约下按报告再次验证。
 pub(super) fn validate_target(item: &Item) -> io::Result<()> {
     if item.kind == "layout" {
         let path = fixed::path()?;
         return layout::preflight(&path, &path, item);
+    }
+    if item.kind == directory_imports::KIND {
+        let (data, _) = roots()?;
+        return directory_imports::preflight(&data, item);
     }
     if installs::is_kind(&item.kind) {
         let (d, _) = roots()?;

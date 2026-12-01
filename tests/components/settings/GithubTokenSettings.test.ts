@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import GithubTokenSettings from '@/components/settings/general/GithubTokenSettings.vue'
-import type { IpcFailure } from '@/desktop'
+import type { IpcFailure } from '@/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, enter, failure, notice, t } from './fixtures'
 

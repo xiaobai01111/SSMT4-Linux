@@ -1,8 +1,8 @@
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { h, ref } from 'vue'
-import GameRuntimeVersion from '../../../src/components/games/GameRuntimeVersion.vue'
-import type { DownloadJob, LocalProton, ProtonReply, ProtonLibrary } from '../../../src/desktop'
-import { useVersionJobsStore } from '../../../src/stores/versionJobs'
+import GameRuntimeVersion from '../../../src/components/games/profile/GameRuntimeVersion.vue'
+import type { DownloadJob, LocalProton, ProtonReply, ProtonLibrary } from '../../../src/desktop/bridge'
+import { useVersionJobsStore } from '../../../src/stores/downloads/versionJobs'
 import { mountSurface } from '../support/mount'
 import { button, enter, notice, t } from './fixtures'
 

@@ -37,6 +37,7 @@ struct Site {
     // 核验完成前持有三份句柄，以便比较结束时重新解析出的对象身份。
     root: File,
     game: File,
+    drive: Option<File>,
     receipt: File,
 }
 impl Site {
@@ -52,7 +53,14 @@ impl Site {
         // 先核对登记收据，再打开安装器或解包器曾写入的本体目录。
         let receipt = registry::verified_receipt(&root, record)?;
         let game = task_cache::local_child(&root, record.folder.as_ref())?;
-        Ok(Self { root, receipt, game })
+        let drive = if record.prefix_entry().is_some() {
+            record.validate_entry()?;
+            let prefix = task_cache::local_child(&root, super::layout::PREFIX.as_ref())?;
+            Some(task_cache::local_child(&prefix, "drive_c".as_ref())?)
+        } else {
+            None
+        };
+        Ok(Self { root, receipt, game, drive })
     }
 
     fn check(&self, record: &Installed) -> io::Result<()> {
@@ -62,6 +70,9 @@ impl Site {
             if object_identity(a)? != object_identity(b)? {
                 return Err(invalid("校验期间安装位置或收据已改变"));
             }
+        }
+        if self.drive.as_ref().map(object_identity).transpose()? != other.drive.as_ref().map(object_identity).transpose()? {
+            return Err(invalid("校验期间受管 Prefix 已改变"));
         }
         Ok(())
     }
@@ -132,6 +143,7 @@ pub(crate) fn verify(record: &Installed, (stop, progress): (&dyn Fn() -> bool, &
     let site = Site::locate(record)?;
     let proof = installed_metadata::verification(record, &site.root)?;
     let mut check = Verifier::new(&site.game, stop);
+    check.drive = site.drive.as_ref();
     check.progress = Some(progress);
     check.overlay = super::rules::Applied::load(&site.root, record)?;
     // 先验证规则产物和原件备份，否则账本不能授权从备份位置读取。

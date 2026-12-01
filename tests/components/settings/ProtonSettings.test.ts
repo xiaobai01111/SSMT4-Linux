@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import type { ProtonFamily, ProtonReply } from '@/desktop'
+import type { ProtonFamily, ProtonReply } from '@/desktop/bridge'
 import SettingsView from '@/views/SettingsView.vue'
 import { mountSurface } from '../support/mount'
 import { button, enter, failure, notice, t } from './fixtures'

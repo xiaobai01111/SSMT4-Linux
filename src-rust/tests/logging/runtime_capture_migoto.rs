@@ -4,6 +4,9 @@ use super::*;
 use rustix::fs::{FlockOperation, flock};
 use std::os::unix::fs::symlink;
 
+#[path = "runtime_capture_migoto_import.rs"]
+mod imported;
+
 fn install(db: &Connection, id: &str, job: i64) -> TestResult {
     let sql = "INSERT INTO game_installations
         (game_id,job_id,folder,channel,quality,version,entry,plan_sha256)

@@ -50,13 +50,17 @@ const COMMANDS: &[(&str, (Action, bool))] = &[
     ("dev-reset", (Action::Reset, true)),
 ];
 
+pub const DATABASE_USAGE: &[&str] = &[
+    "SSMT4-Linux db <status|verify|migrate>",
+    #[cfg(ssmt4_database_dev)]
+    "SSMT4-Linux db <dev-status|dev-verify|dev-migrate>",
+    #[cfg(ssmt4_database_dev)]
+    "SSMT4-Linux db dev-reset --confirm",
+];
+
 fn parse(mut args: impl Iterator<Item = OsString>) -> io::Result<(Action, bool)> {
     fn usage() -> io::Error {
-        #[cfg(not(ssmt4_database_dev))]
-        let message = "用法：ssmt4-linux db status|verify|migrate";
-        #[cfg(ssmt4_database_dev)]
-        let message = "用法：ssmt4-linux db status|verify|migrate|dev-status|dev-verify|dev-migrate|dev-reset --confirm";
-        io::Error::new(io::ErrorKind::InvalidInput, message)
+        io::Error::new(io::ErrorKind::InvalidInput, format!("用法：\n  {}", DATABASE_USAGE.join("\n  ")))
     }
 
     let name = args.next().ok_or_else(usage)?;
@@ -135,7 +139,7 @@ fn status(path: &Path, found: bool, out: impl Write) -> io::Result<()> {
 
 fn verify(path: &Path, (found, migrate): (bool, &str), mut out: impl Write) -> io::Result<()> {
     if !found {
-        return Err(io::Error::new(io::ErrorKind::NotFound, format!("数据库不存在；请先运行 ssmt4-linux db {migrate}")));
+        return Err(io::Error::new(io::ErrorKind::NotFound, format!("数据库不存在；请先运行 SSMT4-Linux db {migrate}")));
     }
     let version = inspect(path, migration::verify_snapshot).map_err(io::Error::other)?;
     writeln!(out, "verify: ok (V{version})")

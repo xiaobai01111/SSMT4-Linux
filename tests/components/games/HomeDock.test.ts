@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import HomeView from '../../../src/views/HomeView.vue'
-import type { HomeGames } from '../../../src/desktop'
+import type { HomeGames } from '../../../src/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, installStatus, resource, t } from './fixtures'
 

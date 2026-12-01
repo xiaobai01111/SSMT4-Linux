@@ -1,4 +1,4 @@
-//! 会话启动时读取一次存储策略；保存不改变正在运行的写者。
+//! 写者只在启动时读取持久策略；原始日志开关由每次新建的游戏会话读取。
 
 use crate::server::{
     config::storage::replace,
@@ -35,6 +35,9 @@ pub(in crate::server) struct StoragePolicy {
     pub max_total_mib: u64,
     pub max_days: u64,
     pub compress: bool,
+    // 关闭时保留旧策略的磁盘和恢复快照格式，旧快照无需改写。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub raw_game_capture: bool,
 }
 
 impl Default for StoragePolicy {
@@ -49,6 +52,7 @@ impl Default for StoragePolicy {
             max_total_mib: 512,
             max_days: 0,
             compress: true,
+            raw_game_capture: false,
         }
     }
 }
@@ -103,6 +107,13 @@ impl StoragePolicy {
                 .map_err(metadata::unprotected)?;
         }
         Ok(self)
+    }
+
+    pub(super) fn control_value(self) -> serde_json::Value {
+        let mut value = serde_json::json!(self);
+        // 界面总是收到明确的布尔值，旧磁盘快照则省略关闭值。
+        value["rawGameCapture"] = self.raw_game_capture.into();
+        value
     }
 
     // 恢复快照带独立的格式版本，避免把裸策略当成可回放的配置。
@@ -193,4 +204,23 @@ pub(in crate::server) fn check_owner(dir: &File) -> io::Result<()> {
 
 fn invalid() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "日志存储策略无效")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn legacy_log_policy_retains_its_recovery_snapshot() -> io::Result<()> {
+        // 恢复前后以原快照逐项比对；添加默认键也会改变已经记录的恢复内容。
+        let legacy = json!({"formatVersion":1,"policy":{"enabled":false,"compress":true,"maxFileMiB":4,
+            "maxFileAgeSeconds":90,"maxSessionMiB":12,"maxFiles":3,"maxTotalMiB":22,"maxDays":1}});
+        let policy: StoragePolicy = serde_json::from_value(legacy["policy"].clone())?;
+        assert_eq!(policy.recovery_value(), legacy);
+        assert_eq!(policy.control_value()["rawGameCapture"], false);
+        let enabled = StoragePolicy { raw_game_capture: true, ..policy };
+        assert_eq!(enabled.recovery_value()["policy"]["rawGameCapture"], true);
+        Ok(())
+    }
 }

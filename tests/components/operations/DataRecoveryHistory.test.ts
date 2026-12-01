@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import DataRecoverySettings from '@/components/settings/maintenance/DataRecoverySettings.vue'
-import type { MetadataHistoryPage } from '@/desktop'
+import type { MetadataHistoryPage } from '@/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, notice } from './dom'
 

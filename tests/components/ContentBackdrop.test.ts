@@ -1,7 +1,7 @@
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { h, nextTick, ref } from 'vue'
 import ContentBackdrop from '@/components/layout/ContentBackdrop.vue'
-import type { GameBackground } from '@/game-settings/info'
+import type { GameBackground } from '@/features/games/info'
 import { mountSurface } from './support/mount'
 
 function backdrop(source: string | null = null) {

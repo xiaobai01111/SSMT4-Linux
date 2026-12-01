@@ -6,7 +6,7 @@ import { createMemoryHistory, createRouter, RouterLink, RouterView, useRoute, us
 import { routeDefinitions } from '@/router'
 
 // Nuxt 自动导入的应用函数仍调用真实实现，不替换页面、仓库或业务状态。
-const modules = import.meta.glob<Record<string, unknown>>('../../../src/{composables,stores}/*.ts', { eager: true })
+const modules = import.meta.glob<Record<string, unknown>>('../../../src/{composables,stores}/**/*.ts', { eager: true })
 const autoImports = Object.fromEntries(Object.values(modules).flatMap(module => Object.entries(module))
   .filter(([name, value]) => name.startsWith('use') && typeof value === 'function'))
 const views = import.meta.glob<vue.Component>('../../../src/views/*.vue', { import: 'default' })

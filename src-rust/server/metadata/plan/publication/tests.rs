@@ -25,7 +25,7 @@ fn report_for_profile(snapshot: Snapshot, trusted: Option<String>) -> io::Result
         trusted,
         witness: None,
     };
-    Ok(Report { id: String::new(), rows: vec![row], snapshot })
+    Ok(Report { id: String::new(), rows: vec![row], snapshot, rebuild: None })
 }
 
 fn update_profile(db: &Connection, name: &str) -> io::Result<()> {
@@ -62,15 +62,15 @@ fn database_writer_rejects_a_third_value_but_allows_resume_at_the_target() -> io
         done: false,
     };
     let batch = [step];
-    assert_eq!(selected_database(&batch, &report, None)?.len(), 1);
+    assert_eq!(selected_database(&batch, &report, (None, false))?.len(), 1);
 
     // 外部连接在重验时必须立即争锁失败，不能让第二次读取退回到预检阶段。
     let check = |resume: bool| {
-        business_db::stage(root, root, |snapshot| {
+        business_db::stage((root, root), false, |snapshot| {
             let lock = outside.execute_batch("BEGIN IMMEDIATE").expect_err("回读必须持有写锁");
             assert_eq!(lock.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
             let fresh = report_for_profile(snapshot, target.clone())?;
-            selected_database(&batch, &fresh, resume.then_some(root))
+            selected_database(&batch, &fresh, (resume.then_some(root), false))
         })
     };
     let rejected = |resume| {

@@ -1,5 +1,5 @@
 import { lstat, mkdtemp, readFile, readdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative } from 'node:path'
 import { parseArguments } from './arguments.mjs'
 import { LaunchError } from './environment.mjs'
 import { deploymentFiles, migotoPaths, prepareMigotoFiles, xxmiKey } from './migoto-layout.mjs'
@@ -50,9 +50,48 @@ function gameConfig(files, args, { options, importer }) {
     process_start_method: options.method === 'shell' ? 'Shell' : 'Native', process_priority: priorities[options.priority], process_timeout: options.timeout }
 }
 
-function runtimeConfig(options) {
+function publisherPath(path) {
+  if (!path || !isAbsolute(path) || /[\\:<>"|?*\p{Cc}]/u.test(path)) {
+    throw new LaunchError('3DMigoto 的启动器和游戏本体需要可用的 Windows 路径。')
+  }
+  return windowsPath(path)
+}
+
+async function isPublisherBody(body, launcher) {
+  if (!/\.exe$/i.test(body) || await realpath(body).catch(() => '') !== body || !await isFile(body)) return false
+  const info = await lstat(body, { bigint: true })
+  if (info.nlink === 1n) return body !== launcher
+  // 相同的 inode 不能通过另一个相对名称被当作正文。
+  const start = await lstat(launcher, { bigint: true })
+  return info.ino !== start.ino || info.dev !== start.dev
+}
+
+async function publisherBody(snapshot, target, files) {
+  // C: 只信任宿主检查过的关联；分离启动器则沿用同一收据下的已登记正文。
+  const root = files.entryInPrefix ? undefined : await realpath(target.gameDir).catch(() => '')
+  const body = files.entryInPrefix ? snapshot.publisherBody : root && join(root, target.entry)
+  if (!body || (root && relative(root, body).startsWith('../')) || !await isPublisherBody(body, files.executable)) {
+    throw new LaunchError('3DMigoto 需要已登记且可读取的游戏本体 EXE，不能选择官方启动器。')
+  }
+  return body
+}
+
+async function publisherGame(snapshot, { target, files, args }) {
+  const body = await publisherBody(snapshot, target, files)
+  const { options } = snapshot
+  // 参数由官方启动器交给本体，不把游戏参数或 DX11 开关误传给启动器。
+  if (args.length || options.arguments.trim()) {
+    throw new LaunchError('请清空游戏和 3DMigoto 附加参数，在发行方启动器内配置游戏参数和 DirectX 11。')
+  }
+  const game = { start_exe: publisherPath(files.executable), start_args: [], work_dir: publisherPath(dirname(body)),
+    process_name: publisherPath(body), process_start_method: 'Publisher',
+    process_priority: priorities[options.priority], process_timeout: options.timeout }
+  return { body, game }
+}
+
+function runtimeConfig(options, publisher) {
   // 不将 Bridge 的可选命令和安全开关透传给界面。
-  return { use_hook: options.injection === 'hook', use_dll_drop: false, enforce_rendering: options.forceRendering,
+  return { use_hook: !publisher && options.injection === 'hook', use_dll_drop: false, enforce_rendering: options.forceRendering,
     enable_hunting: options.hunting, dump_shaders: options.exportShaders, mute_warnings: options.silentWarnings,
     calls_logging: options.callLogging, debug_logging: options.debugLogging, unsafe_mode: false, xxmi_dll_init_delay: options.delay }
 }
@@ -66,19 +105,29 @@ function bridgePaths(dataDir, paths, executable) {
 export async function planMigoto(snapshot, { config: profile, target, files, args }) {
   if (!snapshot || !profile.launch.migotoEnabled || profile.runtime.mode !== 'proton') return
   const { dataDir, taskId, importer, options } = snapshot
-  // 只允许当前已登记安装的入口；不将资源映射当作任意可执行文件的加载授权。
-  const entry = await realpath(join(target.gameDir, target.entry))
-  if (entry !== files.executable || !/\.exe$/i.test(entry)) throw new LaunchError('3DMigoto 仅支持此安装登记的 Windows 游戏入口。')
   if (target.launcher) throw new LaunchError('此游戏已配置另一 Windows 启动前置，不能同时使用 3DMigoto。')
+  const publisher = files.entryInPrefix || Boolean(target.prefixLauncher)
+  const route = publisher ? await publisherGame(snapshot, { target, files, args }) : undefined
+  if (!route) await verifyDirectEntry(target, files)
   const paths = migotoPaths(dataDir, taskId)
   const path = join(paths.task, 'bridge-config.json')
   const config = {
-    schemaVersion: 1, importer: importer.toUpperCase(), paths: bridgePaths(dataDir, paths, files.executable),
-    game: gameConfig(files, args, snapshot), migoto: runtimeConfig(options), d3dx_ini: iniSettings(options.forceRendering),
+    schemaVersion: 1, importer: importer.toUpperCase(), paths: bridgePaths(dataDir, paths, route?.body ?? files.executable),
+    game: route?.game ?? gameConfig(files, args, snapshot), migoto: runtimeConfig(options, publisher), d3dx_ini: iniSettings(options.forceRendering),
     extra_libraries: { enabled: false, paths: [] }, custom_launch: { enabled: false, cmd: '', inject_mode: '' },
     pre_launch: disabledCommand, post_load: disabledCommand, jadeite: { enabled: false, exe_path: '' },
   }
-  return { path, paths, options, config, argv: [paths.bridge, '--config', windowsPath(path)] }
+  return { path, paths, options, config, publisherBody: route?.body, argv: [paths.bridge, '--config', windowsPath(path)] }
+}
+
+async function verifyDirectEntry(target, files) {
+  // 只给登记入口授权；手动选择的同名程序或外部根以外的工作目录不能用于导入器。
+  const entry = await realpath(join(target.gameDir, target.entry))
+  if (entry !== files.executable || !/\.exe$/i.test(entry)) throw new LaunchError('3DMigoto 仅支持此游戏登记的 Windows 入口。')
+  if (target.imported) {
+    const scope = relative(await realpath(target.gameDir), files.cwd)
+    if (scope === '..' || scope.startsWith('../')) throw new LaunchError('3DMigoto 工作目录必须位于已登记的外部游戏根内。')
+  }
 }
 
 async function publishDeployment(plan, pending) {

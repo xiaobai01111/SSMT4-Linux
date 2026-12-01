@@ -30,9 +30,9 @@ fn migoto_keeps_settings_and_installation_ids_in_their_own_scopes() -> anyhow::R
     let root = tempfile::tempdir()?;
     let db = database::Database::open_at(&root.path().join("test.sqlite3"))?;
     let db = db.read_connection()?;
-    let load = |id| configured_game(db, id, || Ok(root.path().into()));
+    let load = |id| configured_game((db, id), || Ok(root.path().into()));
     // 用不可调用的目录提供者证明关闭分支不访问活动资源。
-    let disabled = |id| configured_game(db, id, || panic!("disabled must not read resources"));
+    let disabled = |id| configured_game((db, id), || panic!("disabled must not read resources"));
     // 新库默认关闭，且缺少清单不会产生预设导入器。
     assert!(disabled("game-a")?.is_none());
     assert!(importers(root.path())?.is_empty());

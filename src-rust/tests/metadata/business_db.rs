@@ -150,19 +150,25 @@ fn damaged_database_with_a_paused_task_refuses_replacement() -> Result {
         "phase":"paused","directory":directory,"transfer_count":0,"received":0,"settled":false
     })
     .to_string();
-    let inserted = original.execute("INSERT INTO game_tasks(job_id,record,updated_ns) VALUES(42,?1,123)", [&task])?;
+    let inserted = original.execute("INSERT INTO download_tasks(job_id,kind,record,updated_ns) VALUES(42,'game',?1,123)", [&task])?;
     assert_eq!(inserted, 1);
     original.execute_batch("ALTER TABLE game_launch_profiles RENAME TO outside_format")?;
     close_fixture(original)?;
     let before = fs::read(&path)?;
 
-    choose_schema_rebuild(&h, &before)?;
-    h.reject(&["ui-metadata", "apply"])?;
-    // 拒绝后须保留原件字节和可读任务，且不能把计划变成不可取消的续作。
+    let report = h.check()?;
+    assert!(report["rebuild"]["blocker"].as_str().is_some_and(|why| why.contains("download_tasks")));
+    let id = &row(&report, "database", "schema")["id"];
+    let plan = json!({"reportId":report["reportId"],"items":[{"id":id,"action":"restore"}]});
+    assert!(!h.run(&["ui-metadata", "plan"], Some(&plan))?.status.success());
+    let confirm = json!({"reportId":report["reportId"]});
+    assert!(!h.run(&["ui-metadata", "rebuild"], Some(&confirm))?.status.success());
+    // 在预览阶段即说明暂停原因，不进入不可取消的发布阶段。
     assert_unchanged(&path, &before)?;
     let original = Connection::open(&path)?;
-    let saved: (String, i64) = original.query_row("SELECT record,updated_ns FROM game_tasks WHERE job_id=42", [], |r| r.try_into())?;
+    let sql = "SELECT record,updated_ns FROM download_tasks WHERE job_id=42 AND kind='game'";
+    let saved: (String, i64) = original.query_row(sql, [], |r| r.try_into())?;
     assert_eq!(saved, (task, 123));
-    h.ok(&["ui-metadata", "cancel"], None)?;
+    assert_eq!(h.check()?["pending"], false);
     Ok(())
 }

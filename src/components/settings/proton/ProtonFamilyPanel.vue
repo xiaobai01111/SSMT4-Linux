@@ -1,7 +1,7 @@
 <script setup lang="ts">
-import { formatBytes } from '@/downloadJobs'
-import { canInstallRelease, canRemoveLocal, localOptions, protonReleaseDate, type ProtonGroup } from '@/proton'
-import type { ProtonImport } from '@/desktop'
+import { formatBytes } from '@/features/downloads/jobs'
+import { canInstallRelease, canRemoveLocal, localOptions, protonReleaseDate, type ProtonGroup } from '@/features/runtime/proton'
+import type { ProtonImport } from '@/desktop/bridge'
 import 'daisyui/components/modal.css'
 
 const props = defineProps<{

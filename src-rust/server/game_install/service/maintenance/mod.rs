@@ -5,7 +5,7 @@ mod history;
 use super::{Database, Service, invalid, registry::Installed};
 use crate::logging::{Event, Level};
 use crate::server::download::DownloadManager;
-use crate::server::game_install::{guard, rules, uninstall, verification};
+use crate::server::game_install::{guard, imports, rules, uninstall, verification};
 use serde::{Deserialize, Serialize};
 use std::{collections::HashMap, fs::File, io};
 
@@ -181,6 +181,10 @@ impl Service {
         state.require_open()?;
         if state.game(game).is_some() {
             return Err(io::Error::other("游戏安装任务尚未结算"));
+        }
+        // 外部绑定不是卸载凭据；关联的官方启动器也须先解除关联才能移除。
+        if action == Action::Uninstall && imports::lookup(state.receipts.read_connection().map_err(io::Error::other)?, game)?.is_some() {
+            return Err(io::Error::other("请先解除外部游戏目录关联，再卸载受管安装"));
         }
         // 只认当前登记，不用目录存在、旧成功历史或界面传来的位置作为授权。
         let record = rules::installed(game, id)?;

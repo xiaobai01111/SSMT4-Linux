@@ -1,9 +1,9 @@
 import { expect, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { translate } from '../../../locales/translate.mjs'
-import type { GameInstallStatus, GameResource } from '../../../src/desktop'
-import type { MigotoBridge, MigotoSnapshot } from '../../../src/migoto'
-import type { LocalModEntry } from '../../../src/mods'
+import type { GameInstallStatus, GameResource } from '../../../src/desktop/bridge'
+import type { MigotoBridge, MigotoSnapshot } from '../../../src/features/mods/migoto'
+import type { LocalModEntry } from '../../../src/features/mods/model'
 import ModsView from '../../../src/views/ModsView.vue'
 import { mountSurface } from '../support/mount'
 
@@ -59,6 +59,7 @@ export function workspaceHost() {
     // 只有主游戏已安装；另一款仍可在同一工作区浏览，但没有在线 Proton 安装。
     const value: GameInstallStatus = {
       gameId, options: null, job: null, maintenance: null, pendingLocation: null, containerLogs: null, error: null,
+      imported: null, importChannels: [], externalUpdate: null,
       installed: gameId === game.id ? {
         gameDir: '/games/arcade', prefix: '/prefix/arcade', jobId: taskId,
         online: true, channel: 'local', quality: 'standard', version: '1.0',

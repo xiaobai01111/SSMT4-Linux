@@ -4,7 +4,11 @@ use super::{
     DownloadSpec, Frozen, Intent, MemberPlan, Phase, Record, Slot, Stamp, Target, TaskId, TransferJournal, identity, invalid, lock,
     occupied, request,
 };
-use crate::server::{download::Integrity, game_install::transfer::Disposition, migoto::downloads::Frozen as Migoto};
+use crate::server::{
+    download::Integrity,
+    game_install::{ExternalUpdateMedia, transfer::Disposition},
+    migoto::downloads::Frozen as Migoto,
+};
 use std::{fs::File, io};
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -14,17 +18,44 @@ pub(super) struct Owner {
     // 旧游戏日志没有此字段；序列化时继续省略其默认值。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) migoto: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    external_update: bool,
 }
 
-// 同一缓存根混有两种父日志，不能用另一业务的解析器替代原计划。
+// 内存索引也须隔离业务；不能只因编号相同就暂停或继续另一种父任务。
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) struct Kind {
+    pub migoto: bool,
+    external_update: bool,
+}
+
+impl Owner {
+    pub(super) fn kind(&self) -> Kind {
+        Kind { migoto: self.migoto, external_update: self.external_update }
+    }
+}
+
+impl Kind {
+    pub(super) fn of(plan: &dyn MemberPlan) -> Self {
+        Self { migoto: plan.is_migoto(), external_update: plan.is_external_update() }
+    }
+}
+
+// 同一缓存根混有不同父日志，不能用另一业务的解析器替代原计划。
 pub(super) enum RecoveredPlan {
     Game(Frozen),
     Migoto(Migoto),
+    Update(Box<ExternalUpdateMedia>),
 }
 
 impl RecoveredPlan {
-    fn load(root: &std::path::Path, parent: i64, migoto: bool) -> io::Result<Self> {
-        let loaded = if migoto { Migoto::load(root, parent).map(Self::Migoto) } else { Frozen::load(root, parent).map(Self::Game) };
+    fn load(root: &std::path::Path, parent: i64, owner: &Owner) -> io::Result<Self> {
+        let loaded = match (owner.migoto, owner.external_update) {
+            (false, false) => Frozen::load(root, parent).map(Self::Game),
+            (true, false) => Migoto::load(root, parent).map(Self::Migoto),
+            (false, true) => ExternalUpdateMedia::recover(root, parent).map(|media| Self::Update(Box::new(media))),
+            (true, true) => Err(invalid("子传输归属类别冲突")),
+        };
         // 父凭据不能恢复时由对账层隔离该成员。
         loaded.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
@@ -33,6 +64,7 @@ impl RecoveredPlan {
         match self {
             Self::Game(plan) => plan,
             Self::Migoto(plan) => plan,
+            Self::Update(plan) => plan.as_ref(),
         }
     }
 }
@@ -60,12 +92,13 @@ impl TransferJournal {
         }
         let index = super::super::task::locked(&self.journal.index);
         let mut members = Vec::new();
-        for (&id, &(slot, migoto)) in &index.slots {
+        let expected = Kind::of(frozen);
+        for (&id, &(slot, kind)) in &index.slots {
             if slot.parent != frozen.parent() {
                 continue;
             }
             // 先确认业务类别和冻结范围，再向控制方返回成员序号。
-            if migoto != frozen.is_migoto() || frozen.id_at(slot.member)? != id {
+            if kind != expected || frozen.id_at(slot.member)? != id {
                 return Err(invalid("内部传输日志编号与父范围不符"));
             }
             members.push(slot.member);
@@ -96,7 +129,8 @@ impl TransferJournal {
         }
         target.vacant()?;
         // 来源策略随所有权一起持久化，重启复用相同的逐跳检查。
-        let owner = Owner { slot, digest: frozen.digest().into(), migoto: frozen.is_migoto() };
+        let owner =
+            Owner { slot, digest: frozen.digest().into(), migoto: frozen.is_migoto(), external_update: frozen.is_external_update() };
         self.commit_reservation(task, (target, spec), (None, Some(owner)))
     }
 
@@ -108,7 +142,7 @@ impl TransferJournal {
         if record.path != expected.target {
             return Err(invalid("子传输冻结的目标不符"));
         }
-        check_request(spec, &expected, !frozen.is_migoto())
+        check_request(spec, &expected, !frozen.is_migoto() && !frozen.is_external_update())
     }
 
     pub(super) fn check_member_owner(source: (&dyn MemberPlan, Slot), record: &Record) -> io::Result<()> {
@@ -117,7 +151,7 @@ impl TransferJournal {
         let owner = record.game.as_ref().ok_or_else(|| invalid("子传输缺少父计划凭据"))?;
         if owner.slot != slot
             || owner.digest != frozen.digest()
-            || owner.migoto != frozen.is_migoto()
+            || owner.kind() != Kind::of(frozen)
             || record.job.is_some()
             || frozen.parent() != slot.parent
             || frozen.id_at(slot.member)? != record.key.task
@@ -137,9 +171,12 @@ impl TransferJournal {
         // 同一父任务的日志连续枚举，复用已经验证的整份计划，避免二次方开销。
         // 索引阶段已跳过归档父任务；这一条仍须核对原计划及目录。
         // 成员属于父计划而非公共下载；父凭据损坏只隔离这条私有传输。
-        let migoto = record.game.as_ref().is_some_and(|owner| owner.migoto);
-        if plans.as_ref().is_none_or(|p| p.plan().parent() != slot.parent || p.plan().is_migoto() != migoto) {
-            *plans = Some(RecoveredPlan::load(&self.journal.root, slot.parent, migoto)?);
+        let owner = record.game.as_ref().ok_or_else(|| invalid("子传输缺少父计划凭据"))?;
+        if plans.as_ref().is_none_or(|p| {
+            let plan = p.plan();
+            plan.parent() != slot.parent || Kind::of(plan) != owner.kind()
+        }) {
+            *plans = Some(RecoveredPlan::load(&self.journal.root, slot.parent, owner)?);
         }
         let frozen = plans.as_ref().expect("已固定父计划").plan();
         Self::check_member((frozen, slot), record, spec)?;
@@ -179,20 +216,25 @@ impl TransferJournal {
         if record.phase != Phase::Completed {
             return Err(invalid("私有成员尚未提交发布"));
         }
-        self.prove_member_publication((&record, &spec), file, Stamp::capture(file)?)
+        self.prove_member_publication((&record, &spec), file, (Stamp::capture(file)?, false))
     }
 
-    pub(super) fn prove_member_publication(&self, input: (&Record, &DownloadSpec), file: &File, stamp: Stamp) -> io::Result<bool> {
+    pub(super) fn prove_member_publication(
+        &self,
+        input: (&Record, &DownloadSpec),
+        file: &File,
+        (stamp, retire): (Stamp, bool),
+    ) -> io::Result<bool> {
         let id = input.0.key.task;
         let publication = check_publication(input, file)?;
         // 缓存戳必须与这次打开的文件一致，不能只按任务号复用。
         if super::super::task::locked(&self.journal.index).fresh.get(&id) == Some(&stamp) {
             return Ok(true);
         }
-        if !input.0.game.as_ref().is_some_and(|owner| owner.migoto) {
+        if !retire && !input.0.game.as_ref().is_some_and(|owner| owner.migoto) {
             return Ok(false);
         }
-        // 旧附件没有上游摘要，只能以原 inode 和发布时保存的本地摘要证明归属。
+        // 退役与旧附件都以原 inode 和发布时的本地摘要确认正文仍属于本次发布。
         publication.verify(file)?;
         if Stamp::capture(file)? != stamp {
             return Err(invalid("附件在发布复核期间被改写"));

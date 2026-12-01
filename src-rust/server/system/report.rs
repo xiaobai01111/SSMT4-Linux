@@ -1,6 +1,6 @@
 //! 系统信息助手只组合当前主机的检测快照，不打开配置、数据库或资源目录。
 
-use super::{ApiVersion, Detection, DisplaySession, Distribution, DriverReport, Gpu, KernelDriver, System, VulkanDevice, vulkan_abi};
+use super::{ApiVersion, Detection, DisplaySession, Distribution, DriverReport, Gpu, KernelDriver, System, VulkanDevice, vulkan};
 use serde::{Serialize, Serializer};
 use std::{borrow::Cow, ffi::OsString, fmt, io};
 
@@ -162,7 +162,7 @@ pub fn ui_system_info(args: &[OsString], out: impl io::Write) -> io::Result<()> 
     let vk = System::detect_vulkan();
     let drivers = System::detect_drivers(&gpus, &vk);
     let native = native_status(&vk.devices);
-    let compat = vulkan_abi::compatibility();
+    let compat = vulkan::compatibility();
     let (vulkan32, vulkan64) = if usize::BITS == 64 { (compat, native) } else { (native, compat) };
     let snapshot = Report {
         distribution: distro.value().and_then(distribution),

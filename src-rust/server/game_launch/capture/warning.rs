@@ -16,6 +16,8 @@ pub(super) enum Kind {
     WriterRejected,
     WriterUnavailable,
     OutputIncomplete,
+    RawOutputTruncated,
+    RawOutputIncomplete,
 }
 
 #[derive(Serialize)]
@@ -52,6 +54,8 @@ impl fmt::Display for Warning {
 pub(super) struct Loss {
     pub collector_incomplete: bool,
     pub collector_dropped: u64,
+    pub raw_output_truncated: bool,
+    pub raw_output_incomplete: bool,
     // 会话元数据可只读借用：提交日志时只更新各自的失败计数。
     relay_dropped: Cell<u64>,
     relay_rejected: Cell<u64>,
@@ -88,6 +92,8 @@ impl Loss {
         warnings.extend(Warning::counted(rejected, relay_rejected));
         warnings.extend(self.collector_incomplete.then(|| Warning::flag(Kind::CollectorIncomplete)));
         warnings.extend(self.relay_unavailable.get().then(|| Warning::flag(unavailable)));
+        warnings.extend(self.raw_output_truncated.then(|| Warning::flag(Kind::RawOutputTruncated)));
+        warnings.extend(self.raw_output_incomplete.then(|| Warning::flag(Kind::RawOutputIncomplete)));
         warnings
     }
 

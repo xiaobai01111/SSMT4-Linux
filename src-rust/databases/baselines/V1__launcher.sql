@@ -1,6 +1,13 @@
 -- 启动器业务数据库的建库基线。Refinery 使用此文件的原文校验已初始化的库。
 CREATE TABLE proton_imports (path TEXT PRIMARY KEY NOT NULL) STRICT;
 
+-- 开发引导状态只反映用户明确提交的完成记录。
+CREATE TABLE ui_onboarding (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    status TEXT NOT NULL CHECK (status IN ('started', 'completed'))
+) STRICT;
+INSERT INTO ui_onboarding (singleton, status) VALUES (1, 'started');
+
 -- 丢失资源目录不会重新授权播种。发布候选原文和恢复凭据不属于这份登记。
 CREATE TABLE resource_ledger (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -52,7 +59,8 @@ CREATE TABLE game_installations (
     CHECK (integrity_sha256 IS NULL OR (length(integrity_sha256)=64 AND integrity_sha256 NOT GLOB '*[^0-9a-f]*')),
     body_id BLOB CHECK (body_id IS NULL OR length(body_id)=64),
     migrated_body_id BLOB CHECK (migrated_body_id IS NULL OR length(migrated_body_id)=64),
-    required_launcher TEXT
+    required_launcher TEXT,
+    prefix_launcher TEXT CHECK (prefix_launcher IS NULL OR json_valid(prefix_launcher))
 ) STRICT;
 
 -- 卸载意图只在成功登记存在时有效；最终撤销登记时同事务消失，历史则永久保留。
@@ -113,14 +121,18 @@ CREATE TABLE game_maintenance_runs (
 
 CREATE INDEX game_maintenance_by_run ON game_maintenance_runs(game,run_id DESC);
 
--- 父任务以共享库为唯一写入点；JSON 保留各阶段投影和旧日志的字段格式。
-CREATE TABLE game_tasks (
+-- 业务任务共享主键；游戏保留各阶段投影，安装包只登记原生下载器所需的身份。
+CREATE TABLE download_tasks (
     job_id INTEGER PRIMARY KEY CHECK (job_id > 0),
     record TEXT NOT NULL CHECK (json_valid(record) AND json_extract(record, '$.id') IS job_id),
     updated_ns INTEGER NOT NULL CHECK (updated_ns >= 0),
     legacy_mark TEXT CHECK (legacy_mark IS NULL OR json_valid(legacy_mark)),
-    legacy_stage TEXT CHECK (legacy_stage IS NULL OR (legacy_mark IS NOT NULL AND json_valid(legacy_stage)))
+    legacy_stage TEXT CHECK (legacy_stage IS NULL OR (legacy_mark IS NOT NULL AND json_valid(legacy_stage))),
+    kind TEXT NOT NULL DEFAULT 'game'
 ) STRICT;
+CREATE INDEX download_tasks_by_release ON download_tasks(kind,json_extract(record,'$.release_id'),job_id DESC)
+    WHERE kind <> 'game';
+CREATE INDEX download_tasks_by_kind ON download_tasks(kind,job_id) WHERE kind <> 'game';
 
 -- 按原冻结和验收字节持久化；外置位置相对正式任务根，随数据迁移一起移动。
 CREATE TABLE game_installed_metadata (
@@ -210,7 +222,7 @@ CREATE TABLE migoto_importer_options (
 -- 历史在删除缓存或卸载组件后仍可查看；没有缓存外键、临时下载地址或分块信息。
 CREATE TABLE install_history (
     job_id INTEGER PRIMARY KEY CHECK (job_id > 0),
-    kind TEXT NOT NULL CHECK (kind IN ('proton','dxvk','vkd3d','game','migoto','remote_mod')),
+    kind TEXT NOT NULL CHECK (kind IN ('proton','dxvk','vkd3d','game','migoto','remote_mod','launcher_installer')),
     release_id TEXT NOT NULL CHECK (release_id <> ''),
     phase TEXT NOT NULL CHECK (phase IN ('complete','cancelled','failed')),
     display_name TEXT NOT NULL,
@@ -220,7 +232,7 @@ CREATE TABLE install_history (
 
 CREATE INDEX game_history_by_subject ON install_history(release_id,job_id DESC) WHERE kind='game';
 
-CREATE INDEX migoto_completed_by_subject ON install_history(release_id,job_id DESC) WHERE kind='migoto' AND phase='complete';
+CREATE INDEX completed_download_by_subject ON install_history(kind,release_id,job_id DESC) WHERE phase='complete';
 
 -- 回执用于结算重放和安装归属，永久保留；下载中心只按这张可清空的索引翻页。
 CREATE TABLE visible_install_history (

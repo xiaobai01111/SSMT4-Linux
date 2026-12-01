@@ -3,8 +3,8 @@ import 'daisyui/components/badge.css'
 import 'daisyui/components/button.css'
 import 'daisyui/components/card.css'
 import GameIcon from '@/components/games/GameIcon.vue'
-import type { GameResource } from '@/desktop'
-import { gameCoverSources } from '@/game-settings/info'
+import type { GameResource } from '@/desktop/bridge'
+import { gameCoverSources } from '@/features/games/info'
 
 const props = defineProps<{ game: GameResource, current: boolean, pinned: boolean, busy: boolean }>()
 // 操作回执由游戏库页面处理；卡片只表达用户意图。

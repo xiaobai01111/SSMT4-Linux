@@ -121,7 +121,7 @@ fn launcher_upgrade_and_wal_backup_preserve_the_commit() -> DatabaseResult<()> {
 
 #[test]
 fn launcher_upgrade_keeps_receipts_and_does_not_replay_triggers() -> DatabaseResult<()> {
-    let catalog = Catalog::new(&[LAUNCHER], (&[RESOURCE_INDEX], &[]), "生产")?;
+    let catalog = catalog::active()?;
     let mut db = Connection::open_in_memory()?;
     seed(&mut db, catalog.fresh(), 1)?;
     // 隐藏一条仍可读的终态；原样保留可见集合、重试关系及安装证明。
@@ -134,23 +134,50 @@ fn launcher_upgrade_keeps_receipts_and_does_not_replay_triggers() -> DatabaseRes
         UPDATE migoto_global SET enabled=1;
         INSERT INTO game_installations
         (game_id,job_id,folder,channel,quality,version,entry,plan_sha256)
-        VALUES('demo',42,'Demo','prod','main','1','Launcher',lower(hex(zeroblob(32))));
+        VALUES('demo',42,'Demo','prod','main','1','C:/Portal/Launcher.exe',lower(hex(zeroblob(32))));
         INSERT INTO game_installation_proofs VALUES(42);",
     )?;
-    apply_catalog(&mut db, &catalog, None)?;
-    assert_eq!(head(&db)?, 2);
+    apply_catalog(&mut db, catalog, None)?;
+    assert_eq!(head(&db)?, catalog.target);
     // 回执、任务阶段和重试都是业务数据，不能只比较终态表行数。
-    let records = db.query_row(
+    let (visible, stages, retry, proofs, entry): (String, i64, i64, i64, String) = db.query_row(
         "SELECT
         (SELECT group_concat(job_id) FROM visible_install_history),
         (SELECT count(*) FROM task_stages),
         (SELECT retry_job FROM component_job_retries WHERE failed_job=8),
-        (SELECT count(*) FROM game_installation_proofs WHERE job_id=42)",
+        (SELECT count(*) FROM game_installation_proofs WHERE job_id=42),
+        (SELECT entry FROM game_installations WHERE job_id=42)",
         [],
-        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?)),
+        |r| r.try_into(),
     )?;
-    assert_eq!(records, ("9".into(), 2, 9, 1));
+    // 受管启动器的 C: 路由也须原样保留，不能把已装版本自动转换为外部游戏。
+    let imported: i64 = db.query_row("SELECT count(*) FROM game_directory_imports", [], |r| r.get(0))?;
+    assert_eq!(imported, 0);
+    assert_eq!(entry, "C:/Portal/Launcher.exe");
+    assert_eq!((visible.as_str(), stages, retry, proofs), ("9", 2, 9, 1));
     assert_eq!(defaults(&db)?, (19, 1));
+    Ok(())
+}
+
+#[test]
+fn upgrading_existing_external_binding_does_not_authorize_an_update() -> DatabaseResult<()> {
+    let catalog = catalog::active()?;
+    let mut db = Connection::open_in_memory()?;
+    seed(&mut db, catalog.fresh(), 2)?;
+    // V2 的手动入口和目录身份在升级后仍有效；不能据此生成确认令牌或猜测版本。
+    db.execute_batch(
+        "INSERT INTO game_directory_imports(game_id,job_id,folder,root,root_id,channel,entry,workspace_token)
+         VALUES('demo',42,'Demo','/外盘/我的游戏',zeroblob(32),'cn','手动入口.exe',lower(hex(zeroblob(16))))",
+    )?;
+    apply_catalog(&mut db, catalog, None)?;
+    let identity: Vec<u8> = db.query_row("SELECT root_id FROM game_directory_imports WHERE job_id=42", [], |row| row.get(0))?;
+    assert_eq!(identity, [0u8; 32]);
+    let (job, root, entry, updates): (i64, String, String, i64) = db.query_row(
+        "SELECT job_id,root,entry,(SELECT count(*) FROM game_directory_updates) FROM game_directory_imports WHERE game_id='demo'",
+        [],
+        |row| row.try_into(),
+    )?;
+    assert_eq!((job, root.as_str(), entry.as_str(), updates), (42, "/外盘/我的游戏", "手动入口.exe", 0));
     Ok(())
 }
 

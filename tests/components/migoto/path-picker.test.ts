@@ -1,8 +1,8 @@
 import { ElNotification } from 'element-plus'
 import { expect, onTestFinished, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import MigotoSettings from '@/components/settings/MigotoSettings.vue'
-import type { GamePathKind, GamePathReply } from '@/desktop'
+import MigotoSettings from '@/components/settings/migoto/MigotoSettings.vue'
+import type { GamePathKind, GamePathReply } from '@/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { action, at, desktopMigoto, expectFailure, failure, field, options, t } from './fixtures'
 

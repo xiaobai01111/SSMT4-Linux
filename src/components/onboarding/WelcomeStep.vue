@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import 'daisyui/components/list.css'
-import { ElRadio, ElRadioGroup } from 'element-plus'
+import { ElRadio, ElRadioGroup } from 'element-plus/es/components/radio/index'
 import 'element-plus/es/components/radio-group/style/css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { usePreferencesStore, type Language } from '@/stores/preferences'

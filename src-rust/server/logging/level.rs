@@ -35,14 +35,8 @@ impl Level {
     }
 
     pub(crate) fn visible(self, source: Source, development: bool) -> bool {
-        // 开发模式放宽原生采集，但渲染器入口始终只接受告警及以上事件。
-        let minimum = if source == Source::Nuxt {
-            Self::Warning
-        } else if development {
-            Self::Debug
-        } else {
-            Self::Info
-        };
+        // 页面可显式记录业务操作；只有宿主和外部来源随开发模式开启调试。
+        let minimum = if source != Source::Nuxt && development { Self::Debug } else { Self::Info };
         self.unified() >= minimum
     }
 

@@ -1,4 +1,4 @@
-import type { MetadataItem } from '@/desktop'
+import type { MetadataItem } from '@/desktop/bridge'
 
 export type RecoveryGroupId = 'core' | 'config' | 'games' | 'components' | 'browser' | 'other'
 export type RecoveryIcon = 'shield' | 'settings' | 'grid' | 'cpu' | 'link' | 'box'

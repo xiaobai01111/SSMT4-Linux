@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import GameLibraryView from '../../../src/views/GameLibraryView.vue'
-import type { GameResource, HomeGames, IpcFailure } from '../../../src/desktop'
+import type { GameResource, HomeGames, IpcFailure } from '../../../src/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, notice, resource, t } from './fixtures'
 

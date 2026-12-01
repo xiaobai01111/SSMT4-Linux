@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import type { GameResource } from '../../../src/desktop'
+import type { GameResource } from '../../../src/desktop/bridge'
 import {
   button, diagnosticId, element, enter, game, gameDirectory, importer, localReady, localRow, localRows,
   mountMods, notifications, otherGame, sectionTab, select, snapshot, t, taskId, workspaceHost, zebra,

@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
-Name=SSMT4 Linux
-Exec=ssmt4-linux
+Name=SSMT4-Linux
+Exec=SSMT4-Linux
 Icon=ssmt4-linux
 Terminal=false
 Categories=Game;

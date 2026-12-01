@@ -1,17 +1,17 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics'
-import type { GamePathKind } from '@/desktop'
-import { showNotification } from '@/feedback'
+import { handledFailure } from '@/diagnostics/operations'
+import type { GamePathKind } from '@/desktop/bridge'
+import { showNotification } from '@/features/feedback/notifications'
 
 const props = withDefaults(defineProps<{
   label: string, kind?: GamePathKind, placeholder?: string, defaultPath?: string, defaultLabel?: string,
-  showPicker?: boolean, invalid?: boolean, describedBy?: string,
+  showPicker?: boolean, invalid?: boolean, describedBy?: string, readonly?: boolean,
 }>(), { kind: 'file', showPicker: true })
 const path = defineModel<string>({ required: true })
 // 默认路径只用于显示。清空后可继续输入，离开输入框才重新显示继承的路径。
 const cleared = ref(false)
 const shownPath = computed({
-  get: () => path.value || (!cleared.value && props.defaultPath) || '',
+  get: () => (props.readonly ? props.defaultPath : path.value || (!cleared.value && props.defaultPath)) || '',
   set: (value: string) => { cleared.value = !value; path.value = value },
 })
 const id = useId()
@@ -40,12 +40,12 @@ async function browse() {
 
 <template>
   <div class="editor-field">
-    <label :id="id + '-label'" :for="id">{{ label }}<small v-if="defaultLabel && defaultPath && !path && !cleared"> · {{ defaultLabel }}</small></label>
+    <label :id="id + '-label'" :for="id">{{ label }}<small v-if="defaultLabel && defaultPath && (readonly || (!path && !cleared))"> · {{ defaultLabel }}</small></label>
     <div class="path-controls">
       <input :id="id" v-model="shownPath" class="input input-sm technical" type="text" dir="ltr" @blur="cleared = false"
         :placeholder="placeholder || (!choose ? t('game.path.browserManualEntry') : '')"
-        :aria-invalid="invalid || undefined" :aria-describedby="describedBy" />
-      <button v-if="choose && showPicker" :id="id + '-browse'" class="btn btn-sm" type="button" :disabled="busy"
+        :aria-invalid="invalid || undefined" :aria-describedby="describedBy" :readonly="readonly" />
+      <button v-if="choose && showPicker && !readonly" :id="id + '-browse'" class="btn btn-sm" type="button" :disabled="busy"
         :aria-labelledby="id + '-browse ' + id + '-label'" @click="browse">{{ t('game.path.browse') }}</button>
     </div>
   </div>

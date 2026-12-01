@@ -1,6 +1,6 @@
 import { expect, vi } from 'vitest'
 import { nextTick } from 'vue'
-import type { MigotoBridge, MigotoOptions, MigotoSnapshot, MigotoVersion } from '@/migoto'
+import type { MigotoBridge, MigotoOptions, MigotoSnapshot, MigotoVersion } from '@/features/mods/migoto'
 import { uiText } from '@/shared/ui-text'
 
 export const core = 'xxmi-libs'

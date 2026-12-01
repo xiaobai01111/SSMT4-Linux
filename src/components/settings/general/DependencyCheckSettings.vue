@@ -2,7 +2,7 @@
 import 'daisyui/components/badge.css'
 import 'daisyui/components/button.css'
 import 'daisyui/components/list.css'
-import type { SystemDependencies } from '@/desktop'
+import type { SystemDependencies } from '@/desktop/bridge'
 import AppearanceGroup from '@/components/settings/shared/AppearanceGroup.vue'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
 

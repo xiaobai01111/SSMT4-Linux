@@ -1,11 +1,11 @@
-import { handledFailure } from '@/diagnostics'
+import { handledFailure } from '@/diagnostics/operations'
 import { defineStore } from 'pinia'
 import { computed, ref, shallowReactive, shallowRef } from 'vue'
-import { accessPreferences, applyChange, defaults, type Change, type Preferences, type RangeKey } from '@/preferences'
-import { showNotification } from '@/feedback'
+import { accessPreferences, applyChange, defaults, type Change, type Preferences, type RangeKey } from '@/desktop/preferences'
+import { showNotification } from '@/features/feedback/notifications'
 import { uiText } from '@/shared/ui-text'
 
-export type { Language, Theme } from '@/preferences'
+export type { Language, Theme } from '@/desktop/preferences'
 
 export const usePreferencesStore = defineStore('ui-preferences', () => {
   const confirmed = shallowRef(defaults)

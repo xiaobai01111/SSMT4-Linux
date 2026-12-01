@@ -88,6 +88,37 @@ fn only_baselined_members_are_checked() -> io::Result<()> {
 }
 
 #[test]
+fn prefix_receipt_only_verifies_its_declared_launcher() -> io::Result<()> {
+    let mut f = Fixture::new()?;
+    let drive = tempfile::tempdir()?;
+    let exe = drive.path().join("Hub.exe");
+    write_bytes(&exe, b"abc")?;
+    // 与正文同名、同大小的副本不能在前缀入口被替换后替它通过校验。
+    write_bytes(f.dir.path().join(&f.record.folder).join("Hub.exe"), b"abc")?;
+    f.record.entry = "C:/Hub.exe".into();
+    let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    let disk = File::open(drive.path())?;
+    let mut verify = Verifier::new(&f.game, &|| false);
+    verify.drive = Some(&disk);
+    let mut index_file = tempfile::tempfile()?;
+    let mut out = IndexWriter::start(&mut index_file, (f.record.job_id, &f.record.game_id, &f.record.plan_sha256))?;
+    out.member(Member(&f.record.entry, 3, Sum::Sha256(sha)))?;
+    let digest = out.finish()?;
+    let inspect = |file: &mut File, verifier: &mut Verifier<'_>, row: &Installed| {
+        use std::io::Seek;
+        file.rewind()?;
+        index::inspect((file, &digest), row, verifier)
+    };
+    assert_eq!(inspect(&mut index_file, &mut verify, &f.record)?, 1);
+    write_bytes(exe, b"abd")?;
+    assert!(inspect(&mut index_file, &mut verify, &f.record).unwrap_err().to_string().contains("摘要"));
+    // 即使清单摘要正确，也不能借一份收据读取 C: 中未声明的文件。
+    f.record.entry = "C:/Other.exe".into();
+    assert!(inspect(&mut index_file, &mut verify, &f.record).unwrap_err().to_string().contains("未获授权"));
+    Ok(())
+}
+
+#[test]
 fn wrong_digest_or_task_never_grants_a_path() -> io::Result<()> {
     let mut f = Fixture::new()?;
     // 清单和正式安装都可能还在，向另一个任务号重放同一组字节仍应拒绝。

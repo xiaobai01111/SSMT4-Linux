@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import App from '@/App.vue'
-import type { DownloadJob, GameDownloadJob, InstallerDetails, ProtonReply } from '@/desktop'
+import type { DownloadJob, GameDownloadJob, InstallerDetails, ProtonReply } from '@/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, notice } from './dom'
 import { downloadsHost, job } from './downloads'

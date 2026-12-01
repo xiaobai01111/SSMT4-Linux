@@ -1,43 +1,60 @@
-// 断管后不重放未确认的原文：宿主可能已经成功写入。
+// 页面尚未提交的事件可以等首次投递；失去回执的事件绝不重放。
 const retained = 64
-const severe = new Set(['ERROR', 'CRITICAL', 'FATAL'])
+const retryDelay = 2000
+const levels = new Set(['INFO', 'DEBUG', 'TRACE', 'WARN', 'WARNING', 'ERROR', 'FATAL', 'CRITICAL'])
+
+function unavailable() {
+  return Object.assign(new Error('日志通道尚未就绪'), { captureKind: 'writerUnavailable', delivery: 'notSent' })
+}
 
 export async function resilientLog(connect, report) {
-  let channel, opening, timer, closed = false, retry = false, lost = 0
-  const buffered = []
+  let channel, opening, timer, waiting, closed = false, retry = false
+  let gap = { notAccepted: 0, unconfirmed: 0 }
   const observers = new Set()
 
-  // 订阅者接收写者对象而非可跨换线误用的游标，发布时立即建立各自的边界。
+  // 只暂存通过主帧校验、尚未交给任何写者的页面事件，共享条数与等待期限。
+  function firstWriter(count) {
+    if (closed || (waiting?.count ?? 0) + count > retained) return
+    waiting ??= { ...Promise.withResolvers(), count: 0, timer: setTimeout(() => releaseWaiting(), retryDelay * 2) }
+    waiting.count += count
+    return waiting.promise
+  }
+  function releaseWaiting(writer) {
+    if (!waiting) return
+    clearTimeout(waiting.timer)
+    waiting.resolve(writer)
+    waiting = undefined
+  }
+  // 实时订阅先划定新会话边界，再放行等待首次投递的记录。
   function publish(writer) {
     channel = writer
     for (const observe of observers) observe(channel)
+    if (writer) releaseWaiting(writer)
   }
-  function remember(level) {
-    if (buffered.length === retained) {
-      lost++
-      const candidate = severe.has(level) ? buffered.findIndex(item => !severe.has(item)) : -1
-      if (candidate < 0) return
-      buffered.splice(candidate, 1)
-    }
-    // 只缓存协议内的严重度，不在 Electron 内复制消息、堆栈、任意字段或凭据。
-    buffered.push(['INFO','DEBUG','TRACE','WARN','WARNING','ERROR','FATAL','CRITICAL'].includes(level) ? level : 'UNKNOWN')
+  // 写前失败和明确拒收可以计数；回执中断不能推断磁盘缺了哪些记录。
+  function remember(error, event) {
+    const refused = error?.delivery === 'notSent' || error?.delivery === 'confirmed'
+    gap[refused ? 'notAccepted' : 'unconfirmed']++
+    const level = levels.has(event.level) ? event.level : 'UNKNOWN'
+    gap[level] = (gap[level] ?? 0) + 1
   }
   async function recovered(writer) {
-    if (!buffered.length && !lost) return
-    const batch = buffered.splice(0), dropped = lost
-    lost = 0
-    // 摘出当前批次再等待 ACK，期间新到的记录留给下一次恢复。
-    const counts = {}
-    for (const level of batch) counts[level] = (counts[level] ?? 0) + 1
-    await writer.electron({ level: 'WARN', module: 'ipc', event: 'logging_reconnected', message: '日志通道恢复，断线期间仅保留等级统计', fields: { ...counts, dropped } })
-      // 汇总本身未确认时只累计丢失总数，不把旧事件塞回有界缓冲。
-      .catch(() => { lost += batch.length + dropped })
+    if (!gap.notAccepted && !gap.unconfirmed) return
+    const counts = gap
+    gap = { notAccepted: 0, unconfirmed: 0 }
+    // 统一纯文本不渲染 fields；须把可核实的缺口与未确认的条数写进正文。
+    const message = `日志通道恢复：确定未接收 ${counts.notAccepted} 条，交付未确认 ${counts.unconfirmed} 条；未重放这些记录`
+    try { await writer.electron({ level: 'WARNING', module: 'ipc', event: 'logging_reconnected', message, fields: counts }) }
+    catch {
+      // 汇总也可能断线，只合并统计，不保留重放正文。
+      for (const [key, count] of Object.entries(counts)) gap[key] = (gap[key] ?? 0) + count
+    }
   }
   function disconnected() {
     if (closed) return
     publish(undefined)
     report()
-    if (!timer) timer = setTimeout(() => { timer = undefined; void start() }, 2000)
+    if (!timer) timer = setTimeout(() => { timer = undefined; void start() }, retryDelay)
   }
   function start() {
     if (opening || closed) return opening
@@ -52,15 +69,30 @@ export async function resilientLog(connect, report) {
     }).catch(disconnected).finally(() => { opening = undefined })
     return opening
   }
-  function activeWriter() {
-    if (!channel) throw Object.assign(new Error('日志通道尚未就绪'), { captureKind: 'writerUnavailable' })
-    return channel
+  function waitForPage(kind, value) {
+    if (channel) return
+    if (kind === 'send') return firstWriter(1)
+    if (kind === 'batch') return firstWriter(value.length)
   }
-  async function submitEvent(kind, value) {
+  function recordFailure(error, value, batch) {
+    if (closed) return
+    if (batch) for (const event of value) remember(error, event)
+    else remember(error, value)
+  }
+  async function submitEvent(kind, value, batch = false) {
+    let writer = channel
+    const ready = waitForPage(kind, value)
+    if (ready) {
+      // 时间来自宿主收到页面调用的时刻，而不是重连完成的时刻。
+      const timestamp = new Date().toISOString()
+      value = batch ? value.map(event => ({ ...event, timestamp })) : { ...value, timestamp }
+      writer = await ready
+    }
     try {
-      return await activeWriter()[kind](value)
+      if (!writer) throw unavailable()
+      return batch ? await writer.request(kind, { events: value }) : await writer[kind](value)
     } catch (error) {
-      if (!closed) remember(value.level)
+      recordFailure(error, value, batch)
       throw error
     }
   }
@@ -78,17 +110,15 @@ export async function resilientLog(connect, report) {
     send: item => submitEvent('send', item), native: item => submitEvent('native', item), electron: item => submitEvent('electron', item),
     external: item => submitEvent('external', item),
     async request(action, args) {
-      try {
-        return await activeWriter().request(action, args)
-      } catch (error) {
-        // 控制帧本身不是日志；失败批次按各条事件的级别参与断线统计。
-        if (!closed && action === 'batch') for (const event of args.events) remember(event.level)
-        throw error
-      }
+      // 业务写者和控制命令不等重连，避免延长游戏退出或界面请求。
+      if (action === 'batch' || action === 'externalBatch') return submitEvent(action, args.events, true)
+      if (!channel) throw unavailable()
+      return channel.request(action, args)
     },
     async close() {
       closed = true
       clearTimeout(timer)
+      releaseWaiting()
       observers.clear()
       await channel?.close()
       // 握手可能尚未发布写者；继续等候它自行关闭，才能释放存储租约。

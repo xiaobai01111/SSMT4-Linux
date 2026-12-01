@@ -48,6 +48,7 @@ impl MemberPlan for Plan<'_> {
             target,
             sha256: None,
             md5: None,
+            launcher_installer: false,
             chunks: None,
             connections: None,
             bytes_per_second: None,
@@ -105,7 +106,7 @@ fn no_upstream_hash_rechecks_bytes_and_retirement_preserves_unknown_files() -> i
     assert!(reopened.member_proof(&plan, 1, &old).is_err());
 
     let mut forgotten = Vec::new();
-    reopened.retire_migoto_members(&plan, |id| forgotten.push(id))?;
+    reopened.retire_private_members(&plan, |id| forgotten.push(id))?;
     // 退役以磁盘目录顺序扫描，不对回调的成员顺序作承诺。
     forgotten.sort_unstable();
     assert_eq!(forgotten, vec![good, edited]);
@@ -135,7 +136,7 @@ fn retirement_finds_request_without_transfer_commit_after_restart() -> io::Resul
     let reopened = TransferJournal::new(root.to_owned());
     assert!(reopened.recover()?.is_empty());
     // 相同路径上的冻结请求与初始重试代号仍足以完成回收。
-    reopened.retire_migoto_members(&plan, |_| panic!("未注册的传输不能从索引中删除"))?;
+    reopened.retire_private_members(&plan, |_| panic!("未注册的传输不能从索引中删除"))?;
     assert!(!slot_dir.exists());
     Ok(())
 }

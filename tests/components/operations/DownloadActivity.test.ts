@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import App from '@/App.vue'
-import type { DownloadJob, DownloadHistoryPage, ProtonReply } from '@/desktop'
+import type { DownloadJob, DownloadHistoryPage, ProtonReply } from '@/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { downloadsHost, job } from './downloads'
 import { readText } from './dom'

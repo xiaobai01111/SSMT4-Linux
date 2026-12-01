@@ -1,17 +1,18 @@
 //! 运行助手消费桌面保存的配置，并在同一进程生命周期内持有游戏与前缀租约。
 
 use super::{
-    capture::{Capture, FD_ENV, Stage, framed_lines, native_settings},
+    capture::{Capture, FD_ENV, Stage, framed_lines},
     options::Options,
     session::Session,
 };
 use crate::server::{
     filesystem::{UserDirs, open_existing},
-    game_install::{guard, layout, registry},
+    game_install::{guard, imports, layout, prefix_launcher, registry, rules},
     migoto,
+    resource_updater::game::InstallSource,
 };
 use rusqlite::Connection;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use std::{
     env,
     fs::File,
@@ -20,37 +21,93 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-// 未登记安装与下载源离线不同；只从实际仍在线的安装收据选择入口。
-fn installed((db, id): (&Connection, &str), with_launcher: bool) -> io::Result<Option<Value>> {
-    let Some(record) = registry::lookup(db, id)? else {
-        return Ok(None);
-    };
-    // 下载来源可能已经变化，实际入口与容器仍取自当前安装收据。
-    if !record.online()? {
-        return Ok(None);
+// 先用安装收据解析官方入口；关联的外部正文不是启动器的依赖或备用入口。
+fn installed_target((db, id): (&Connection, &str)) -> io::Result<Option<registry::Installed>> {
+    crate::server::game_install::check_external_update_idle(db, id)?;
+    if let Some(record) = registry::lookup(db, id)? {
+        if record.online()? {
+            return Ok(Some(record));
+        }
+        if record.prefix_entry().is_some() {
+            return Err(io::Error::other("受管安装不可用，请检查游戏目录和 Wine Prefix。"));
+        }
     }
+    Ok(None)
+}
+
+pub(crate) fn target(game: (&Connection, &str), with_rules: bool) -> io::Result<Option<Value>> {
+    let (db, id) = game;
+    if let Some(record) = installed_target(game)? {
+        return worker_target((db, &record), with_rules).map(Some);
+    }
+    // 不因断盘或入口变化绕过登记，只有未登记时才可手动启动。
+    imports::lookup(db, id)?.map(|binding| binding.launch_target()).transpose()
+}
+
+// 部署已持数据库写事务，只借当前登记和收据，不重开资源库争迁移写锁。
+pub(crate) fn migoto_deployment_task(game: (&Connection, &str)) -> io::Result<Option<String>> {
+    if let Some(record) = installed_target(game)? {
+        if record.prefix_entry().is_some() {
+            publisher_body(game, record.job_id)?;
+        }
+        return Ok(Some(record.job_id.to_string()));
+    }
+    let Some(binding) = imports::lookup(game.0, game.1)? else { return Ok(None) };
+    binding.check_independent()?;
+    Ok(Some(binding.job_id.to_string()))
+}
+
+// C: 入口仍运行原启动器；只在启用 3DMigoto 或部署时核验同任务的外部正文。
+fn publisher_body((db, id): (&Connection, &str), job: i64) -> io::Result<PathBuf> {
+    let body = imports::lookup(db, id)?.ok_or_else(|| io::Error::other("请先为当前受管启动器关联游戏正文。"))?;
+    body.publisher_body(job)
+}
+
+// 路径查询和实际启动共享同一投影；只有风控前置需要区分模式。
+fn worker_target((db, record): (&Connection, &registry::Installed), with_rules: bool) -> io::Result<Value> {
     let paths = layout::paths(record.job_id, &record.folder)?;
-    let launcher = if with_launcher { crate::server::game_install::rules::launcher(&record)? } else { None };
-    Ok(Some(json!({"gameDir": paths.game, "prefix": paths.prefix, "entry": record.entry,
-            "version": record.version, "launcher": launcher, "taskId": record.job_id.to_string()})))
+    // 只回退真正缺失的来源，摘要或声明损坏不能绕开启动策略。
+    let source = match InstallSource::for_game(&record.game_id) {
+        Ok(source) => Some(source),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    let prefix_launcher = prefix_launcher::select(db, record, source.as_ref())?;
+    // 提取配置后立即释放资源目录租约，不把它带入风控的安装文件读取。
+    let release_rules = source.map(|source| source.rules);
+    let (launcher, steam_deck) = if with_rules { rules::launch(record, release_rules)? } else { (None, false) };
+    let mut target = json!({"taskId": record.job_id.to_string(), "gameDir": paths.game, "prefix": paths.prefix,
+        "entry": record.entry, "entryInPrefix": record.prefix_entry().is_some(),
+        "version": record.version, "launcher": launcher, "prefixLauncher": prefix_launcher});
+    // 默认不传标志，避免普通启动改变原有环境。
+    if steam_deck {
+        target["steamDeck"] = Value::Bool(true);
+    }
+    Ok(target)
 }
 
 fn reserve_prefix(profile: &Value, custom: &Path, target: Option<&Value>) -> io::Result<Option<(PathBuf, File)>> {
-    // 原生游戏没有 Wine 目录。用户指定容器时优先锁该位置，受管容器仅作为缺省。
+    // 原生游戏不锁前缀；C: 中的安装必须锁住登记的容器而不是自定义容器。
     if profile["runtime"]["mode"] == "native" {
         return Ok(None);
     }
-    let path = if custom.as_os_str().is_empty() {
-        target.and_then(|t| t["prefix"].as_str()).map(Path::new).ok_or_else(|| io::Error::other("请安装游戏或设置自定义 Wine Prefix。"))?
-    } else {
-        custom
-    };
-    // 路径解析与加锁绑定，执行器不再通过可能已变动的用户链接查找目录。
-    let unavailable = |error: io::Error| io::Error::new(error.kind(), "游戏的 Wine Prefix 不可用。");
-    let path = path.canonicalize().map_err(unavailable)?;
+    let managed = target.and_then(|t| t["prefix"].as_str()).map(Path::new);
+    // C: 固定使用安装前缀；导入工作区的默认 Prefix 同样不能解析为目录别名。
+    let fixed = target.filter(|t| t["entryInPrefix"] == true || (t["imported"] == true && custom.as_os_str().is_empty())).and(managed);
+    let path = fixed.map_or_else(|| canonical_prefix(custom, managed), |path| Ok(path.to_path_buf()))?;
     let dir = open_existing(&path)?;
     guard::exclusive(&dir)?;
     Ok(Some((path, dir)))
+}
+
+fn canonical_prefix(custom: &Path, managed: Option<&Path>) -> io::Result<PathBuf> {
+    let path = if custom.as_os_str().is_empty() {
+        managed.ok_or_else(|| io::Error::other("请安装游戏或设置自定义 Wine Prefix。"))?
+    } else {
+        custom
+    };
+    // 允许自定义目录别名；锁住解析后的目标，不能让别名随后改变执行路径。
+    path.canonicalize().map_err(|error| io::Error::new(error.kind(), "游戏的 Wine Prefix 不可用。"))
 }
 
 fn marked_message(line: &[u8]) -> Option<&str> {
@@ -170,12 +227,18 @@ fn supervise_worker(mut child: Child, request: &[u8], capture: Option<&mut Captu
     Ok(reply)
 }
 
-fn worker_input(profile: Value, target: Option<Value>) -> Value {
+fn worker_input(profile: Value, target: Option<Value>, migoto: Option<Value>) -> Value {
     // 快照可能带大块图像，移动既有 JSON 而不是把整个配置再深拷贝一份。
-    let mut input = json!({"lockedPrefix": null, "diagnostics": null});
-    input["profile"] = profile;
-    input["target"] = target.unwrap_or(Value::Null);
-    input
+    let mut input = Map::from_iter([
+        ("profile".into(), profile),
+        ("target".into(), target.unwrap_or(Value::Null)),
+        ("lockedPrefix".into(), Value::Null),
+        ("diagnostics".into(), Value::Null),
+    ]);
+    if let Some(migoto) = migoto {
+        input.insert("migoto".into(), migoto);
+    }
+    Value::Object(input)
 }
 
 // 先看游戏开关和运行模式，再读取全局开关；关闭时不要求资源清单、包或安装任务。
@@ -183,12 +246,19 @@ fn migoto_input((db, id): (&Connection, &str), (profile, enabled): (&Value, bool
     if !enabled || profile["runtime"]["mode"] == "native" {
         return Ok(None);
     }
-    let Some((importer, options)) = migoto::for_game(db, id)? else {
+    let Some((importer, options)) = migoto::for_game((db, id))? else {
         return Ok(None);
     };
-    let task = target.and_then(|target| target["taskId"].as_str()).ok_or_else(|| io::Error::other("3DMigoto 需要已安装且可用的游戏。"))?;
+    let missing = || io::Error::other("3DMigoto 需要可用的受管安装或外部游戏登记。");
+    let target = target.ok_or_else(missing)?;
+    let task = target["taskId"].as_str().ok_or_else(missing)?;
     let data = UserDirs::current()?.data_dir();
-    Ok(Some(json!({"dataDir": data, "taskId": task, "importer": importer.id, "options": options})))
+    let mut input = json!({"dataDir": data, "taskId": task, "importer": importer.id, "options": options});
+    if target["entryInPrefix"] == true {
+        let job = task.parse().map_err(io::Error::other)?;
+        input["publisherBody"] = json!(publisher_body((db, id), job)?);
+    }
+    Ok(Some(input))
 }
 
 fn options(profile: &Value) -> io::Result<Options> {
@@ -211,16 +281,12 @@ pub(crate) fn deploy_migoto(input: &Value) -> io::Result<()> {
 }
 
 pub(super) fn inspect(game: (&Connection, &str), profile: Value, action: &str) -> io::Result<Value> {
-    // 路径查询不需要风控前置；指定主程序时也不依赖安装登记或磁盘状态。
+    // 路径查询不检查玩家是否已应用风控前置，但必须与启动选择同一渠道入口。
     let launch = options(&profile)?.launch;
     let preview = action == "preview";
-    let target = if preview || launch.executable.as_os_str().is_empty() { installed(game, preview)? } else { None };
+    let target = target(game, preview)?;
     let migoto = if preview { migoto_input(game, (&profile, launch.migoto_enabled), target.as_ref())? } else { None };
-    let mut input = worker_input(profile, target);
-    if let Some(migoto) = migoto {
-        input["migoto"] = migoto;
-    }
-    worker(action, &input, None)
+    worker(action, &worker_input(profile, target, migoto), None)
 }
 
 fn load_profile(id: &str, load: impl FnOnce() -> io::Result<Option<Value>>, capture: &Capture<'_>) -> io::Result<(File, Value)> {
@@ -244,7 +310,7 @@ impl PreparedLaunch {
     fn new(game: (&Connection, &str), load: impl FnOnce() -> io::Result<Option<Value>>, capture: &mut Capture<'_>) -> io::Result<Self> {
         let (lease, profile) = load_profile(game.1, load, capture)?;
         let options = options(&profile)?;
-        let target = installed(game, true)?;
+        let target = target(game, true)?;
         // 在游戏及 Prefix 租约保护下冻结资源映射和导入器配置，写盘留给执行器。
         let migoto = migoto_input(game, (&profile, options.launch.migoto_enabled), target.as_ref())?;
         let prefix = reserve_prefix(&profile, &options.launch.prefix, target.as_ref())?;
@@ -256,14 +322,11 @@ fn launch(game: (&Connection, &str), load: impl FnOnce() -> io::Result<Option<Va
     // 保留租约直至 Node 完成，避免游戏或前缀在脚本执行期间被卸载、重建。
     let PreparedLaunch { lease, profile, target, prefix, migoto } =
         PreparedLaunch::new(game, load, capture).inspect_err(|error| capture.failed(Stage::Preparation, error))?;
-    let leases = std::iter::once(&lease).chain(prefix.iter().map(|(_, lock)| lock));
-    let session = Session::begin(leases).inspect_err(|error| capture.failed(Stage::Preparation, error))?;
-    let mut input = worker_input(profile, target);
-    if let Some(migoto) = migoto {
-        input["migoto"] = migoto;
-    }
+    let session = Session::begin(std::iter::once(&lease).chain(prefix.iter().map(|(_, lock)| lock)))
+        .inspect_err(|error| capture.failed(Stage::Preparation, error))?;
+    let mut input = worker_input(profile, target, migoto);
     input["lockedPrefix"] = json!(prefix.as_ref().map(|(path, _)| path));
-    input["diagnostics"] = native_settings();
+    input["diagnostics"] = capture.settings(session.token());
     let result = worker("launch", &input, Some((&session, capture)));
     if !session.stopped() {
         capture.check_completion();

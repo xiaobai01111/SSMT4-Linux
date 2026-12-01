@@ -131,6 +131,9 @@ impl Plan {
         // 根名、入口与选项也是冻结授权的一部分，跨进程恢复时一并验证。
         validate_folder(&self.folder)?;
         validate_path(&self.entry)?;
+        if let Some(launcher) = &self.prefix_launcher {
+            launcher.validate()?;
+        }
         if !valid_id(&self.game_id) || !hex(&self.revision, 64) || !hex(&self.target_sha256, 64) || self.assets.is_empty() {
             return Err(invalid("冻结计划缺少有效的游戏、来源修订、目标摘要或成员"));
         }
@@ -144,8 +147,8 @@ impl Plan {
         self.total_size = checked.sum;
         // 完全相同的资产才可合并；无重复时不额外移动文件记录。
         if !checked.duplicates.is_empty() {
-            // 分块文件用冻结的序号引用成员，不允许去重后重新绑定。
-            if matches!(self.install, super::Install::Blocks { .. }) {
+            // 介质按序号参与重组或拆包，去重会把引用绑定到不同对象。
+            if matches!(self.install, super::Install::Blocks { .. } | super::Install::PatcherPak { .. }) {
                 return Err(invalid("冻结的分块计划含重复成员"));
             }
             for pair in checked.duplicates {

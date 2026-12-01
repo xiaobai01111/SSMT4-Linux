@@ -92,10 +92,20 @@ pub(crate) struct Details {
     game_dir: String,
     prefix: String,
     windows_dir: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    windows_prefix_entry: Option<String>,
     runtimes: Vec<runtime::Runtime>,
     unavailable: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     unavailable_code: Option<&'static str>,
+}
+
+// 仅用于确认页；在原缓冲中转换路径分隔符，不接受界面传回的执行位置。
+fn display_prefix_entry(path: &str) -> String {
+    let mut text = String::with_capacity(3 + path.len());
+    text.push_str("C:\\");
+    text.extend(path.chars().map(|ch| if ch == '/' { '\\' } else { ch }));
+    text
 }
 
 pub(crate) fn details(id: i64, sha: &str) -> io::Result<Details> {
@@ -122,6 +132,7 @@ pub(crate) fn details(id: i64, sha: &str) -> io::Result<Details> {
         game_dir: paths.game.to_string_lossy().into_owned(),
         prefix: paths.prefix.to_string_lossy().into_owned(),
         windows_dir: format!("G:\\{}", data.folder),
+        windows_prefix_entry: data.prefix_entry.as_deref().map(display_prefix_entry),
         runtimes,
         unavailable,
         unavailable_code,

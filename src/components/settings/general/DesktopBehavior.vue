@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics'
-import { showNotification } from '@/feedback'
+import { handledFailure } from '@/diagnostics/operations'
+import { showNotification } from '@/features/feedback/notifications'
 import AppearanceGroup from '@/components/settings/shared/AppearanceGroup.vue'
 import { usePreferencesStore } from '@/stores/preferences'
 import SettingsSwitch from '@/components/settings/shared/SettingsSwitch.vue'

@@ -6,7 +6,7 @@ use super::{importers, invalid, mod_files};
 use crate::server::{
     database,
     filesystem::{UserDirs, clear_directory, descriptor, open_existing, remove_held_dir},
-    game_install::{archive, guard, layout, manifest::ArchiveFormat, registry},
+    game_install::{archive, guard, imports, layout, manifest::ArchiveFormat, registry},
     task_cache,
 };
 use rustix::fs::{FileType, RenameFlags, renameat_with};
@@ -308,8 +308,8 @@ pub(super) fn install_archive(
 }
 
 pub(super) fn archive_published(target: (&str, &str), id: &str, job_id: i64) -> io::Result<bool> {
-    // 恢复只核对原安装登记和本地收据，不重新查询站点或读取凭据。
-    let Some(workspace) = installed_workspace(target)? else {
+    // 恢复只核对原任务和本地收据，不重新查询站点或读取凭据。
+    let Some(workspace) = registered_workspace(target)? else {
         return Ok(false);
     };
     has_archive_receipt(&Roots::resolve(&workspace, false)?, id, job_id)
@@ -412,23 +412,23 @@ fn read_request<T: DeserializeOwned>(input: impl Read) -> io::Result<T> {
 }
 
 fn workspace(target: (&str, &str)) -> io::Result<File> {
-    // 页面只能传游戏与任务编号，实际文件树必须从当前安装登记重开。
+    // 页面只传游戏与任务编号；Mod 树从宿主登记重开，与外部正文在线状态无关。
     let data = UserDirs::current()?.data_dir();
     if !importers(&data)?.iter().any(|entry| entry.game_id == target.0) {
         return Err(invalid("游戏没有已登记的 3DMigoto 导入器。"));
     }
-    installed_workspace(target)?.ok_or_else(|| invalid("游戏安装已变化，请刷新 Mod 页面。"))
+    registered_workspace(target)?.ok_or_else(|| invalid("游戏任务已变化，请刷新 Mod 页面。"))
 }
 
-fn installed_workspace((game, task): (&str, &str)) -> io::Result<Option<File>> {
+fn registered_workspace((game, task): (&str, &str)) -> io::Result<Option<File>> {
     let mut db = database::for_user()?;
     let connection = db.connection().map_err(io::Error::other)?;
-    // 找不到原代次时不检查当前游戏的目录，避免将之后的安装当作旧作业的结果。
-    if registry::lookup(connection, game)?.is_none_or(|job| job.job_id.to_string() != task) {
-        return Ok(None);
+    if registry::lookup(connection, game)?.is_some_and(|job| job.job_id.to_string() == task) {
+        return optional(task_cache::local_child(&layout::game_root()?, task.as_ref()));
     }
-    // game_root 仍由活动布局解析，绝不信任从页面显示的路径。
-    optional(task_cache::local_child(&layout::game_root()?, task.as_ref()))
+    // 只打开拥有令牌的任务根；即使正文映射已断开，也绝不改从外盘取 Mod 目录。
+    let binding = imports::lookup(connection, game)?.filter(|binding| !binding.associated() && binding.job_id.to_string() == task);
+    binding.map(|binding| binding.workspace()).transpose()
 }
 
 #[cfg(test)]

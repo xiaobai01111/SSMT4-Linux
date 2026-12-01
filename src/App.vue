@@ -1,14 +1,15 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics'
+import { handledFailure } from '@/diagnostics/operations'
 import AppNav from '@/components/layout/AppNav.vue'
-import OnboardingWizard from '@/components/onboarding/OnboardingWizard.vue'
 import { useOnboarding } from '@/composables/useOnboarding'
 import ResourceLossNotice from '@/components/settings/maintenance/ResourceLossNotice.vue'
-import { resourceErrorKey, useMissingResourceDirectory } from '@/composables/useMissingResourceDirectory'
+import { resourceErrorKey, useMissingResourceDirectory } from '@/composables/settings/useMissingResourceDirectory'
 import { usePreferencesStore } from '@/stores/preferences'
-import { showNotification } from '@/feedback'
-import { useVersionJobsStore } from '@/stores/versionJobs'
+import { showNotification } from '@/features/feedback/notifications'
+import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
 
+// 静态桌面和已完成引导的档案不需要下载向导及八个步骤的依赖。
+const OnboardingWizard = defineAsyncComponent(() => import('@/components/onboarding/OnboardingWizard.vue'))
 const SettingsView = defineAsyncComponent(() => import('@/views/SettingsView.vue'))
 
 const preferences = usePreferencesStore()

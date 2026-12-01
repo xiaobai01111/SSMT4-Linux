@@ -3,6 +3,7 @@
 
 use super::{Kind, TaskId};
 use serde::{Serialize, Serializer, ser::SerializeStruct};
+use std::path::PathBuf;
 
 pub(super) enum Subject {
     Component(Kind, String),
@@ -10,6 +11,7 @@ pub(super) enum Subject {
     // 资源包有独立类型，不参与游戏或兼容层的安装控制。
     Migoto(String),
     RemoteMod(String),
+    LauncherInstaller(String),
 }
 
 impl Serialize for Subject {
@@ -21,6 +23,7 @@ impl Serialize for Subject {
             Self::Game(id) => ("game", "gameId", id),
             Self::Migoto(id) => ("migoto", "releaseId", id),
             Self::RemoteMod(id) => ("remoteMod", "releaseId", id),
+            Self::LauncherInstaller(id) => ("launcherInstaller", "releaseId", id),
         };
         record.serialize_field("kind", kind)?;
         record.serialize_field(field, id)?;
@@ -35,7 +38,7 @@ pub(crate) struct DownloadJob {
     #[serde(serialize_with = "decimal")]
     pub(crate) job_id: i64,
     #[serde(flatten)]
-    subject: Subject,
+    pub(super) subject: Subject,
     pub(crate) name: String,
     pub(crate) phase: String,
     pub(crate) received: u64,
@@ -44,6 +47,9 @@ pub(crate) struct DownloadJob {
     pub(crate) disk_write_bytes_per_second: Option<u64>,
     pub(crate) eta_seconds: Option<u64>,
     pub(crate) error: Option<String>,
+    // 只有启动器安装包有由下载宿主固定的输出文件；组件和游戏继续使用原有回执。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) destination_path: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) install_progress: Option<crate::server::game_install::progress::InstallProgress>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -73,6 +79,7 @@ impl DownloadJob {
             name,
             total,
             error: None,
+            destination_path: None,
             task: None,
             history_cleared: false,
             stage_history: Vec::new(),

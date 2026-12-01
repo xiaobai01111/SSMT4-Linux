@@ -69,7 +69,11 @@ jobs:
           npm install --global "$(node -p 'require("./package.json").packageManager')"
           pnpm install --frozen-lockfile
           pnpm generate
-          archive=$(bash scripts/package-release.sh "$RUNNER_TEMP")
+          archive=$(bash scripts/linux/package-release.sh "$RUNNER_TEMP")
+          smoke=$(mktemp -d)
+          trap 'rm -rf -- "$smoke"' EXIT
+          tar -xzf "$archive" -C "$smoke"
+          bash scripts/linux/check-launcher.sh "$smoke"/*/SSMT4-Linux "${SSMT4_RELEASE_TAG#v}"
           printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
 
       - name: Publish GitHub Release

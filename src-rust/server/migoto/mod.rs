@@ -49,13 +49,12 @@ fn enabled(db: &Connection) -> io::Result<bool> {
 }
 
 /// 启动入口已借到活动数据库；这里不另开连接或切换布局。
-pub(crate) fn for_game(db: &Connection, game_id: &str) -> io::Result<Option<(Importer, Options)>> {
-    configured_game(db, game_id, || Ok(UserDirs::current()?.data_dir()))
+pub(crate) fn for_game((db, game_id): (&Connection, &str)) -> io::Result<Option<(Importer, Options)>> {
+    configured_game((db, game_id), || Ok(UserDirs::current()?.data_dir()))
 }
 
 fn configured_game(
-    db: &Connection,
-    game_id: &str,
+    (db, game_id): (&Connection, &str),
     data_dir: impl FnOnce() -> io::Result<PathBuf>,
 ) -> io::Result<Option<(Importer, Options)>> {
     // 关闭时直接退出，不要求已同步资源或可用的数据目录。
@@ -137,9 +136,11 @@ fn snapshot(db: &Connection, data_dir: PathBuf, importers: Vec<Importer>) -> io:
     let mut worktree_names = game::worktree_names()?;
     let active_names = worktree_names.is_none();
     // 任务号用十进制文本传到桌面，避免 JavaScript 数字精度损失。
-    // 同一条语句按导入器 ID 取选项，按游戏 ID 取名称和安装任务。
+    // 外部正文关联沿用原任务；独立导入的 Mod 工作区不依赖正文在线。
     let sql = "SELECT (SELECT options FROM migoto_importer_options WHERE importer_id=?1),
-                      (SELECT CAST(job_id AS TEXT) FROM game_installations WHERE game_id=?2),
+                      coalesce((SELECT CAST(job_id AS TEXT) FROM game_installations WHERE game_id=?2),
+                          (SELECT CAST(job_id AS TEXT) FROM game_directory_imports
+                           WHERE game_id=?2 AND workspace_token IS NOT NULL)),
                       (SELECT name FROM game_resources WHERE id=?2 AND ?3)";
     let mut rows = db.prepare(sql).map_err(io::Error::other)?;
     let deployment_root = deployment::status_root(&data_dir)?;

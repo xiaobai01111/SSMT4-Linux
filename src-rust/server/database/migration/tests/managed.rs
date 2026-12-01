@@ -110,3 +110,22 @@ fn fresh_history_settles_once_and_replay_does_not_restore_visibility() -> Databa
     assert_eq!(counts, (3, 1, 3));
     Ok(())
 }
+
+#[test]
+fn shared_launcher_history_preserves_partial_progress() -> DatabaseResult<()> {
+    let mut db = Connection::open_in_memory()?;
+    apply(&mut db, None)?;
+    // 公共终态从已有阶段继续结算，失败字节不能被整包长度覆盖。
+    db.execute_batch(
+        "INSERT INTO task_stages(job_id,phase,stage,started_ms,updated_ms,received,total) VALUES (7,'downloading','',1,2,31,123);
+         INSERT INTO install_history VALUES (7,'launcher_installer','demo','failed','新版.exe',123,'断流');",
+    )?;
+    let state: (i64, i64, String, i64) = db.query_row(
+        "SELECT received,total,error,v.job_id FROM task_stages s JOIN visible_install_history v ON v.job_id=s.job_id
+         WHERE s.phase='failed'",
+        [],
+        |r| r.try_into(),
+    )?;
+    assert_eq!(state, (31, 123, "断流".into(), 7));
+    Ok(())
+}

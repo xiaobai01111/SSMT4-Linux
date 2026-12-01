@@ -73,6 +73,40 @@ fn live_history_and_terminal_share_the_same_lines() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn external_batch_rejects_bad_rows_without_hiding_neighbors() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let (child, mut control) = start_writer(home.path())?;
+    let first = game_output("batch-first");
+    let last = game_output("batch-last");
+    let mut forged = game_output("batch-forged");
+    forged["source"] = json!("rust");
+    // 页面 INFO 可以写入，但不能用模块名冒充同名游戏来源。
+    control.submit(&[game_output("frontend-owned")])?;
+    let wrong_source = control.exchange("externalBatch", json!({"events":[first],"source":"rust"}))?;
+    // 禁止在封套上改来源；无效命令不能影响随后合法批次的帧边界。
+    assert_eq!(wrong_source["code"], "INVALID");
+    let too_many = control.exchange("externalBatch", json!({"events":vec![first.clone(); 65]}))?;
+    assert_eq!(too_many["code"], "INVALID");
+
+    // 非法字符串与字段级错误各拒收一条，也不能藏掉后面的合法记录。
+    let command = json!({"v":2,"action":"externalBatch","args":{"events":[first,forged,game_output("bad-unicode"),last]}});
+    writeln!(control.input, "{}", command.to_string().replace("bad-unicode", r"\uD800"))?;
+    assert_eq!(control.next_reply()?, json!({"ok":true,"value":{"accepted":2,"dropped":0,"rejected":2}}));
+    drop(control);
+    let output = child.wait_with_output()?;
+    assert!(output.status.success(), "{output:?}");
+    let saved = saved_session(home.path(), &output)?;
+    let game: Vec<_> = saved.lines().filter_map(|line| line.split_once("INFO [graphics.dxvk] ").map(|(_, message)| message)).collect();
+    assert_eq!(game, ["batch-first", "batch-last"]);
+    assert!(saved.contains("INFO [frontend] frontend-owned"));
+    Ok(())
+}
+
+fn game_output(message: &str) -> Value {
+    json!({"module":"graphics.dxvk","event":"output","level":"INFO","message":message})
+}
+
 fn inspect_live_and_history(writer: &mut Control) -> io::Result<String> {
     // 开窗边界也排除已经接收、尚未分发的旧消息。
     writer.submit(&[entry("ERROR", "before_viewer")])?;
@@ -155,8 +189,13 @@ fn save_custom_rollover(home: &Path) -> io::Result<Value> {
     assert_eq!(policy["maxFiles"], 10);
     assert_eq!(policy["maxTotalMiB"], 512);
     assert_eq!(policy["compress"], true);
-    // 压缩必须有卷大小上限；无效请求不能覆盖已经读取的策略。
-    assert_eq!(control.exchange("setStoragePolicy", with_file_limit(policy.clone(), 0))?["code"], "INVALID");
+    assert_eq!(policy["rawGameCapture"], false);
+    // 错误的配额或非布尔开关都不能覆盖已读取的策略。
+    let mut invalid_capture = policy.clone();
+    invalid_capture["rawGameCapture"] = json!("true");
+    for invalid in [with_file_limit(policy.clone(), 0), invalid_capture] {
+        assert_eq!(control.exchange("setStoragePolicy", invalid)?["code"], "INVALID");
+    }
     let policy = control.accepted("setStoragePolicy", with_file_limit(policy, 1))?;
     drop(control);
     assert!(child.wait()?.success());

@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import type { LocalModEntry } from '../../../src/mods'
+import type { LocalModEntry } from '../../../src/features/mods/model'
 import {
   atlas, button, diagnosticId, element, game, gameDirectory, localMods, localReady, localRow,
   localRows, loose, mountMods, notifications, t, taskId, workspaceHost, zebra,

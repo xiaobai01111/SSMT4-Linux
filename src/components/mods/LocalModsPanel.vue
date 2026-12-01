@@ -7,7 +7,7 @@ import 'daisyui/components/input.css'
 import 'daisyui/components/list.css'
 import 'daisyui/components/modal.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import type { ModAction, ModOperation } from '@/migoto'
+import type { ModAction, ModOperation } from '@/features/mods/migoto'
 import {
   applyLocalModFolderState,
   filterLocalMods,
@@ -17,9 +17,9 @@ import {
   type LocalModEntry,
   type LocalModFilter,
   type ModPreferences,
-} from '@/mods'
-import { createPreviewLocalMods } from '@/modsPreview'
-import { formatBytes } from '@/downloadJobs'
+} from '@/features/mods/model'
+import { createPreviewLocalMods } from '@/features/mods/preview'
+import { formatBytes } from '@/features/downloads/jobs'
 
 const props = defineProps<{
   available: boolean

@@ -7,20 +7,17 @@ import { isAbsolute } from 'node:path'
 import { helperPath } from '../shared/helper.mjs'
 import { authorizedFrame, validGameId } from '../shared/ipc.mjs'
 import { cacheRequest, validCacheReply } from './cache-management.mjs'
+// 导入目录和外部更新共用任务、渠道选择键与正文路径的原生协议。
+import { applyDirectoryUpdate, bindDirectory, checkDirectoryUpdate, choice, maintenance, positiveId, readDirectoryUpdate,
+  validGameStatus, validUpdateFiles } from './game-directory.mjs'
 
 // Rust 把换行也计入上限；不接受截断的 JSON，即使截断处恰好可以解析。
 const requestLimit = 4096
 const replyLimit = 1024 * 1024
 const kinds = new Set(['proton', 'dxvk', 'vkd3d'])
 const controls = new Set(['get', 'pause', 'resume', 'cancel', 'installerDetails'])
-// 协议中的任务编号按十进制字符串传递，不经 Number 转换，以免丢失 64 位精度。
-const positiveId = id => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id)
-  && (id.length < 19 || id <= '9223372036854775807')
 // 与 Rust catalog::valid_id 共用契约；库操作和下载入口都不接受路径。
 export const validReleaseId = id => typeof id === 'string' && /^[a-zA-Z0-9][a-zA-Z0-9._+-]{0,127}$/.test(id)
-
-// 渠道与画质是清单中的不透明选择键，不用它们构造文件名、命令或地址。
-const choice = value => typeof value === 'string' && Buffer.byteLength(value) <= 256 && !/\p{Cc}/u.test(value)
 
 function gameRequest(args) {
   const [op, id, channel, quality] = args
@@ -35,12 +32,6 @@ function confirmation(args) {
   // Proton 目录只由宿主扫描；页面提交发现时返回的摘要，执行前再比对。
   if (args.length !== 3 || !positiveId(jobId) || typeof runtimeKey !== 'string') return null
   return /^[a-f0-9]{64}$/.test(runtimeKey) ? { op, jobId, runtimeKey } : null
-}
-
-// 卸载与校验绑定确认时的安装代次；不接收目录，不把数值强制转成字符串。
-function maintenance(args) {
-  const [op, gameId, jobId] = args
-  return args.length === 3 && validGameId(gameId) && positiveId(jobId) ? { op, gameId, jobId } : null
 }
 
 function applyRules(args) {
@@ -81,7 +72,11 @@ const requestDecoders = new Map([
   ['enqueue', enqueueRequest], ['enqueueMigoto', enqueueRequest],
   ['enqueueRemoteMod', remoteModRequest],
   ['gameStatus', gameRequest], ['enqueueGame', gameRequest], ['confirmInstaller', confirmation],
+  ['bindGameDirectory', bindDirectory], ['forgetGameDirectory', maintenance],
+  ['checkGameDirectoryUpdate', checkDirectoryUpdate], ['applyGameDirectoryUpdate', applyDirectoryUpdate],
+  ['gameDirectoryUpdateFiles', readDirectoryUpdate],
   ['previewRules', maintenance], ['applyRules', applyRules], ['restoreRules', maintenance],
+  ['enqueueLauncherInstaller', maintenance],
   ['verifyGame', maintenance], ['uninstallGame', maintenance],
 ])
 
@@ -140,7 +135,16 @@ function job(value) {
   return positiveId(value?.jobId) && typeof value.phase === 'string'
 }
 
+function launcherInstallerReply({ gameId, jobId }, value) {
+  if (!job(value) || value.kind !== 'launcherInstaller' || typeof value.releaseId !== 'string') return false
+  const [game, installation, digest, extra] = value.releaseId.split(':')
+  // 安装号约束渠道，下载号用于控制传输。不能拿原游戏任务冒充已受理的下载。
+  return game === gameId && installation === jobId && extra === undefined && /^[a-f0-9]{64}$/.test(digest)
+    && value.jobId !== jobId && typeof value.destinationPath === 'string' && isAbsolute(value.destinationPath)
+}
+
 function validTask(request, value) {
+  if (request.op === 'enqueueLauncherInstaller') return launcherInstallerReply(request, value)
   // 有指定任务的回执必须匹配请求，不能把其他任务的状态返回给当前操作。
   if (request.jobId !== undefined && value.jobId !== request.jobId) return false
   if (request.op === 'enqueueMigoto' && (value.kind !== 'migoto' || value.releaseId !== `${request.source}:${request.version}`))
@@ -158,15 +162,23 @@ function validList(scope, value) {
   return scope === 'active' || (typeof value.historyRevision === 'string' && /^(?:0|[1-9][0-9]*)$/.test(value.historyRevision))
 }
 
+// 非任务回执逐项声明类型；只有已知任务操作才使用通用的阶段投影。
+// 只有宿主显式受理才通过；冻结计划在 gameStatus 中另行查询。
+const directoryChanged = (_request, value) => value.ok === true
+const objectReplies = new Map([
+  ['gameStatus', validGameStatus], ['bindGameDirectory', directoryChanged], ['forgetGameDirectory', directoryChanged],
+  ['checkGameDirectoryUpdate', directoryChanged], ['applyGameDirectoryUpdate', directoryChanged],
+  ['gameDirectoryUpdateFiles', validUpdateFiles],
+  ['previewRules', (_request, value) => typeof value.revision === 'string' && Array.isArray(value.rules)],
+  ['list', ({ scope }, value) => validList(scope, value)],
+])
+
 function validValue(request, value) {
   if (request.op.startsWith('cache')) return validCacheReply(request, value)
   if (request.op === 'clearHistory') return value === null
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  if (request.op === 'gameStatus') {
-    return value.gameId === request.gameId && (value.error === null || (typeof value.error === 'string' && Boolean(value.error.trim())))
-  }
-  if (request.op === 'previewRules') return typeof value.revision === 'string' && Array.isArray(value.rules)
-  return request.op === 'list' ? validList(request.scope, value) : validTask(request, value)
+  const check = objectReplies.get(request.op) ?? validTask
+  return check(request, value)
 }
 
 function readError(reply, operationId) {
@@ -202,7 +214,7 @@ async function exchange(socket, request, operationId) {
 const polling = new Set([
   'list', 'get', 'gameStatus', 'installerDetails', 'cacheStatus', 'cacheSummary', 'cachePage', 'cachePolicy', 'cacheCleanStatus',
   'cacheAutoStatus', 'cacheCleanPage',
-  'cacheMembers',
+  'cacheMembers', 'gameDirectoryUpdateFiles',
 ])
 
 function expiredCacheRead(op, code) {

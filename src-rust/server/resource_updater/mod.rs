@@ -32,7 +32,7 @@ use crate::server::{
 pub(crate) use cache::check_relocation;
 pub(super) use cache::metadata_pending;
 pub(crate) use cache_scan::{cache_recovery_ready, cache_release, cache_restore_candidate, cache_scan};
-pub use command::resource_command;
+pub use command::{RESOURCE_UPDATE_USAGE, resource_command};
 use disk::Disk;
 use git_source::GitSource;
 use ledger::Ledger;

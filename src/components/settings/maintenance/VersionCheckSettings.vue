@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics'
-import { showNotification, type FeedbackType } from '@/feedback'
+import { handledFailure } from '@/diagnostics/operations'
+import { showNotification, type FeedbackType } from '@/features/feedback/notifications'
 import 'daisyui/components/button.css'
 import 'daisyui/components/card.css'
 import 'daisyui/components/stat.css'
@@ -8,7 +8,7 @@ import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { usePreferencesStore } from '@/stores/preferences'
 import 'daisyui/components/toggle.css'
-import type { ProgramVersions } from '@/desktop'
+import type { ProgramVersions } from '@/desktop/bridge'
 
 type ReleaseStatus = NonNullable<NonNullable<ProgramVersions['sources'][number]['release']>['status']>
 

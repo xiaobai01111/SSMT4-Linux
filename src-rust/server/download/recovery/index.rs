@@ -1,6 +1,10 @@
 //! 服务租约内的路径、目录身份和私有日志位置索引。仅启动对账需要遍历缓存。
 
-use super::{Record, Target, TaskId, cache, invalid, occupied};
+use super::{
+    Record, Target, TaskId, cache,
+    game_members::{Kind, Owner},
+    invalid, occupied,
+};
 use crate::server::{
     filesystem::descriptor,
     game_install::task_record,
@@ -36,7 +40,7 @@ impl Slot {
 #[derive(Default)]
 pub(super) struct Index {
     // ID 始终定位原始日志。目标占用则随 Failed、Cancelled 或 Completed 释放。
-    pub slots: HashMap<TaskId, (Slot, bool)>,
+    pub slots: HashMap<TaskId, (Slot, Kind)>,
     paths: HashMap<PathBuf, TaskId>,
     locations: HashMap<(super::Identity, OsString), TaskId>,
     // 新鲜证明只存在于这次服务租约；
@@ -98,8 +102,8 @@ impl Index {
     fn insert_nested(&mut self, slot: Slot, record: &Record) -> io::Result<()> {
         let task = record.key.task;
         record.validate(task)?;
-        let migoto = record.game.as_ref().is_some_and(|owner| owner.migoto);
-        if task.0 <= 0 || self.slots.insert(task, (slot, migoto)).is_some() {
+        let kind = record.game.as_ref().map_or_else(Kind::default, Owner::kind);
+        if task.0 <= 0 || self.slots.insert(task, (slot, kind)).is_some() {
             return Err(occupied());
         }
         Ok(())

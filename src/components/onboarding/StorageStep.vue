@@ -2,8 +2,8 @@
 import 'daisyui/components/alert.css'
 import 'daisyui/components/button.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import { handledFailure } from '@/diagnostics'
-import { useStorageStore } from '@/stores/storage'
+import { handledFailure } from '@/diagnostics/operations'
+import { useStorageStore } from '@/stores/storage/locations'
 
 const storage = useStorageStore()
 const t = useUiText()

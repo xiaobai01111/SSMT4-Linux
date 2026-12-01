@@ -1,5 +1,6 @@
 import { vi } from 'vitest'
-import type { DownloadJob, DownloadHistoryPage, ProtonReply } from '@/desktop'
+import type { DownloadJob, DownloadHistoryPage, LauncherInstallerDownloadJob, ProtonReply } from '@/desktop/bridge'
+import { guidedGame } from '../games/fixtures'
 
 type Downloads = NonNullable<Window['ssmt4Desktop']>['downloads']
 
@@ -10,6 +11,13 @@ export function job(jobId: string, name: string, phase: DownloadJob['phase']) {
     jobId, name, phase, kind: 'proton', releaseId: `release-${jobId}`, received: 0, total: null,
     bytesPerSecond: 0, etaSeconds: null, processedEntries: null, error: null,
   } satisfies DownloadJob
+}
+
+// 新下载号与已登记安装号不同；绝对保存路径由宿主签发，不从游戏安装目录推算。
+export function launcherInstallerJob(jobId: string, phase: DownloadJob['phase']): LauncherInstallerDownloadJob {
+  const { gameId, installation } = guidedGame
+  return { ...job(jobId, installation.prefixLauncher.name, phase), kind: 'launcherInstaller',
+    releaseId: `${gameId}:${installation.jobId}:${'a'.repeat(64)}`, destinationPath: '/downloads/Orbit Desk/OrbitDeskSetup.exe' }
 }
 
 export function downloadsHost(active: DownloadJob[], items: DownloadJob[] = []) {

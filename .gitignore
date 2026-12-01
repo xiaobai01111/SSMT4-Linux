@@ -18,6 +18,8 @@ docs/
 !/docs/
 /docs/*
 !/docs/database-migrations.md
+!/docs/database-recovery.md
+!/docs/raw-game-logs.md
 /resource/
 /Github/
 /Windows/

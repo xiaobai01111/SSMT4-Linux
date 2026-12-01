@@ -1,8 +1,8 @@
 //! 主库永久保留结算回执；
 //! 下载中心从独立的可见索引分页，不写链接或待执行命令。
 
-use super::super::Subject;
-use super::{DownloadJob, Job, Kind};
+use super::super::{Subject, launcher_installer};
+use super::{DownloadJob, Job, Kind, Store};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::io;
 
@@ -30,11 +30,15 @@ impl Job {
 const INSERT: &str = "INSERT INTO install_history(job_id,kind,release_id,phase,display_name,total_bytes,error)
     VALUES (?1,?2,?3,?4,?5,?6,?7)";
 
+// SQLite 的字节数为有符号整数，不能截断超出范围的证据。
+fn db_size(bytes: u64) -> rusqlite::Result<i64> {
+    i64::try_from(bytes).map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))
+}
+
 pub(super) fn insert(conn: &Connection, job: &Job, result: (&str, Option<&str>)) -> rusqlite::Result<()> {
     let (phase, error) = result;
     let (name, size) = job.display();
-    // SQLite INTEGER 有符号；拒绝不能无损写入的附件长度。
-    let total = size.map(i64::try_from).transpose().map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+    let total = size.map(db_size).transpose()?;
     let values = params![job.id, job.kind.directory(), job.release_id, phase, name, total, error];
     let inserted = conn.execute(INSERT, values)?;
     if inserted != 1 {
@@ -54,39 +58,73 @@ pub(super) fn insert(conn: &Connection, job: &Job, result: (&str, Option<&str>))
     Ok(())
 }
 
-// 资源包使用同一条终态插入，触发器同时更新可见索引与阶段记录。
-// 内部附件号不进入历史，清空历史只影响这个父任务的可见性。
-pub(in super::super) fn insert_migoto(
-    store: &mut super::Store,
-    (job, release): (&DownloadJob, &str),
-    retire: impl FnOnce(),
-) -> io::Result<()> {
-    let total = job.total.map(i64::try_from).transpose().map_err(io::Error::other)?;
-    let args = params![job.job_id, "migoto", release, job.phase, job.name, total, job.error];
-    let change = store
-        .db
-        .write_transaction(|tx| {
-            use crate::server::metadata::history::{Changes, Key};
-            let before = Changes::track(tx, Key::Job(job.job_id))?;
-            if tx.execute(INSERT, args)? != 1 {
-                return Err(rusqlite::Error::QueryReturnedNoRows.into());
-            }
-            Ok(before.prepare_commit(tx)?)
-        })
-        .map_err(io::Error::other)?;
-    let protection = change.finish(&store.db);
-    retire();
-    protection
+// 旧活动项只有与终态的任务号、发布、文件名和大小全部一致才可移除。
+fn retire_launcher(conn: &Connection, job: &DownloadJob, release: &str) -> rusqlite::Result<()> {
+    let remove = "DELETE FROM download_tasks WHERE job_id=?1 AND kind=?2 AND json_extract(record,'$.id')=?1
+        AND json_extract(record,'$.release_id')=?3 AND json_extract(record,'$.filename')=?4
+        AND json_extract(record,'$.size')=(SELECT total_bytes FROM install_history WHERE job_id=?1) RETURNING job_id";
+    conn.query_row(remove, params![job.job_id, launcher_installer::KIND, release, job.name], |_| Ok(()))?;
+    if job.phase != "complete" {
+        // 触发器已封存终态；失败和取消用传输器的最后读数，不把早期采样当成最终进度。
+        conn.query_row(
+            "UPDATE task_stages SET received=?3 WHERE job_id=?1 AND phase=?2 RETURNING sequence",
+            params![job.job_id, job.phase, db_size(job.received)?],
+            |_| Ok(()),
+        )?;
+    }
+    Ok(())
 }
 
-// 调用方先验证缓存仍在；仅有历史不能证明用户没有移除本地版本。
-pub(in super::super) fn completed_migoto(conn: &Connection, release: &str) -> io::Result<Option<DownloadJob>> {
-    const SQL: &str = select!(
-        "v.job_id IS NULL FROM install_history h
+impl Store {
+    // 传输已停止；身份交接、可见索引和最后的字节读数须随同一份回执提交。
+    pub(in super::super) fn settle_download(&mut self, job: &DownloadJob, retire: impl FnOnce()) -> io::Result<()> {
+        use crate::server::metadata::history::{Changes, Key};
+        let (kind, release) = match &job.subject {
+            Subject::Migoto(release) => ("migoto", release),
+            Subject::LauncherInstaller(release) => (launcher_installer::KIND, release),
+            _ => return Err(super::changed()),
+        };
+        let total = job.total.map(db_size).transpose().map_err(io::Error::other)?;
+        let args = params![job.job_id, kind, release, job.phase, job.name, total, job.error];
+        let change = self
+            .db
+            .write_transaction(|tx| {
+                let before = Changes::track(tx, Key::Job(job.job_id))?;
+                if tx.execute(INSERT, args)? != 1 {
+                    return Err(rusqlite::Error::QueryReturnedNoRows.into());
+                }
+                if kind == launcher_installer::KIND {
+                    retire_launcher(tx, job, release)?;
+                }
+                Ok(before.prepare_commit(tx)?)
+            })
+            .map_err(io::Error::other)?;
+        let protection = change.finish(&self.db);
+        retire();
+        protection
+    }
+
+    // 已清除的回执仍可用于复用；文件是否属于这个版本由调用方验证。
+    pub(in super::super) fn completed_download(&self, kind: &str, release: &str) -> io::Result<Option<DownloadJob>> {
+        const SQL: &str = select!(
+            "v.job_id IS NULL FROM install_history h
          LEFT JOIN visible_install_history v ON v.job_id=h.job_id
-         WHERE h.kind='migoto' AND h.release_id=?1 AND h.phase='complete' ORDER BY h.job_id DESC LIMIT 1"
-    );
-    conn.query_row(SQL, [release], projection).optional().map_err(io::Error::other)
+         WHERE h.kind=?1 AND h.release_id=?2 AND h.phase='complete' ORDER BY h.job_id DESC LIMIT 1"
+        );
+        let conn = self.db.read_connection().map_err(io::Error::other)?;
+        let mut row = conn.query_row(SQL, [kind, release], projection).optional().map_err(io::Error::other)?;
+        if let Some(row) = &mut row {
+            self.locate_download(row)?;
+        }
+        Ok(row)
+    }
+
+    pub(super) fn locate_download(&self, row: &mut DownloadJob) -> io::Result<()> {
+        if matches!(row.subject, Subject::LauncherInstaller(_)) {
+            row.destination_path = Some(launcher_installer::destination(&self.root, row.job_id, &row.name)?);
+        }
+        Ok(())
+    }
 }
 
 fn projection(r: &Row<'_>) -> rusqlite::Result<DownloadJob> {
@@ -95,6 +133,7 @@ fn projection(r: &Row<'_>) -> rusqlite::Result<DownloadJob> {
         HistoryKind::Game => Subject::Game(release),
         HistoryKind::Migoto => Subject::Migoto(release),
         HistoryKind::RemoteMod => Subject::RemoteMod(release),
+        HistoryKind::LauncherInstaller => Subject::LauncherInstaller(release),
         HistoryKind::Component(kind) => Subject::Component(kind, release),
     };
     // 数据库若出现非法负数，不能将其截断成巨大的无符号字节数。
@@ -162,6 +201,7 @@ enum HistoryKind {
     Game,
     Migoto,
     RemoteMod,
+    LauncherInstaller,
     Component(Kind),
 }
 
@@ -173,6 +213,7 @@ impl rusqlite::types::FromSql for HistoryKind {
             ("game", HistoryKind::Game),
             ("migoto", HistoryKind::Migoto),
             ("remote_mod", HistoryKind::RemoteMod),
+            (launcher_installer::KIND, HistoryKind::LauncherInstaller),
             ("proton", HistoryKind::Component(Kind::Proton)),
             ("dxvk", HistoryKind::Component(Kind::Dxvk)),
             ("vkd3d", HistoryKind::Component(Kind::Vkd3d)),

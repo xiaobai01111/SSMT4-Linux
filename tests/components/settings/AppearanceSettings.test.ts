@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import { h, nextTick, ref } from 'vue'
 import AppearanceSettings from '@/components/settings/appearance/AppearanceSettings.vue'
-import { defaults } from '@/preferences'
+import { defaults } from '@/desktop/preferences'
 import { usePreferencesStore } from '@/stores/preferences'
 import { mountSurface } from '../support/mount'
 import { button, enter, t } from './fixtures'

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics'
+import { handledFailure } from '@/diagnostics/operations'
 import 'daisyui/components/badge.css'
 import 'daisyui/components/button.css'
 import 'daisyui/components/card.css'
@@ -7,11 +7,11 @@ import 'daisyui/components/input.css'
 import 'daisyui/components/loading.css'
 import 'daisyui/components/status.css'
 import 'daisyui/components/toggle.css'
-import { showMessage, showNotification } from '@/feedback'
+import { showMessage, showNotification } from '@/features/feedback/notifications'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
-import { logStorageLimits, validLogStorageLimit, validLogStoragePolicy, type LogStoragePolicy } from '@/shared/log-storage'
-import { useStorageStore } from '@/stores/storage'
+import { logStorageLimits, validLogStorageLimit, validLogStoragePolicy, type LogStoragePolicy } from '@/shared/diagnostics/log-storage'
+import { useStorageStore } from '@/stores/storage/locations'
 
 const t = useUiText()
 const { bridge, openingViewer, openViewer } = useLogViewer()
@@ -28,7 +28,7 @@ const fields = [
 
 // 清空数字输入时 Vue 会暂存字符串，校验通过后才形成可提交的策略。
 type Limit = keyof typeof logStorageLimits
-type Draft = Pick<LogStoragePolicy, 'enabled' | 'compress'> & Record<Limit, number | string>
+type Draft = Pick<LogStoragePolicy, 'enabled' | 'compress' | 'rawGameCapture'> & Record<Limit, number | string>
 const draft = ref<Draft>()
 const stage = ref<'reading' | 'ready' | 'saving' | 'read-error'>('reading')
 const readError = ref('')
@@ -242,6 +242,23 @@ onMounted(() => {
             </div>
           </div>
         </section>
+
+        <div class="switch-tile">
+          <div class="switch-tile__head">
+            <label for="log-storage-rawGameCapture">{{ t('settings.logs.rawGameCapture') }}</label>
+            <input
+              id="log-storage-rawGameCapture"
+              v-model="draft.rawGameCapture"
+              name="rawGameCapture"
+              type="checkbox"
+              role="switch"
+              class="toggle toggle-sm toggle-primary"
+              :disabled="stage === 'saving'"
+              aria-describedby="log-storage-rawGameCapture-hint"
+            >
+          </div>
+          <p id="log-storage-rawGameCapture-hint">{{ t('settings.logs.rawGameCaptureHelp') }}</p>
+        </div>
 
         <section class="card card-border policy-card" aria-labelledby="log-quota-heading">
           <div class="card-body">

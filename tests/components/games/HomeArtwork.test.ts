@@ -39,8 +39,8 @@ test('保存的视频播放时保留背景图，打开设置暂停并在关闭�
 
   // 页面只有设置打开时让出播放权，编辑器预览不替换首页节点。
   button(root, 'game.settings.title').click()
-  await vi.waitFor(() => expect(pause).toHaveBeenCalledOnce())
-  expect(root.querySelector('#editor-chapter')?.textContent).toBe(t('game.settings.infoTab'))
+  await vi.waitFor(() => expect(root.querySelector('#editor-chapter')?.textContent).toBe(t('game.settings.infoTab')))
+  expect(pause).toHaveBeenCalledOnce()
   // 关闭真实 dialog 才恢复背景视频，不直接改组件播放状态。
   button(root, 'game.common.close').click()
   await vi.waitFor(() => expect(play).toHaveBeenCalledTimes(2))

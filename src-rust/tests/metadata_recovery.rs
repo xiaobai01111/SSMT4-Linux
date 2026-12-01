@@ -8,6 +8,8 @@ mod history;
 mod install_evidence;
 #[path = "metadata/personal.rs"]
 mod personal;
+#[path = "metadata/rebuild.rs"]
+mod rebuild;
 #[path = "metadata/receipts.rs"]
 mod receipts;
 use anyhow::Context;

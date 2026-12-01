@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { downloadKindLabel, type DownloadJob } from '@/desktop'
-import { formatBytes } from '@/downloadJobs'
+import { downloadKindLabel, type DownloadJob } from '@/desktop/bridge'
+import { formatBytes } from '@/features/downloads/jobs'
 
 const props = defineProps<{ job?: DownloadJob }>()
 const t = useUiText()

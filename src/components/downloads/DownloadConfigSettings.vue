@@ -1,13 +1,13 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics'
-import { showMessage, showNotification } from '@/feedback'
+import { handledFailure } from '@/diagnostics/operations'
+import { showMessage, showNotification } from '@/features/feedback/notifications'
 import 'daisyui/components/button.css'
 import 'daisyui/components/input.css'
 import AppearanceGroup from '@/components/settings/shared/AppearanceGroup.vue'
 import AppearanceRow from '@/components/settings/shared/AppearanceRow.vue'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
-import type { DownloadLimits } from '@/desktop'
-import { downloadDraft, downloadLimitBounds, parseDownloadDraft, type DownloadDraft } from '@/downloadLimitsForm'
+import type { DownloadLimits } from '@/desktop/bridge'
+import { downloadDraft, downloadLimitBounds, parseDownloadDraft, type DownloadDraft } from '@/features/downloads/limits-form'
 
 const fields = [
   { key: 'activeTasks', label: 'download.config.activeTasks', hint: 'download.config.activeTasksHint' },

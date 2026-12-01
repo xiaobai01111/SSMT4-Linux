@@ -23,6 +23,9 @@ pub(crate) trait MemberPlan {
     fn is_migoto(&self) -> bool {
         false
     }
+    fn is_external_update(&self) -> bool {
+        false
+    }
 }
 
 impl MemberPlan for Frozen {
@@ -55,6 +58,7 @@ impl MemberPlan for Frozen {
 pub(super) enum Submitter<'a> {
     External,
     Version((i64, &'a str), &'a File),
+    Launcher(TaskId, &'a File),
     Member((&'a dyn MemberPlan, usize), &'a File),
 }
 
@@ -62,7 +66,7 @@ impl Submitter<'_> {
     pub(super) fn check(self, parent: super::storage::Identity) -> io::Result<()> {
         let pinned = match self {
             Self::External => return Ok(()),
-            Self::Version(_, p) | Self::Member(_, p) => p,
+            Self::Version(_, p) | Self::Launcher(_, p) | Self::Member(_, p) => p,
         };
         if identity(pinned)? != parent {
             return Err(io::Error::other("预留下载目标前任务目录已被替换"));
@@ -76,6 +80,7 @@ impl Submitter<'_> {
         match self {
             Self::External => db.reserve(target, spec, None),
             Self::Version(owner, _) => db.reserve(target, spec, Some(owner)),
+            Self::Launcher(id, _) => db.reserve_launcher(id, target, spec),
             Self::Member(member, _) => db.reserve_member(member, target, spec),
         }
     }
@@ -106,6 +111,11 @@ impl DownloadManager {
 
     // 调用者先提交父任务的终态历史，再清理已排空且可确权的文件。
     pub(crate) fn retire_migoto_members(&self, frozen: &dyn MemberPlan) -> io::Result<()> {
-        self.scheduler.retire_migoto_members(frozen)
+        self.scheduler.retire_private_members(frozen)
+    }
+
+    // 外部更新成功或显式弃用后，沿用同一套子记录和介质确权规则。
+    pub(crate) fn retire_update_members(&self, frozen: &dyn MemberPlan) -> io::Result<()> {
+        self.scheduler.retire_private_members(frozen)
     }
 }

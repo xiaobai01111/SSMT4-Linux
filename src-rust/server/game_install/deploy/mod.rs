@@ -6,6 +6,7 @@ mod block_index;
 mod cache;
 mod disk;
 mod journal;
+mod patcher_pak;
 mod prepare;
 mod product;
 mod publish;

@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import type { IpcFailure } from '../../../src/desktop'
-import { useVersionJobsStore } from '../../../src/stores/versionJobs'
+import type { IpcFailure } from '../../../src/desktop/bridge'
+import { useVersionJobsStore } from '../../../src/stores/downloads/versionJobs'
 import { accountUrl, grantUrl, mountRemoteJobs, openFiles, remoteHost, remoteItem, remoteJob, remoteReady, sites } from './remote'
 import { atlas, button, diagnosticId, element, enter, game, gameDirectory, localMods, localReady, localRows, mountMods, notifications, otherGame, sectionTab, select, t, taskId } from './workspace'
 

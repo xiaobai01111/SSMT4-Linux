@@ -9,10 +9,12 @@ use crate::server::{
     download::{DownloadError, DownloadManager, Meter, TaskId, TaskSnapshot},
     filesystem::Root,
 };
+pub(super) use frozen::asset_spec;
 pub(crate) use frozen::{Disposition, Frozen, decode, parent_of};
 pub(crate) use pause::ack_network_pauses;
 #[cfg(test)]
 pub(crate) use proof::recheck;
+pub(super) use proof::verify_checksum;
 pub(crate) use proof::{Stamp, Verified, recheck_at};
 use std::{
     collections::VecDeque,

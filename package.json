@@ -1,5 +1,6 @@
 {
   "name": "ssmt4-linux",
+  "productName": "SSMT4-Linux",
   "type": "module",
   "main": "electron/main.mjs",
   "desktopName": "ssmt4-linux.desktop",
@@ -12,8 +13,8 @@
     "check:frontend": "node scripts/check-frontend.mjs",
     "check:i18n": "node --test electron/tests/i18n.test.mjs",
     "dev": "cargo run --quiet -- dev",
-    "devtools:auth": "sh scripts/devtools-auth.sh",
-    "desktop:install": "cargo build --locked --release --target-dir target && node scripts/install-desktop.mjs",
+    "devtools:auth": "sh scripts/dev/devtools-auth.sh",
+    "desktop:install": "cargo build --locked --release --target-dir target && node scripts/dev/install-desktop.mjs",
     "format:frontend": "pnpm run lint:frontend --fix --fix-type layout",
     "generate": "nuxt generate",
     "lint:frontend": "eslint src electron scripts locales tests '*.{ts,mts,mjs}'",

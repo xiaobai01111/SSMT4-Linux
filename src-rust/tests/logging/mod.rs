@@ -128,7 +128,7 @@ fn write_in_mode(home: &Path, development: bool) -> io::Result<Output> {
         &mut app,
         &[
             entry("DEBUG", "frontend-hidden-debug"),
-            entry("INFO", "frontend-hidden-info"),
+            entry("INFO", "frontend-operation"),
             entry("WARNING", "frontend-visible"),
             json!({"native": entry("INFO", "backend-info")}),
             json!({"native": entry("DEBUG", "backend-debug")}),
@@ -139,11 +139,12 @@ fn write_in_mode(home: &Path, development: bool) -> io::Result<Output> {
     )
 }
 
-// 开发模式只放宽原生调试门限，不能把页面的普通信息带进会话。
+// 页面操作在两种模式下都有记录，页面调试输出仍不进入会话。
 fn check_thresholds(text: &str, development: bool) {
     assert!(!text.contains("frontend-hidden-"));
     assert_eq!(text.contains("DEBUG [core] backend-debug"), development);
     for message in [
+        "INFO [frontend] frontend-operation",
         "WARNING [frontend] frontend-visible",
         "INFO [core] backend-info",
         "INFO [graphics.dxvk] DXVK: v3.1.1",

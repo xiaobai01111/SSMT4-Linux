@@ -5,9 +5,9 @@ import 'daisyui/components/loading.css'
 import 'daisyui/components/select.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import GameIcon from '@/components/games/GameIcon.vue'
-import { gameCoverSources } from '@/game-settings/info'
-import type { MigotoSnapshot } from '@/migoto'
-import type { GameModSummary } from '@/mods'
+import { gameCoverSources } from '@/features/games/info'
+import type { MigotoSnapshot } from '@/features/mods/migoto'
+import type { GameModSummary } from '@/features/mods/model'
 
 const props = defineProps<{
   available: boolean

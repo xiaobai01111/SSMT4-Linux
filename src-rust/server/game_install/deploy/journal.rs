@@ -27,6 +27,8 @@ pub(super) const UNPACKED: &str = "installer-media";
 pub(super) enum Step {
     Building,
     Extracting,
+    // 分包输出已落盘。只能继续无覆盖移动，不可清除已移入的独立文件。
+    Merging,
     Sealed,
     Reserving,
     Reserved,

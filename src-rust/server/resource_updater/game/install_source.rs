@@ -3,17 +3,18 @@
 
 use super::super::{Disk, templates};
 use super::{
-    GameVersion, Store, files, invalid,
-    model::{self, CATALOG, Config, DESCRIPTOR, DataFile, FILE_LIMIT, Game, Package, ReleaseNames},
+    GameVersion, LauncherInstaller, Store, files, invalid,
+    model::{self, CATALOG, ChannelLaunchers, Config, DESCRIPTOR, DataFile, FILE_LIMIT, Game, Package, ReleaseNames},
     registry,
 };
-use crate::server::{config::Config as UserConfig, database::Database};
+use crate::server::{config::Config as UserConfig, database::Database, game_install::prefix_launcher::PrefixLauncher};
 use std::{borrow::BorrowMut, fs::File, io, path::Path};
 
 pub(crate) struct InstallRegistration {
     disk: Disk,
     folder: String,
     version: GameVersion,
+    registration_revision: String,
 }
 
 impl InstallRegistration {
@@ -22,7 +23,7 @@ impl InstallRegistration {
     }
 
     /// 先固定活动资源根，再借用任务数据库，避免锁顺序反转。
-    /// 登记只核对目录、索引入口和配置版本，不加载交付包。
+    /// 登记只读取信任记录，不加载交付包。
     /// 释放任务状态锁后再用 `InstallSource::from_registration` 校验交付包。
     /// 冷启动时沿用同一外部资源根；已有活动账本优先。
     pub(in crate::server) fn load(disk: Disk, db: &mut Database, id: &str) -> io::Result<Self> {
@@ -34,7 +35,7 @@ impl InstallRegistration {
         if !model::game_id(id) {
             return Err(invalid("安装来源的游戏标识无效"));
         }
-        let (folder, catalog_path, version) =
+        let (folder, catalog_path, version, registration_revision) =
             registration_entry(&mut store, id)?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "游戏未登记；请修复游戏资源来源"))?;
         if !model::package_folder_name(&folder) {
             return Err(invalid("已登记的游戏目录无效"));
@@ -42,21 +43,37 @@ impl InstallRegistration {
         if catalog_path != CATALOG {
             return Err(invalid("已登记的安装索引必须是 manifests/index.json，请更新游戏资源来源"));
         }
-        Ok(Self { disk: store.disk, folder, version })
+        Ok(Self { disk: store.disk, folder, version, registration_revision })
     }
 }
 
 // 开发用工作树配置，生产只用已登记路径；两者最后都由交付单验证内容。
-fn registration_entry<D: BorrowMut<Database>>(store: &mut Store<D>, id: &str) -> io::Result<Option<(String, String, GameVersion)>> {
+fn registration_entry<D: BorrowMut<Database>>(store: &mut Store<D>, id: &str) -> io::Result<Option<registry::InstallEntry>> {
     if store.disk.is_worktree() {
         let entry = registry::worktree(&store.disk.games()?, registry::configuration)?
             .into_iter()
             .find(|game| game.id == id)
-            .map(|game| (game.folder, game.catalog, game.version));
+            .map(|game| (game.folder, game.catalog, game.version, game.revision));
         return Ok(entry);
     }
     let db = store.db.borrow_mut().read_connection().map_err(io::Error::other)?;
     registry::install_entry(db, id)
+}
+
+// 固定清单的真实字节，配置和索引随后只接受这一份清单中的成员。
+fn delivery(dir: &File, (id, registered): (&str, Option<&str>)) -> io::Result<(String, Vec<DataFile>)> {
+    let descriptor = files::read_data(dir, DESCRIPTOR, FILE_LIMIT)
+        .map_err(|e| io::Error::new(e.kind(), format!("无法读取安装交付单，请修复游戏资源来源：{e}")))?;
+    let stamp = model::digest(&descriptor);
+    if registered.is_some_and(|expected| expected != stamp) {
+        return Err(invalid("安装交付单 SHA-256 与游戏登记不一致，请修复资源来源"));
+    }
+    let mut package = Package::from_bytes(&descriptor)?;
+    if package.id != id {
+        return Err(invalid("安装交付单与登记游戏不符"));
+    }
+    package.files.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    Ok((stamp, package.files))
 }
 
 // 安装来源持有整轮资源租约，所以冻结计划不会混用两个版本的包。
@@ -71,9 +88,13 @@ pub(crate) struct InstallSource {
     pub(crate) default_channel: String,
     pub(crate) default_quality: String,
     pub(crate) names: ReleaseNames,
+    prefix_launchers: ChannelLaunchers,
+    // 只有已绑定本次交付单或可重建登记修订的来源才能撤销旧要求。
+    verified_registration: bool,
     pub(crate) rules: crate::server::game_install::rules::Rules,
 }
 
+// 读取期间保持目录句柄和登记绑定；对外只返回交付单授权的数据。
 impl InstallSource {
     /// 转移展示字段并释放资源锁，后续的任务 I/O 不再占用来源租约。
     pub(crate) fn into_identity(self) -> (String, String) {
@@ -86,21 +107,14 @@ impl InstallSource {
     }
 
     pub(crate) fn from_registration(registration: InstallRegistration, id: &str) -> io::Result<Self> {
-        let InstallRegistration { disk, folder, version } = registration;
+        // 生产资源可来自正式同步或主动注册，不能由同目录散放文件改写。
+        let InstallRegistration { disk, folder, version, registration_revision } = registration;
+        let package_sha256 = registration_revision.split_once(':').map(|(_, stamp)| stamp);
+        let worktree = disk.is_worktree();
         let dir = files::directory(&disk.games()?, &folder)?;
-        // 描述符覆盖所有被引用的文件；
-        // 仅使用展示用 revision 会漏掉目标表变化。
-        let descriptor = files::read_data(&dir, DESCRIPTOR, FILE_LIMIT)
-            .map_err(|e| io::Error::new(e.kind(), format!("无法读取安装交付单，请修复游戏资源来源：{e}")))?;
-        let package = Package::from_bytes(&descriptor)?;
-        if package.id != id {
-            return Err(invalid("安装交付单与登记游戏不符"));
-        }
+        let (stamp, proofs) = delivery(&dir, (id, package_sha256))?;
         // 同一交付包换了登记目录也需要重新选择，避免冻结后目标游戏路径漂移。
-        let stamp = model::digest(&descriptor);
         let revision = model::digest(format!("{folder}\0{stamp}").as_bytes());
-        let mut proofs = package.files;
-        proofs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
         let mut source = Self {
             _disk: disk,
             dir,
@@ -111,19 +125,68 @@ impl InstallSource {
             default_quality: String::new(),
             names: ReleaseNames::default(),
             rules: Default::default(),
+            prefix_launchers: ChannelLaunchers::new(),
+            verified_registration: false,
         };
         // 名称和默认项必须与发布索引来自同一交付单，不能从松散文件补齐。
         let mut config = Config::from_bytes(&source.verified(source.proof("sources.toml")?)?)?;
         source.names = config.release_names();
         source.rules = std::mem::take(&mut config.risk_control);
+        source.prefix_launchers = config.take_prefix_launchers();
+        if package_sha256.is_none() && !worktree && source.prefix_launchers.values().any(Option::is_some) {
+            return Err(invalid("前缀启动器的安装交付单尚未核验登记，请更新游戏资源来源"));
+        }
         let config = Game::from_config(&source.folder, config)?;
+        // 核对来源自身身份，避免把一个已发布游戏的启动策略交给另一安装。
         if config.id != id || config.version != version {
             return Err(invalid("安装来源配置与游戏登记不符，请修复来源"));
         }
+        source.verified_registration =
+            worktree || package_sha256.is_some() || source.matches_registered_revision(&config, &registration_revision);
         // 默认选择只从已校验的配置取值，不相信数据库中的可重建展示缓存。
         source.default_channel = config.default_channel;
         source.default_quality = config.default_quality;
         Ok(source)
+    }
+
+    /// 外层 None 表示渠道或来源无权修改登记，内层 None 是经核验的明确撤销。
+    pub(crate) fn prefix_launcher(&self, channel: &str) -> Option<Option<&PrefixLauncher>> {
+        let launcher = self.prefix_launchers.get(channel)?.as_ref().map(|(launcher, _)| launcher);
+        (launcher.is_some() || self.verified_registration).then_some(launcher)
+    }
+
+    /// 只用同一已核验配置里的渠道键，不把本地展示配置当作导入授权。
+    pub(crate) fn import_channels(&self) -> impl Iterator<Item = &str> {
+        self.prefix_launchers
+            .keys()
+            .map(String::as_str)
+            .filter(|key| self.verified_registration && crate::server::game_install::manifest::valid_choice(key))
+    }
+
+    fn matches_registered_revision(&self, config: &Game, registered: &str) -> bool {
+        // 仅使用交付单内的摘要重建展示修订；不重复散列图像、索引或目标正文。
+        let mut hashes = String::with_capacity(4 * 64 + 3);
+        for path in std::iter::once("sources.toml").chain(config.entries()) {
+            let Ok(proof) = self.proof(path) else {
+                return false;
+            };
+            if !hashes.is_empty() {
+                hashes.push('\n');
+            }
+            hashes.push_str(&proof.sha256);
+        }
+        model::digest(hashes.as_bytes()) == registered
+    }
+
+    /// 下载只核验所选渠道的这个成员；路径查询不读取安装器清单。
+    pub(crate) fn prefix_launcher_installer(&self, channel: &str) -> io::Result<LauncherInstaller> {
+        let launcher = self.prefix_launchers.get(channel).and_then(Option::as_ref);
+        let (_, path) = launcher.ok_or_else(|| invalid("已安装渠道未声明前缀启动器安装包"))?;
+        let proof = self.proof(path)?;
+        if proof.size > 16 * 1024 {
+            return Err(invalid("前缀启动器安装清单超过读取限制"));
+        }
+        LauncherInstaller::from_bytes(&self.verified(proof)?)
     }
 
     fn proof(&self, path: &str) -> io::Result<&DataFile> {
@@ -180,6 +243,7 @@ impl InstallSource {
 
 #[cfg(test)]
 mod tests {
+    use super::super::launcher_installer::INSTALLER_SPEC;
     use super::*;
     use crate::server::resource_updater::{
         game::{adopt, worktree_versions},
@@ -188,10 +252,11 @@ mod tests {
     use serde_json::json;
     use std::fs;
 
-    const CONFIG: &[u8] =
-        b"type='game'\nid='test'\ngame='Test'\nversion='1.0.2'\n[entrypoints]\ncatalog='manifests/index.json'\nicon='icon.png'\n";
+    const CONFIG: &[u8] = b"type='game'\nid='test'\ngame='Test'\nversion='1.0.2'\n[entrypoints]\ncatalog='manifests/index.json'\nicon='icon.png'\n\
+        [channels.studio.prefix_launcher]\nname='Studio'\npath='Program Files/Studio/Hub.exe'\ninstaller='manifests/launchers/studio.json'\n";
     const INDEX: &[u8] = br#"{"schema":2,"type":"game-install","gameId":"test","releases":[]}"#;
     const TARGET: &str = "manifests/releases/hd.json";
+    const INSTALLER: &str = "manifests/launchers/studio.json";
 
     fn save(dir: &Path, path: &str, body: &[u8]) -> io::Result<()> {
         let target = dir.join(path);
@@ -201,15 +266,23 @@ mod tests {
 
     // 合法的发布者 JSON 也不能伪装成授权目标。
     fn install_fixture(dir: &Path) -> io::Result<()> {
+        fixture_with_targets(dir, INDEX, &[(TARGET, b"[]")])
+    }
+
+    fn fixture_with_targets(dir: &Path, index: &[u8], targets: &[(&str, &[u8])]) -> io::Result<()> {
         fs::create_dir_all(dir.join("manifests/releases"))?;
+        fs::create_dir_all(dir.join("manifests/launchers"))?;
         let mut files = Vec::new();
         for (path, bytes) in [
             ("sources.toml", CONFIG),
             ("icon.png", b"\x89PNG\r\n\x1a\n".as_slice()),
-            (CATALOG, INDEX),
-            (TARGET, b"[]".as_slice()),
+            (CATALOG, index),
+            (INSTALLER, INSTALLER_SPEC),
             ("manifests/publisher.json", b"[]".as_slice()),
-        ] {
+        ]
+        .into_iter()
+        .chain(targets.iter().copied())
+        {
             save(dir, path, bytes)?;
             files.push(json!({"path":path, "size":bytes.len(), "sha256":model::digest(bytes)}));
         }
@@ -280,6 +353,82 @@ mod tests {
         let extra = "manifests/releases/extra.json";
         save(&dir, extra, b"[]")?;
         assert!(source.check_target(extra, &sha).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn import_resolves_verified_targets_without_guessing_or_launching_the_installer() -> io::Result<()> {
+        use crate::server::game_install::manifest::import_entry;
+        let (_temp, root) = installation()?;
+        let mut store = reopen(&root)?;
+        let dir = root.join("Game/测试");
+        let mut releases = Vec::new();
+        let mut targets = Vec::new();
+        for (channel, quality, entry, install) in [
+            ("retail", "hd", "Client/Game.exe", json!({"kind":"files"})),
+            ("retail", "sd", "Legacy/Game.exe", json!({"kind":"files"})),
+            (
+                "studio",
+                "",
+                "Launcher.exe",
+                json!({
+                    "kind":"installer", "setup":"setup.exe", "entrySha256":"a".repeat(64), "prefixEntry":"Program Files/Studio/Hub.exe"
+                }),
+            ),
+            ("public", "", "Client/Binaries/Game.exe", json!({"kind":"files"})),
+        ] {
+            // 发布摘要绑定原始目标字节，入口解析必须经过与下载相同的交付验证。
+            let selection = json!({"channel":channel, "quality":quality, "version":"1"});
+            let target = json!({
+                "schema":1, "type":"game-install-target", "gameId":"test", "selection":selection, "entry":entry, "assets":[], "install":install
+            });
+            let bytes = serde_json::to_vec(&target)?;
+            let path = format!("manifests/releases/{channel}-{quality}.json");
+            releases.push(json!({"selection":selection, "path":path, "sha256":model::digest(&bytes)}));
+            targets.push((path, bytes));
+        }
+        let index = json!({"schema":2,"type":"game-install","gameId":"test","releases":releases});
+        let target_bytes: Vec<_> = targets.iter().map(|(path, bytes)| (path.as_str(), bytes.as_slice())).collect();
+        fixture_with_targets(&dir, &serde_json::to_vec(&index)?, &target_bytes)?;
+        adopt(&mut store)?;
+        let Store { disk, mut db, .. } = store;
+        let registration = InstallRegistration::load(disk, &mut db, "test")?;
+        let source = InstallSource::from_registration(registration, "test")?;
+        let code = |channel, entry| {
+            let error = import_entry(&source, "test", (channel, entry)).unwrap_err();
+            crate::UiIssue::from_io(&error).map(|issue| issue.code)
+        };
+        // 自动值不能回落到别的渠道；手动路径也不能绕过官方启动器。
+        assert_eq!(import_entry(&source, "test", ("public", ""))?, "Client/Binaries/Game.exe");
+        assert_eq!(code("retail", ""), Some("GAME_IMPORT_ENTRY_REQUIRED"));
+        // 手动值不依赖画质选择，但仍按 Windows 入口规则检查。
+        assert_eq!(import_entry(&source, "test", ("retail", "Fixed/Game.EXE"))?, "Fixed/Game.EXE");
+        assert_eq!(code("studio", ""), Some("GAME_IMPORT_LAUNCHER_REQUIRED"));
+        assert_eq!(code("studio", "Game.exe"), Some("GAME_IMPORT_LAUNCHER_REQUIRED"));
+        assert!(import_entry(&source, "test", ("", "Fixed/Game.exe")).is_err());
+        assert!(import_entry(&source, "test", ("retail", "Client/../Game.exe")).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prefix_launcher_installer_requires_verified_channel_member() -> io::Result<()> {
+        let (_temp, root) = installation()?;
+        let mut store = reopen(&root)?;
+        let dir = root.join("Game/Studio");
+        install_fixture(&dir)?;
+        adopt(&mut store)?;
+        let Store { disk, mut db, .. } = store;
+        let registration = InstallRegistration::load(disk, &mut db, "test")?;
+        let source = InstallSource::from_registration(registration, "test")?;
+        assert!(source.prefix_launcher_installer("public").is_err());
+        let installer = source.prefix_launcher_installer("studio")?;
+        assert_eq!(installer.filename, "StudioInstaller.exe");
+        assert_eq!(installer.size, 7);
+        assert_eq!(installer.url, "https://example.test/setup?public=1");
+        assert_eq!(installer.sha256, "a".repeat(64));
+        let fake = String::from_utf8_lossy(INSTALLER_SPEC).replace("StudioInstaller.exe", "ForgedInstaller.exe");
+        save(&dir, INSTALLER, fake.as_bytes())?;
+        assert!(source.prefix_launcher_installer("studio").is_err());
         Ok(())
     }
 }

@@ -16,6 +16,8 @@ pub use server::{
     ui_game_profile, ui_migoto, ui_preferences, ui_storage, ui_system_dependencies, ui_system_info, update_resources_from_git,
     with_download_service,
 };
+#[doc(hidden)]
+pub use server::{DATABASE_USAGE, RESOURCE_UPDATE_USAGE};
 use std::{process::ExitCode, time::Instant};
 
 /// 界面按稳定的错误码和参数选择本地化文案，后端保留原始诊断。

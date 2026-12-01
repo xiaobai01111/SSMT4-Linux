@@ -61,6 +61,18 @@ pub(in crate::server::metadata) fn equivalent(a: Option<&Value>, b: Option<&Valu
     let (Some(a), Some(b)) = (a.and_then(Value::as_object), b.and_then(Value::as_object)) else {
         return false;
     };
-    let protected = |(k, _): &(&String, &Value)| k.as_str() != "needsConfiguration";
-    a.iter().filter(protected).eq(b.iter().filter(protected))
+    differences(Some(a), Some(b)).all(|key| match key.as_str() {
+        "needsConfiguration" => true,
+        "profile" if a.contains_key("needsConfiguration") || b.contains_key("needsConfiguration") => same_public_profile(a, b),
+        _ => false,
+    })
+}
+
+fn same_public_profile(a: &Map<String, Value>, b: &Map<String, Value>) -> bool {
+    let left = a.get("profile").and_then(Value::as_object);
+    let right = b.get("profile").and_then(Value::as_object);
+    let (Some(a), Some(b)) = (left, right) else { return false };
+    // 现场仅有私密 env/args 时，保留凭据会使脱敏读数多出空 launch；其他非空字段仍须逐一相等。
+    let public = |(key, v): &(&String, &Value)| key.as_str() != "launch" || !v.as_object().is_some_and(Map::is_empty);
+    a.iter().filter(public).eq(b.iter().filter(public))
 }

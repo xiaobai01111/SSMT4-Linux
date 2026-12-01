@@ -63,7 +63,8 @@ async function operate(input) {
   const config = readLaunchRequest(profile)
   if (action === 'paths') {
     // 路径独立于 Proton、包装器和启动参数是否可用。
-    return reply(await gameFiles(target, config.launch, config.runtime.mode === 'native'))
+    const { executable, cwd } = await gameFiles(target, config)
+    return reply({ executable, cwd })
   }
   const plan = await planGame(process.cwd(), { config, target, lockedPrefix, migoto })
   // 外层持有运行租约，组内执行器只运行前置、注册表和游戏命令。

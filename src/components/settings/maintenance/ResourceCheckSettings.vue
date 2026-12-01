@@ -10,7 +10,7 @@ import 'daisyui/components/table.css'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
 import AppearanceGroup from '@/components/settings/shared/AppearanceGroup.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import { showNotification } from '@/feedback'
+import { showNotification } from '@/features/feedback/notifications'
 import { resourceRows, rowSummary, statusKey, statusTone } from './resourceRows'
 
 const t = useUiText()

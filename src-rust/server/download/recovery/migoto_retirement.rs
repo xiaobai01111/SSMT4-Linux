@@ -1,7 +1,8 @@
-//! 导入器父历史提交后回收子传输。每个文件都须单独确权，不能递归清空缓存目录。
+//! 私有父任务结算后回收子传输。每个文件都须单独确权，不能递归清空缓存目录。
 
 use super::{
-    DownloadSpec, Generation, MemberPlan, Phase, Record, Slot, Stage, Stamp, TaskId, TransferJournal, cache, game_members::check_request,
+    DownloadSpec, Generation, MemberPlan, Phase, Record, Slot, Stage, Stamp, TaskId, TransferJournal, cache,
+    game_members::{Kind, check_request},
     identity, index, invalid, ledger, reconcile, request, retry,
 };
 use crate::server::{
@@ -16,9 +17,9 @@ use std::{
 };
 
 impl TransferJournal {
-    pub(in super::super) fn retire_migoto_members(&self, frozen: &dyn MemberPlan, mut forget: impl FnMut(TaskId)) -> io::Result<()> {
-        if !frozen.is_migoto() || frozen.root() != self.journal.root {
-            return Err(invalid("退役凭据不是当前缓存中的导入器计划"));
+    pub(in super::super) fn retire_private_members(&self, frozen: &dyn MemberPlan, mut forget: impl FnMut(TaskId)) -> io::Result<()> {
+        if !(frozen.is_migoto() || frozen.is_external_update()) || frozen.root() != self.journal.root {
+            return Err(invalid("退役凭据不属于当前缓存的私有计划"));
         }
         // 只重新打开已有目录；没有私有日志可回收时不创建任何目录。
         let (_, parent) = cache::open_task(frozen.root(), frozen.parent())?;
@@ -38,14 +39,14 @@ impl TransferJournal {
             let Some(dir) = candidate(cache::local_child(&transfers, &name))? else {
                 continue;
             };
-            if self.retire_migoto_slot((frozen, member), (id, &dir), &mut forget)? {
+            if self.retire_slot((frozen, member), (id, &dir), &mut forget)? {
                 remove_empty(&transfers, &name, &dir)?;
             }
         }
         remove_empty(&parent, "transfers".as_ref(), &transfers)
     }
 
-    fn retire_migoto_slot(
+    fn retire_slot(
         &self,
         (frozen, member): (&dyn MemberPlan, usize),
         (id, dir): (TaskId, &File),
@@ -68,10 +69,10 @@ impl TransferJournal {
         if let Some(file) = transfer {
             // 在分片锁内清理磁盘及索引，之后才能调用会再取队列锁的通知。
             let slot = Slot { parent: frozen.parent(), member };
-            if !self.retire_migoto_commit((frozen, slot), (dir, id), (&file, &spec))? {
+            if !self.retire_commit((frozen, slot), (dir, id), (&file, &spec))? {
                 return Ok(false);
             }
-            let registered = self.forget_migoto_slot(id, slot);
+            let registered = self.forget_private_slot(id, (slot, Kind::of(frozen)));
             drop(guard);
             if registered {
                 forget(id);
@@ -85,7 +86,7 @@ impl TransferJournal {
         remove_proved(dir, "request.json", request_stamp)
     }
 
-    fn retire_migoto_commit(
+    fn retire_commit(
         &self,
         (frozen, slot): (&dyn MemberPlan, Slot),
         (dir, id): (&File, TaskId),
@@ -103,16 +104,16 @@ impl TransferJournal {
             return Ok(false);
         }
         // 无法确权的正文原地保留，但真实存储故障必须抛出，不能丢下未处理的日志。
-        candidate(self.retire_migoto_payload((frozen, slot.member), &record, spec))?;
+        candidate(self.retire_payload((frozen, slot.member), &record, spec))?;
         retire_logs(dir, &record, spec)?;
         // 日志和正文先处理，再解绑提交点；中途退出仍可重读原代。
         unlink_proved(dir, "transfer.json", transfer_stamp)
     }
 
-    fn forget_migoto_slot(&self, id: TaskId, slot: Slot) -> bool {
+    fn forget_private_slot(&self, id: TaskId, slot: (Slot, Kind)) -> bool {
         let mut index = super::super::task::locked(&self.journal.index);
         // 不借目录名解除碰巧同号的其他业务占用。
-        if index.slots.get(&id) != Some(&(slot, true)) {
+        if index.slots.get(&id) != Some(&slot) {
             return false;
         }
         index.slots.remove_entry(&id);
@@ -120,7 +121,7 @@ impl TransferJournal {
         true
     }
 
-    fn retire_migoto_payload(&self, (frozen, member): (&dyn MemberPlan, usize), record: &Record, spec: &DownloadSpec) -> io::Result<()> {
+    fn retire_payload(&self, (frozen, member): (&dyn MemberPlan, usize), record: &Record, spec: &DownloadSpec) -> io::Result<()> {
         // 从冻结计划逐级定位目标，并核对登记时保存的父目录对象。
         let parent = frozen.destination(member, false)?;
         if identity(&parent)? != record.location.0 {
@@ -148,7 +149,7 @@ impl TransferJournal {
         };
         let stamp = Stamp::capture(&file)?;
         // 核对发布内容后仍需重开叶名比对戳，防止删除移入的替代物。
-        if !self.prove_member_publication((record, spec), &file, stamp)? {
+        if !self.prove_member_publication((record, spec), &file, (stamp, true))? {
             return Ok(());
         }
         let name = record.location.1.to_str().ok_or_else(|| invalid("附件叶名无效"))?;

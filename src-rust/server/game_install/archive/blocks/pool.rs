@@ -25,7 +25,7 @@ impl Pool<'_> {
     fn run<'a>(&self, source: (&Verified, &[&'a ChunkFile]), sender: mpsc::Sender<io::Result<Completed<'a>>>, context: DCtx<'static>) {
         let (verified, files) = source;
         // 每个工人只占用一个解码窗口，无需缓存整个文件；同文件的块顺序仍由清单决定。
-        let mut scratch = Scratch { context, buffer: [0; 64 * 1024], bytes: &self.bytes };
+        let mut scratch = Scratch { context, buffer: [0; 64 * 1024], stop: &|| false };
         while !self.stopped.load(Ordering::Relaxed) {
             // fetch_add 只分配下标；文件正文和已校验介质始终由引用而非该计数器保护。
             let Some(file) = files.get(self.next.fetch_add(1, Ordering::Relaxed)) else {
@@ -48,7 +48,7 @@ impl Pool<'_> {
         let name = source.1.path.as_str();
         // 叶文件错误关联单个成员路径，避免只收到无法定位的解码器错误。
         self.destination(name)
-            .and_then(|output| assemble(source, output, scratch))
+            .and_then(|output| assemble(source, output, (scratch, &self.bytes)))
             .map(|proof| (name, proof))
             .map_err(|e| io::Error::new(e.kind(), format!("重组游戏文件 {name}：{e}")))
     }

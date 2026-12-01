@@ -2,10 +2,11 @@
 
 pub(crate) mod metadata;
 use metadata::Round;
+mod output;
 mod process;
 mod shutdown;
 
-use crate::desktop_output::ChildOutput;
+use output::ChildOutput;
 use process::Process;
 pub(super) use shutdown::Shutdown;
 use ssmt4_linux::logging::{Event, Level, Logger};

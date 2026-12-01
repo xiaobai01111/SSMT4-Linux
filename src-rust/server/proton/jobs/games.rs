@@ -5,11 +5,32 @@ use crate::server::game_install::{
     installer::Details,
     service::{Enqueued, GameStatus},
 };
-use std::io;
+use std::{io, path::Path, thread};
 
 impl Center<'_> {
+    // 每项独占一个游戏工人；大体积外部更新不能卡住首装和最终维护收据。
+    pub(super) fn game_workers<'s, 'env>(
+        &'s self,
+        scope: &'s thread::Scope<'s, 'env>,
+    ) -> [thread::ScopedJoinHandle<'s, io::Result<()>>; 4] {
+        [
+            scope.spawn(|| self.games.run(self.manager)),
+            scope.spawn(|| self.games.observe_installers(self.manager)),
+            scope.spawn(|| self.games.run_maintenance(self.manager, &|| self.stopping())),
+            scope.spawn(|| self.games.run_external_updates(self.manager, &|| self.stopping())),
+        ]
+    }
+
     pub(in super::super) fn game_status(&self, game: &str) -> io::Result<GameStatus> {
         self.games.status(game)
+    }
+
+    pub(in super::super) fn bind_game_directory(&self, game: &str, root: &Path, selection: (&str, &str)) -> io::Result<()> {
+        self.games.bind_game_directory(game, root, selection)
+    }
+
+    pub(in super::super) fn forget_game_directory(&self, game: &str, job_id: i64) -> io::Result<()> {
+        self.games.forget_game_directory(game, job_id)
     }
 
     pub(in super::super) fn enqueue_game(&self, game: &str, key: (&str, &str)) -> io::Result<DownloadJob> {

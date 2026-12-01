@@ -21,8 +21,8 @@ impl Record {
         if !record.matches_key(&item.key) || !record.valid_format() || !record.valid_digests() {
             return Err(invalid("游戏恢复凭据格式或任务身份无效"));
         }
-        // 即使未用于拼接恢复路径，登记中的相对入口仍须符合当前清单约束。
-        manifest::validate_path(&record.receipt.entry)?;
+        // 收据只接受原本体相对路径，或受管 Prefix 的 C: 可执行入口。
+        record.receipt.validate_entry()?;
         record.launcher.as_deref().map(manifest::validate_path).transpose()?;
         Ok(record)
     }
@@ -177,8 +177,9 @@ fn guard_tasks(db: &Connection, row: &Installed) -> io::Result<()> {
     // 同一个业务 ID 或任务编号有未结工作时，都不能插入另一个归属关系。
     let active: bool = db
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM game_tasks WHERE (job_id=?1 OR json_extract(record,'$.game_id')=?2)
+            "SELECT EXISTS(SELECT 1 FROM download_tasks WHERE kind='game' AND (job_id=?1 OR json_extract(record,'$.game_id')=?2)
             AND json_extract(record,'$.phase') NOT IN ('complete','cancelled','failed'))
+        OR EXISTS(SELECT 1 FROM download_tasks WHERE job_id=?1 AND kind<>'game')
         OR EXISTS(SELECT 1 FROM install_history WHERE job_id=?1 AND NOT(kind='game' AND phase='complete' AND release_id=?2))
         OR EXISTS(SELECT 1 FROM game_removals r JOIN game_installations i USING(job_id) WHERE r.job_id=?1 OR i.game_id=?2)",
             params![row.job_id, row.game_id],
@@ -195,11 +196,12 @@ fn save_registration(db: &Connection, record: &Record) -> io::Result<()> {
     let row = &record.receipt;
     let integrity = record.integrity.as_ref().map(|r| r.digest.as_str());
     // 复写仅限原代次；保留约束在 UPSERT 内，不能用前置读替代。
-    let sql = "INSERT INTO game_installations(game_id,job_id,folder,channel,quality,version,entry,plan_sha256,integrity_sha256,body_id,required_launcher)
-        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)
+    let sql = "INSERT INTO game_installations(game_id,job_id,folder,channel,quality,version,entry,plan_sha256,integrity_sha256,body_id,required_launcher,prefix_launcher)
+        VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)
         ON CONFLICT (game_id) DO UPDATE SET folder=excluded.folder,channel=excluded.channel,quality=excluded.quality,
             version=excluded.version,entry=excluded.entry,plan_sha256=excluded.plan_sha256,
             integrity_sha256=excluded.integrity_sha256,required_launcher=excluded.required_launcher,
+            prefix_launcher=COALESCE(excluded.prefix_launcher,game_installations.prefix_launcher),
             body_id=excluded.body_id,migrated_body_id=NULL
         WHERE job_id=excluded.job_id";
     // 未登记的行可插入；存在同名但不同安装任务时保持现状。
@@ -214,7 +216,8 @@ fn save_registration(db: &Connection, record: &Record) -> io::Result<()> {
         row.plan_sha256,
         integrity,
         record.binding,
-        record.launcher
+        record.launcher,
+        record.receipt_entry_only.then_some("null")
     ];
     let changed = db.execute(sql, values).map_err(io::Error::other)?;
     if changed != 1 {

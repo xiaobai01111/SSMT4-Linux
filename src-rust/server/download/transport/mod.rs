@@ -254,7 +254,7 @@ impl<'a> Run<'a> {
     /// 降级重走原始来源，允许服务在无条件 GET 上返回新的有效地址。
     fn sequential(&self, source: Url, sink: &mut dyn Sink) -> Result<u64, TransferError> {
         self.retry.once(self.key(Unit::Stream), self.stop, || {
-            let (effective, response) = self.client.open_url(source, None, self.stop)?;
+            let (effective, response) = self.client.open_stream(source, self.stop)?;
             let (identity, stream) = range::whole(effective, response, self)?;
             self.copy(identity, stream, sink)
         })

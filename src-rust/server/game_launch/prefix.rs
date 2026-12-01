@@ -3,7 +3,8 @@
 use super::options::{Launch, abs_or_empty};
 use crate::server::{
     filesystem::{descriptor, open_existing},
-    game_install::{guard, layout, registry},
+    game_install::{guard, imports, layout, registry},
+    task_cache,
 };
 use rusqlite::Connection;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -29,8 +30,7 @@ fn lock(path: &Path, custom: bool) -> io::Result<(PathBuf, File)> {
 
 /// 修改动作要求调用方已经获得游戏锁，以免同时卸载或切换同一安装。
 pub(super) fn operate(game: (&Connection, &str), launch: &Launch, (action, expected): (&str, &Path)) -> io::Result<PathBuf> {
-    let custom = !launch.prefix.as_os_str().is_empty();
-    let path = resolve(game, &launch.prefix)?;
+    let (path, custom) = selection(game, &launch.prefix, action)?;
     // 打开或改动前核对界面所确认的路径，以免另一个窗口刚保存了不同的设置。
     if path != expected {
         return Err(io::Error::other("已保存的前缀路径发生变化，请重新打开设置。"));
@@ -38,6 +38,7 @@ pub(super) fn operate(game: (&Connection, &str), launch: &Launch, (action, expec
     if action == "open-prefix" {
         return existing_path(&path);
     }
+    crate::server::game_install::check_external_update_idle(game.0, game.1)?;
     let (path, _directory) = lock(&path, custom)?;
     match (action, custom) {
         ("backup-prefix", _) => backup(&path),
@@ -46,20 +47,39 @@ pub(super) fn operate(game: (&Connection, &str), launch: &Launch, (action, expec
     }
 }
 
-fn resolve(game: (&Connection, &str), configured: &Path) -> io::Result<PathBuf> {
+fn selection((db, game): (&Connection, &str), configured: &Path, action: &str) -> io::Result<(PathBuf, bool)> {
+    let record = registry::lookup(db, game)?;
+    let installed_program = record.as_ref().and_then(registry::Installed::prefix_entry).is_some();
+    // 重建会搬走已签收的 C: 正文，不能像只有运行时的前缀一样重建。
+    if installed_program && action == "rebuild-prefix" {
+        return Err(io::Error::other("此 Wine Prefix 包含已安装的主程序，不能重建。"));
+    }
+    let custom = !installed_program && !configured.as_os_str().is_empty();
+    let path = if custom { custom_prefix(configured)? } else { managed_prefix((db, game), record.as_ref())? };
+    Ok((path, custom))
+}
+
+fn custom_prefix(configured: &Path) -> io::Result<PathBuf> {
     if !abs_or_empty(configured) {
         return Err(io::Error::other("前缀目录需要使用有效的绝对路径。"));
     }
-    if configured.as_os_str().is_empty() { managed_prefix(game) } else { Ok(configured.to_owned()) }
+    Ok(configured.to_owned())
 }
 
-fn managed_prefix((db, game): (&Connection, &str)) -> io::Result<PathBuf> {
-    // 活动安装的绝对路径按当前数据根计算，迁移后无需改写游戏配置。
-    let record = registry::lookup(db, game)?.ok_or_else(|| io::Error::other("请安装游戏或设置自定义前缀。"))?;
-    if !record.online()? {
-        return Err(io::Error::other("受管安装不可用，请检查游戏目录。"));
+fn managed_prefix((db, game): (&Connection, &str), record: Option<&registry::Installed>) -> io::Result<PathBuf> {
+    // C: 与受管正文沿用安装收据门控，不看外部正文是否在线。
+    if let Some(record) = record {
+        if !record.online()? {
+            return Err(io::Error::other("受管安装不可用，请检查游戏目录。"));
+        }
+        return Ok(layout::paths(record.job_id, &record.folder)?.prefix);
     }
-    Ok(layout::paths(record.job_id, &record.folder)?.prefix)
+    let binding = imports::lookup(db, game)?
+        .filter(|binding| !binding.associated())
+        .ok_or_else(|| io::Error::other("请安装或导入游戏，或设置自定义前缀。"))?;
+    // Prefix 属于本地任务，不要求外盘在线，但不能打开或重建外部映射。
+    task_cache::local_child(&binding.workspace()?, layout::PREFIX.as_ref())?;
+    Ok(layout::paths(binding.job_id, &binding.folder)?.prefix)
 }
 
 fn existing_path(path: &Path) -> io::Result<PathBuf> {

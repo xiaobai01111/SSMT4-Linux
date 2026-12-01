@@ -1,7 +1,7 @@
 import { app, BrowserWindow, session } from 'electron'
 import { createReadStream } from 'node:fs'
 import { isAbsolute } from 'node:path'
-import { browserStorageSource } from '../../src/shared/browser-storage.mjs'
+import { browserStorageSource } from '../../src/shared/browser-storage/records.mjs'
 import { webAddress } from '../../src/shared/web-address.ts'
 import runtime from '../shared/game-runtime-defaults.json' with { type: 'json' }
 import { storageOrigin } from './browser-storage.mjs'

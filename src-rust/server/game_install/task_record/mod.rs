@@ -23,7 +23,7 @@ use std::{
 
 // 文件名只作为升级入口，当前宿主不会再用它保存新状态。
 const LEGACY: &str = "game.json";
-const SELECT: &str = "SELECT record FROM game_tasks WHERE job_id=?1";
+const SELECT: &str = "SELECT record FROM download_tasks WHERE job_id=?1 AND kind='game'";
 
 // 投影只借身份和阶段，实际调用者仍按自己的业务结构解码。
 // 共用投影不替代调用者对冻结计划、阶段和历史的校验。
@@ -80,7 +80,7 @@ pub(crate) fn open_at(path: &Path) -> io::Result<Option<Connection>> {
     let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
     let db = Connection::open_with_flags(path, flags).map_err(io::Error::other)?;
     db.busy_timeout(Duration::from_secs(5)).map_err(io::Error::other)?;
-    Ok(database::initialized_table(&db, "game_tasks").map_err(io::Error::other)?.then_some(db))
+    Ok(database::initialized_table(&db, "download_tasks").map_err(io::Error::other)?.then_some(db))
 }
 
 // 生产热读只借活动布局；盘点使用 load_from 复用自己的连接。
@@ -109,7 +109,7 @@ pub(crate) fn load_from<T: DeserializeOwned>(db: &Connection, id: i64, dir: &Fil
 // 盘点已核对父记录的身份；年龄只影响保留期，不是磁盘认领凭据。
 // 导入源的 mtime 与 SQLite 使用相同的纳秒单位，保留期不因切换存储而缩短。
 pub(crate) fn updated_at(db: &Connection, id: i64, dir: &File) -> io::Result<Option<SystemTime>> {
-    let sql = "SELECT updated_ns FROM game_tasks WHERE job_id=?1";
+    let sql = "SELECT updated_ns FROM download_tasks WHERE job_id=?1 AND kind='game'";
     let time = db.query_row(sql, [id], |row| row.get::<_, i64>(0)).optional().map_err(io::Error::other)?;
     if let Some(nanos) = time {
         let nanos = u64::try_from(nanos).map_err(io::Error::other)?;
@@ -149,9 +149,9 @@ pub(crate) fn save(db: &Connection, (id, dir): (i64, &File), record: &impl Seria
     }
     // 不允许后来取得同号目录的一方覆盖前代；同一任务仍可正常推进阶段。
     // 保持旧印记及隔离待办，阶段更新不可取消未完成的迁移清理。
-    let sql = "INSERT INTO game_tasks(job_id,record,updated_ns) VALUES(?1,?2,?3)
+    let sql = "INSERT INTO download_tasks(job_id,kind,record,updated_ns) VALUES(?1,'game',?2,?3)
         ON CONFLICT(job_id) DO UPDATE SET record=excluded.record,updated_ns=excluded.updated_ns
-        WHERE json_extract(game_tasks.record,'$.directory')=json_extract(excluded.record,'$.directory')";
+        WHERE download_tasks.kind='game' AND json_extract(download_tasks.record,'$.directory')=json_extract(excluded.record,'$.directory')";
     let changed = db.execute(sql, params![id, text, nanos(SystemTime::now())?]).map_err(io::Error::other)?;
     if changed != 1 {
         return Err(invalid());
@@ -226,7 +226,7 @@ fn nanos(time: SystemTime) -> io::Result<i64> {
 
 fn stored(db: &Connection, id: i64) -> io::Result<Option<(String, Option<String>)>> {
     // 清理完成后仍保留印记，用来区分本地导入和新建父任务。
-    let sql = "SELECT record,legacy_mark FROM game_tasks WHERE job_id=?1";
+    let sql = "SELECT record,legacy_mark FROM download_tasks WHERE job_id=?1 AND kind='game'";
     let result = db.query_row(sql, [id], |row| row.try_into()).optional();
     result.map_err(io::Error::other)
 }

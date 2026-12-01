@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import 'daisyui/components/progress.css'
-import type { ProgressContent } from '@/feedback'
+import type { ProgressContent } from '@/features/feedback/notifications'
 
 const props = defineProps<ProgressContent>()
 const emit = defineEmits<{ resize: [] }>()

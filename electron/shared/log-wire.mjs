@@ -2,6 +2,10 @@ import { isRendererLevel } from './ipc.mjs'
 
 // 限制编码后的帧字节数，而非 JavaScript 字符数。
 export const frameBytes = 64 * 1024
+export const batchLimit = 64
+export const externalBatch = 'externalBatch'
+export const controlEnvelope = (action, args) => ({ v: 2, action, args })
+export const severeLogLevel = level => level === 'ERROR' || level === 'FATAL' || level === 'CRITICAL'
 const uuid = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i
 export const failureCodes = new Set(['INVALID','NOT_FOUND','DENIED','BUSY','NO_SPACE','UNAVAILABLE'])
 
@@ -37,4 +41,17 @@ export function unwrap(response) {
   // 不把本机路径或未知助手的回显透传给页面。
   const code = failureCodes.has(response?.code) ? response.code : 'UNAVAILABLE'
   throw Object.assign(new Error('诊断操作未完成'), { code })
+}
+
+export function externalReceipt(line, count) {
+  const reply = JSON.parse(line)
+  // 只有原生明确拒绝整个请求才能把条数归为未接纳；其它畸形回执不证明未生效。
+  if (reply?.ok === false && reply.code === 'INVALID') return 'invalid event'
+  if (reply?.ok === false && reply.code === 'BUSY') return 'busy'
+  if (reply?.ok === true && reply.value) {
+    const { accepted, dropped, rejected } = reply.value
+    if ([accepted, dropped, rejected].every(value => Number.isSafeInteger(value) && value >= 0)
+      && accepted + dropped + rejected === count) return { accepted, dropped, rejected }
+  }
+  throw new Error('批量日志回执无效')
 }

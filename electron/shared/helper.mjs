@@ -25,5 +25,5 @@ function standaloneHelper(root, host) {
       if (!['ENOENT', 'ENOTDIR', 'EACCES'].includes(error.code)) throw error
     }
   }
-  return 'ssmt4-linux'
+  return 'SSMT4-Linux'
 }

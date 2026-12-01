@@ -13,6 +13,12 @@ pub(in crate::server::metadata) struct Selection {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(in crate::server::metadata) struct Confirmation {
+    report_id: String,
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Choice {
     id: String,
@@ -52,6 +58,11 @@ struct Journal<'a> {
 impl Journal<'_> {
     fn target(&self, selected: &Selected, snapshot: &mut Snapshot) -> io::Result<Option<String>> {
         let row = selected.row;
+        if selected.action == "rebuild" {
+            // 新结构只来自当前程序，不从不兼容库继承 DDL 或伪造迁移历史。
+            let digest = objects::store_document(&self.tx, self.objects, &business_db::schema_value())?;
+            return Ok(Some(digest));
+        }
         // 可信目标已入库，不需要再次解析或重新编码原件。
         if selected.action == "restore" && row.source == "trusted" {
             return Ok(row.trusted.clone());
@@ -93,6 +104,28 @@ pub(in crate::server::metadata) fn select(store: &mut Store, mut report: Report,
     // 业务源的读取已在取得对象锁之前完成，避免索引事务反向等待业务锁。
     let layout = Source::layout(&report);
     let selected = req.resolve(&report.rows)?;
+    persist(store, (&mut report.snapshot, selected), (layout, None))
+}
+
+pub(in crate::server::metadata) fn rebuild(store: &mut Store, mut report: Report, req: Confirmation) -> io::Result<()> {
+    if req.report_id != report.id {
+        return Err(stale());
+    }
+    let preview = report.rebuild.as_ref().ok_or_else(|| invalid("此数据库不需要重建"))?;
+    if let Some(reason) = &preview.blocker {
+        return Err(invalid(reason));
+    }
+    // 调用者只能确认整份预览；不能用普通逐项计划构造一份少了未结任务的选择。
+    let layout = Source::layout(&report);
+    let selected = preview.choices(&report.rows).map(|(row, action)| Selected { row, action }).collect();
+    persist(store, (&mut report.snapshot, selected), (layout, Some(&preview.fingerprint)))
+}
+
+fn persist(
+    store: &mut Store,
+    (snapshot, selected): (&mut Snapshot, Vec<Selected<'_>>),
+    (layout, rebuild): (Option<Source>, Option<&str>),
+) -> io::Result<()> {
     store.with_objects(|s| {
         // 在同一事务内钉住候选对象与计划；失败后没有部分生效的选择。
         let tx = s.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
@@ -100,7 +133,8 @@ pub(in crate::server::metadata) fn select(store: &mut Store, mut report: Report,
             return Err(invalid("已有待办，请先取消或完成"));
         }
         let journal = Journal { tx, objects: &s.objects };
-        selected.iter().enumerate().try_for_each(|entry| journal.append(entry, &mut report.snapshot))?;
+        selected.iter().enumerate().try_for_each(|entry| journal.append(entry, snapshot))?;
+        save(&journal.tx, "rebuildPreview", rebuild)?;
         save(&journal.tx, "planLayout", layout)?;
         save(&journal.tx, "publishing", false)?;
         let committed = journal.tx.commit();

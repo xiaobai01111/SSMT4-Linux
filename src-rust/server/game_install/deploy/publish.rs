@@ -3,7 +3,7 @@
 use super::{
     CANDIDATE, Deployment, conflict, disk,
     journal::{Journal, Step},
-    receipt,
+    product, receipt,
 };
 use crate::server::{
     download::hash_span,
@@ -34,9 +34,13 @@ impl Deployment<'_> {
     fn settle(&self, j: &Journal) -> io::Result<()> {
         self.attached()?;
         let root = self.final_dir(j)?;
-        let (game, _) = self.pair(&root, j)?;
-        self.entry(&game)?;
-        receipt::check(self, &root, j)?;
+        let (game, prefix) = self.pair(&root, j)?;
+        if let Some((path, stamp)) = j.prefix_product(self.plan)? {
+            product::check_prefix(&prefix, path, stamp)?;
+        } else {
+            self.entry(&game)?;
+        }
+        let entry = receipt::check(self, &root, j)?;
         // 旧部署可从原根索引重放；新部署保留暂存源直到回收凭据已准备完。
         let source = j.index_source((&self.task, &root))?;
         let integrity = source.as_ref().map(|(file, sha)| (file, *sha));
@@ -46,7 +50,11 @@ impl Deployment<'_> {
         retirement.map_err(|e| io::Error::new(e.kind(), format!("保存已发布任务的回收凭据：{e}")))?;
         // 磁盘收据和父目录都已同步，库层在同一个事务里安装登记及成功历史。
         let body = crate::server::game_install::uninstall::body_id(&root, &game)?;
-        registry::complete(self.id, self.plan, registry::Binding { plan_sha: self.sha, integrity: integrity.map(|(_, sha)| sha), body })
+        registry::complete(
+            self.id,
+            self.plan,
+            registry::Binding { plan_sha: self.sha, integrity: integrity.map(|(_, sha)| sha), body, entry: &entry },
+        )
     }
 
     pub(crate) fn publish(&self) -> io::Result<()> {
@@ -119,10 +127,10 @@ impl Deployment<'_> {
             return Err(conflict("本次向导未正常退出，未登记"));
         }
         let root = self.final_dir(&j)?;
-        let (game, _) = self.pair(&root, &j)?;
+        let (game, prefix) = self.pair(&root, &j)?;
         // 新向导凭监督助手写入的完整基线；
         // 旧宿主留下的退出回执只能按原入口验收结算。
-        if !j.product_unchanged(&game)? {
+        if !j.product_unchanged(self.plan, (&game, &prefix))? {
             self.verify_product(&game)?;
         }
         // Wine 的容器可能合法包含指向外部的盘符链接；

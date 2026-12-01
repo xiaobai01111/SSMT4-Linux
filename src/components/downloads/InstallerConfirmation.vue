@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics'
+import { handledFailure } from '@/diagnostics/operations'
 import 'daisyui/components/modal.css'
 import 'daisyui/components/select.css'
-import { replyValue, type InstallerDetails } from '@/desktop'
-import { downloadErrorKey, downloadFailureText } from '@/downloadNotices'
-import { useVersionJobsStore } from '@/stores/versionJobs'
+import { replyValue, type InstallerDetails } from '@/desktop/bridge'
+import { downloadErrorKey, downloadFailureText } from '@/features/downloads/notices'
+import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
 
 const props = defineProps<{ jobId: string }>()
 const emit = defineEmits<{ closed: [] }>()
@@ -59,7 +59,14 @@ onMounted(() => { dialog.value?.showModal(); void load() })
       <p id="installer-risk">{{ t('download.installer.risk') }}</p>
       <template v-if="details">
         <dl><template v-for="[field, label] in locations" :key="field"><dt>{{ t(label) }}</dt><dd><bdi>{{ details[field] }}</bdi></dd></template></dl>
-        <section class="destination"><strong>{{ t('download.installer.destination') }}</strong><code dir="ltr">{{ details.windowsDir }}</code></section>
+        <section class="destination">
+          <template v-if="details.windowsPrefixEntry">
+            <strong>{{ t('download.installer.destinationPrefix') }}</strong>
+            <code dir="ltr">{{ details.windowsPrefixEntry }}</code>
+          </template>
+          <strong>{{ t(details.windowsPrefixEntry ? 'download.installer.destinationAlternative' : 'download.installer.destination') }}</strong>
+          <code dir="ltr">{{ details.windowsDir }}</code>
+        </section>
         <label>{{ t('download.installer.localProton') }}
           <select v-model="runtime" class="select" :disabled="!!details.unavailable || !details.runtimes.length">
             <option value="" disabled>{{ t('download.installer.selectRuntime') }}</option>

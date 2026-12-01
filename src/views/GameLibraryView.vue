@@ -3,7 +3,7 @@ import 'daisyui/components/badge.css'
 import 'daisyui/components/button.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import GameLibraryCard from '@/components/games/GameLibraryCard.vue'
-import { gameCoverSources } from '@/game-settings/info'
+import { gameCoverSources } from '@/features/games/info'
 
 const { available, loaded, games, pinned, current, busy, failure, refresh, change } = useHomeGames()
 const saved = useSavedGameInfo(games)

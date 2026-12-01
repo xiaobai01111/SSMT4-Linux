@@ -33,7 +33,7 @@ fn main() -> io::Result<()> {
 
 /// multilib 和 Vulkan 开发头文件只用于构建可选探针，运行时不依赖编译器。
 fn build_vulkan_probe(out: &Path) {
-    const SOURCE: &str = "src-rust/vulkan_probe.c";
+    const SOURCE: &str = "src-rust/server/system/vulkan/probe.c";
     println!("cargo:rerun-if-changed={SOURCE}");
     println!("cargo:rustc-check-cfg=cfg(bundled_vulkan_probe)");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {

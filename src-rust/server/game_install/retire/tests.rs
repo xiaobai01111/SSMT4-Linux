@@ -71,7 +71,7 @@ fn publishing_requires_both_archives_and_exact_success_history() -> io::Result<(
     let digest = "ab".repeat(32);
     let record = serde_json::json!({"id":7,"directory":id,"plan_sha256":digest,"phase":"publishing",
         "settled":false,"total":4,"folder":"original","game_id":"game","transfer_count":1,"first_transfer":8});
-    set(db, "INSERT INTO game_tasks(job_id,record,updated_ns) VALUES(7,?1,0)", [record.to_string()])?;
+    set(db, "INSERT INTO download_tasks(job_id,kind,record,updated_ns) VALUES(7,'game',?1,0)", [record.to_string()])?;
     set(db, "INSERT INTO game_installed_metadata(job_id,plan_sha256,plan_bytes) VALUES(7,?1,x'00')", [&digest])?;
     assert!(scope(db, 7, &task).is_err());
     // 两类长期数据必须同时匹配；只有完成历史、只有计划，均不授权删除。

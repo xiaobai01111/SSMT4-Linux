@@ -1,5 +1,5 @@
 import { vi } from 'vitest'
-import type { CacheBridge, CacheCleanupStatus, CacheItem, CachePolicy, CacheStatus, CacheSummary } from '@/cacheManagement'
+import type { CacheBridge, CacheCleanupStatus, CacheItem, CachePolicy, CacheStatus, CacheSummary } from '@/features/storage/cache'
 
 export const scanId = 'a-2-1', cleanId = 'a-2-2', rescanId = 'a-2-3'
 // 扫描、清理和重扫分别由宿主签发编号；界面不应将它们互相替代。

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import AppearanceRow from '@/components/settings/shared/AppearanceRow.vue'
-import { appearanceRanges, type RangeKey } from '@/preferences'
+import { appearanceRanges, type RangeKey } from '@/desktop/preferences'
 import { usePreferencesStore } from '@/stores/preferences'
 
 const props = defineProps<{ setting: RangeKey, label: string, description: string, unit: '%' | 'px' }>()

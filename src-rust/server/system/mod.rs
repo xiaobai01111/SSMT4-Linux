@@ -10,7 +10,6 @@ mod gpu;
 mod report;
 mod steamos;
 mod vulkan;
-mod vulkan_abi;
 pub use report::ui_system_info;
 
 use std::{

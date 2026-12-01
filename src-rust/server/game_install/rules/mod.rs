@@ -75,18 +75,17 @@ impl Applied {
         self.saved.check(game, true)
     }
 
-    // 回执持久化在任务根，资源更新不会替换玩家已经接受的启动程序。
-    fn launcher(self, game: &File) -> io::Result<Option<String>> {
+    // 回执持久化在任务根，资源更新不会替换玩家已经接受的启动设置。
+    fn launch(self, game: &File) -> io::Result<(Option<String>, bool)> {
         self.ready()?;
-        let Some(path) = self.saved.launcher else {
-            return Ok(None);
-        };
-        let change = self.saved.files.get(&path);
-        let expected = change.and_then(|c| c.after.as_ref()).ok_or_else(|| invalid("前置回执缺失"))?;
-        if disk::capture(game, &path, None)?.as_ref() != Some(expected) {
-            return Err(invalid(format!("启动前置 {path} 缺失或已改变，请检查游戏设置中的风控处理")));
+        if let Some(path) = &self.saved.launcher {
+            let change = self.saved.files.get(path);
+            let expected = change.and_then(|c| c.after.as_ref()).ok_or_else(|| invalid("前置回执缺失"))?;
+            if disk::capture(game, path, None)?.as_ref() != Some(expected) {
+                return Err(invalid(format!("启动前置 {path} 缺失或已改变，请检查游戏设置中的风控处理")));
+            }
         }
-        Ok(Some(path))
+        Ok((self.saved.launcher, self.saved.steam_deck))
     }
 
     fn preview(&self) -> Value {
@@ -96,7 +95,7 @@ impl Applied {
             Phase::Restoring => "restoring",
         };
         json!({"phase":phase, "revision":self.saved.revision, "paths":self.saved.files.keys().collect::<Vec<_>>(),
-            "launcher":self.saved.launcher, "rules":[], "bytes":"0", "blocked":false})
+            "launcher":self.saved.launcher, "steamDeck":self.saved.steam_deck, "rules":[], "bytes":"0", "blocked":false})
     }
 
     fn ready(&self) -> io::Result<()> {
@@ -122,13 +121,18 @@ impl Applied {
 
 fn selection(row: &Installed) -> io::Result<(String, Vec<Action>)> {
     let source = InstallSource::for_game(&row.game_id)?;
+    let actions = selected_rules(source.rules, row)?;
+    Ok((source.revision, actions))
+}
+
+fn selected_rules(rules: Rules, row: &Installed) -> io::Result<Vec<Action>> {
     // 已装版本、渠道和画质来自成功收据，不采用资源库最新默认项。
     let choice = manifest::Choice { channel: row.channel.clone(), quality: row.quality.clone(), version: row.version.clone() };
-    let actions = source.rules.select(&choice)?;
+    let actions = rules.select(&choice)?;
     if actions.iter().filter_map(Action::launcher).count() > 1 {
         return Err(invalid("同一套规则只能声明一个启动前置"));
     }
-    Ok((source.revision, actions))
+    Ok(actions)
 }
 
 pub(crate) fn preview(game: &str, id: i64) -> io::Result<Value> {
@@ -212,21 +216,20 @@ pub(crate) fn forget(root: &File) -> io::Result<()> {
     Ok(())
 }
 
-/// 已接受的启动链即使来源消失仍生效。
+/// 已接受的启动设置即使来源消失仍生效。
 /// 旧安装保留离线启动能力。
-pub(crate) fn launcher(row: &Installed) -> io::Result<Option<String>> {
+pub(crate) fn launch(row: &Installed, rules: Option<Rules>) -> io::Result<(Option<String>, bool)> {
     let (root, game) = location(row)?;
     if let Some(state) = Applied::load(&root, row)? {
-        return state.launcher(&game);
+        return state.launch(&game);
     }
     // 来源缺失可回到安装时的要求，配置损坏则报告原始错误。
-    let required = match selection(row) {
-        Ok((_, rules)) => rules.iter().find_map(Action::launcher).map(str::to_owned),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => requirement::offline(&root, row)?,
-        Err(e) => return Err(e),
+    let required = match rules {
+        Some(rules) => selected_rules(rules, row)?.into_iter().find_map(|action| action.launcher().map(str::to_owned)),
+        None => requirement::offline(&root, row)?,
     };
     if let Some(path) = required {
         return Err(invalid(format!("请在游戏设置的风控处理中应用启动前置 {path}")));
     }
-    Ok(None)
+    Ok((None, false))
 }

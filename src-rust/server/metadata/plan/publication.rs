@@ -22,7 +22,7 @@ impl Targets {
         let (data, config) = roots()?;
         Ok(Self { data, config })
     }
-    pub fn resume_database(&self, store: &Store, batch: &[Step], report: &Report) -> io::Result<Option<Report>> {
+    pub fn resume_database(&self, store: &Store, batch: &[Step], (report, rebuild): (&Report, bool)) -> io::Result<Option<Report>> {
         let Some(id) = state::<Option<String>>(&store.db, "databaseStage")?.flatten() else {
             return Ok(None);
         };
@@ -32,7 +32,10 @@ impl Targets {
             step.validate(report, Some(&self.data))?;
         }
         // 先补齐登记要求的原始字节，再让暂存数据库成为活动库。
-        business_db::resume_with(&self.config, &id, || self.resume_evidence(batch))?;
+        business_db::resume_with(&self.config, &id, |path| {
+            self.resume_evidence(batch)?;
+            self.verify_candidate(path, batch, rebuild)
+        })?;
         inspect(store).map(Some)
     }
     fn resume_evidence(&self, batch: &[Step]) -> io::Result<()> {
@@ -48,6 +51,9 @@ impl Targets {
         let mut database = false;
         for step in batch {
             step.validate(report, resume.then_some(self.data.as_path()))?;
+            if step.accept {
+                self.verify_import(step)?;
+            }
             // 接受当前数据只改变元数据指针；这里不能对业务源触发写操作。
             if step.accept || step.reached(report) {
                 continue;
@@ -60,13 +66,14 @@ impl Targets {
         }
         Ok(database)
     }
-    pub fn database(&self, store: &mut Store, batch: &[Step], (needed, resume): (bool, bool)) -> io::Result<()> {
+    pub fn database(&self, store: &mut Store, batch: &[Step], (needed, resume, rebuild): (bool, bool, Option<&str>)) -> io::Result<()> {
         let staged = if needed {
-            business_db::stage(&self.data, &self.config, |mut snapshot| {
+            business_db::stage((&self.data, &self.config), rebuild.is_some(), |mut snapshot| {
                 // 只重建库内步骤依赖的源；不在写事务里获取浏览器或资源文件的锁。
                 layout::capture(&self.data, &self.config, &mut snapshot)?;
                 let fresh = scan::build(store, snapshot)?;
-                selected_database(batch, &fresh, resume.then_some(self.data.as_path()))
+                check_rebuild(&fresh, rebuild)?;
+                selected_database(batch, &fresh, (resume.then_some(self.data.as_path()), rebuild.is_some()))
             })?
         } else {
             None
@@ -79,7 +86,31 @@ impl Targets {
         for item in items.iter().filter(|i| installs::is_kind(&i.kind)) {
             installs::publish_evidence(&self.data, item)?;
         }
-        stage.publish()
+        stage.publish(|path| self.verify_candidate(path, batch, rebuild.is_some()))
+    }
+
+    fn verify_candidate(&self, path: &Path, batch: &[Step], rebuilding: bool) -> io::Result<()> {
+        if !rebuilding {
+            return Ok(());
+        }
+        // 原库尚在原位。回读暂存库中真正落盘的业务字段和安装证据，不用写入行数冒充验收。
+        let snapshot = business_db::candidate((&self.data, &self.config), path)?;
+        let rows: std::collections::BTreeMap<_, _> = snapshot.items.iter().map(|i| ((&i.kind, &i.key), &i.value)).collect();
+        for step in batch {
+            self.verify_import(step)?;
+            let actual = rows.get(&(&step.item.kind, &step.item.key)).copied();
+            step.matches_value(actual)
+                .then_some(())
+                .ok_or_else(|| invalid(format!("{} / {} 暂存回读不匹配，未切换数据库", step.item.kind, step.item.key)))?;
+        }
+        Ok(())
+    }
+    fn verify_import(&self, step: &Step) -> io::Result<()> {
+        // 用户接纳和暂存回读都需要原目录仍在线；空目标不是一份可验证的声明。
+        if step.item.kind == directory_imports::KIND && step.target.is_some() {
+            directory_imports::preflight(&self.data, &step.item)?;
+        }
+        Ok(())
     }
     fn file(&self, store: &mut Store, step: &Step) -> io::Result<()> {
         // 早先步骤可能触及同一卷，覆写前重新取得报告和对应见证。
@@ -123,15 +154,17 @@ impl Targets {
     }
 }
 
-fn selected_database<'a>(batch: &'a [Step], report: &Report, resuming: Option<&Path>) -> io::Result<Vec<&'a Item>> {
+fn selected_database<'a>(batch: &'a [Step], report: &Report, (resuming, rebuild): (Option<&Path>, bool)) -> io::Result<Vec<&'a Item>> {
     let mut items = Vec::new();
     for step in batch.iter().filter(|step| business_db::is_kind(&step.item.kind)) {
         // 不能把抢在写锁之前提交的第三态当成新的已确认前态。
         step.validate(report, resuming)?;
-        if !step.accept && !step.reached(report) {
+        if !step.accept && (rebuild || !step.reached(report)) {
             items.push(&step.item);
         }
     }
+    // C: 启动器关联引用已核验的安装收据；调用者的选择顺序不能颠倒发布依赖。
+    items.sort_by_key(|i| i.kind == directory_imports::KIND);
     Ok(items)
 }
 

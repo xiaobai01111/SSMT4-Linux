@@ -1,7 +1,7 @@
 import { IDBFactory } from 'fake-indexeddb'
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import { accessBookmarks } from '@/bookmarks'
+import { accessBookmarks } from '@/features/storage/bookmarks'
 import WebsitesView from '@/views/WebsitesView.vue'
 import { mountSurface } from './support/mount'
 

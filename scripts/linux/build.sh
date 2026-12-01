@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd -- "$(dirname -- "$(realpath -- "$0")")/../.."
+source scripts/linux/time-stage.sh
 # 先指出阻止发布的文件，不等到下载资源和构建 Docker 镜像后才由 Cargo 报错。
 pending=$(find src-rust/databases/dev -mindepth 1 -maxdepth 1 ! \( -name .keep -type f \) -print)
 if [[ -n $pending ]]; then
@@ -30,7 +31,7 @@ bash scripts/linux/payload.sh "$work"
 version=$(< "$work/app/VERSION")
 for format in native appimage flatpak snap; do
     printf '\n=== %s (%s) ===\n' "$format" "$version"
-    bash "scripts/linux/$format.sh" "$work/app" "$output" "$version"
+    time_stage "$format" bash "scripts/linux/$format.sh" "$work/app" "$output" "$version"
 done
 # 先核实本次六个安装包均已生成，再交付；不把缓存、清单或临时文件当作产物。
 packages=(amd64.deb x86_64.rpm x86_64.pkg.tar.zst x86_64.AppImage x86_64.flatpak amd64.snap)

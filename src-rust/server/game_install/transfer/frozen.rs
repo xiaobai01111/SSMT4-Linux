@@ -146,22 +146,27 @@ impl Frozen {
     pub(crate) fn spec(&self, index: usize) -> io::Result<DownloadSpec> {
         let asset = self.asset(index)?;
         let target = self.root.join(self.parent().to_string()).join(MEDIA).join(&asset.path);
-        let (sha256, md5) = match &asset.hash {
-            Hash::Sha256(s) => (Some(decode(s)?), None),
-            Hash::Md5(s) => (None, Some(decode(s)?)),
-        };
-        let small_block = matches!(self.plan.install, Install::Blocks { .. }) && asset.size <= SINGLE_GET_LIMIT;
-        Ok(DownloadSpec {
-            sources: asset.urls.clone(),
-            expected_length: Some(asset.size),
-            target,
-            sha256,
-            md5,
-            chunks: None,
-            connections: small_block.then_some(1),
-            bytes_per_second: None,
-        })
+        asset_spec(asset, target, matches!(self.plan.install, Install::Blocks { .. }))
     }
+}
+
+// 原地更新沿用相同的摘要、长度和小块连接策略，只变更目的地。
+pub(in crate::server::game_install) fn asset_spec(asset: &Asset, target: PathBuf, blocks: bool) -> io::Result<DownloadSpec> {
+    let (sha256, md5) = match &asset.hash {
+        Hash::Sha256(s) => (Some(decode(s)?), None),
+        Hash::Md5(s) => (None, Some(decode(s)?)),
+    };
+    Ok(DownloadSpec {
+        sources: asset.urls.clone(),
+        expected_length: Some(asset.size),
+        target,
+        sha256,
+        md5,
+        launcher_installer: false,
+        chunks: None,
+        connections: (blocks && asset.size <= SINGLE_GET_LIMIT).then_some(1),
+        bytes_per_second: None,
+    })
 }
 
 // 路径已经过正文清单校验，但内核仍须逐层拒绝符号链接、子挂载和不安全目录权限。

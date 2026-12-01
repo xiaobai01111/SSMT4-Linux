@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import type { DownloadJob, ProtonReply } from '@/desktop'
+import type { DownloadJob, ProtonReply } from '@/desktop/bridge'
 import { button, enter, failure, notice, t } from './fixtures'
 import { downloadBridge, family, ge, installed, latest, library, mountVersions, older, protonBridge, summary } from './protonFixtures'
 

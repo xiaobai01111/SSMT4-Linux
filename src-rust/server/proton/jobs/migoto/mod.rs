@@ -2,7 +2,7 @@
 
 mod worker;
 
-use super::{Center, Control, DownloadJob, Store, Subject, bounded, store::history};
+use super::{Center, Control, DownloadJob, Store, Subject, bounded};
 use crate::server::{
     download::{DownloadError, MemberPlan, Phase, TaskSnapshot},
     filesystem::UserDirs,
@@ -63,7 +63,7 @@ impl Center<'_> {
             return self.migoto_snapshot(&job);
         }
         // 接入前已下载的版本没有任务号；首次操作只登记历史，不重新传输。
-        if installed && let Some(row) = history::completed_migoto(store.connection()?, &format!("{source}:{version}"))? {
+        if installed && let Some(row) = store.completed_download("migoto", &format!("{source}:{version}"))? {
             return Ok(row);
         }
         let root = store.root.clone();
@@ -188,7 +188,7 @@ impl Center<'_> {
             row.received = row.total.unwrap_or(row.received);
         }
         // 回执先提交；清理中断后只重放退役，不再次下载或发布。
-        history::insert_migoto(store, (&row, &key(job)), || self.retire_migoto(job))?;
+        store.settle_download(&row, || self.retire_migoto(job))?;
         Ok(row)
     }
 

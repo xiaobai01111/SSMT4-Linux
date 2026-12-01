@@ -3,6 +3,7 @@
 
 use super::installed_metadata::recovery;
 use super::manifest::Plan;
+use super::prefix_launcher::PrefixLauncher;
 use crate::server::{
     database::{self, Database, DatabaseResult},
     filesystem::UserDirs,
@@ -25,7 +26,8 @@ pub(crate) fn database_floor(db: &Connection) -> io::Result<i64> {
     let sql = "SELECT max(ifnull((SELECT max(job_id) FROM install_history),0),
         ifnull((SELECT max(install_job) FROM managed_installations),0),
         ifnull((SELECT max(job_id) FROM game_installations),0),
-        ifnull((SELECT max(job_id) FROM game_tasks),0),
+        ifnull((SELECT max(job_id) FROM game_directory_imports),0),
+        ifnull((SELECT max(job_id) FROM download_tasks),0),
         ifnull((SELECT max(job_id) FROM remote_mod_jobs),0))";
     let floor = db.query_row(sql, [], crate::server::database::first_column);
     floor.map_err(io::Error::other)
@@ -112,6 +114,7 @@ pub(crate) fn terminal(identity: (i64, &str, &str), phase: &str, result: (Option
 // 公开计划、正式清单和物理目录各有自己的证明；
 // 不能用已存在的路径代替任何一项。
 pub(crate) struct Binding<'a> {
+    pub entry: &'a str,
     pub plan_sha: &'a str,
     pub integrity: Option<&'a str>,
     pub body: Option<[u8; 64]>,
@@ -156,6 +159,10 @@ impl Publication<'_> {
     fn register(&self, db: &Connection) -> rusqlite::Result<bool> {
         let plan = self.plan;
         let proof = &self.proof;
+        let launcher = PrefixLauncher::serialize_for_channel(&plan.channel, plan.prefix_launcher.as_ref())
+            .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        // JSON null 表示按验收收据启动；SQL NULL 的旧安装仍可读取资源中的前置设置。
+        let route = if plan.install.prefix_entry().is_some() { Some("null") } else { launcher.as_deref() };
         let args = params![
             plan.game_id,
             self.receipt.id,
@@ -163,15 +170,16 @@ impl Publication<'_> {
             plan.channel,
             plan.quality,
             plan.version,
-            plan.entry,
+            proof.entry,
             proof.plan_sha,
             proof.integrity,
             proof.body.as_ref().map(<[_; 64]>::as_slice),
-            plan.required_launcher
+            plan.required_launcher,
+            route
         ];
         // 已结算但卸载的任务不能用陈旧计划重新登记；存在另一代次时不能覆盖。
-        let insert = "INSERT INTO game_installations(game_id,job_id,folder,channel,quality,version,entry,plan_sha256,integrity_sha256,body_id,required_launcher)
-            SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11 WHERE NOT EXISTS(SELECT 1 FROM install_history WHERE job_id=?2)
+        let insert = "INSERT INTO game_installations(game_id,job_id,folder,channel,quality,version,entry,plan_sha256,integrity_sha256,body_id,required_launcher,prefix_launcher)
+            SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12 WHERE NOT EXISTS(SELECT 1 FROM install_history WHERE job_id=?2)
             ON CONFLICT(game_id) DO NOTHING";
         if db.execute(insert, args)? != 0 {
             return Ok(true);
@@ -181,7 +189,7 @@ impl Publication<'_> {
             "SELECT 1 FROM game_installations WHERE game_id=?1 AND job_id=?2 AND folder=?3
             AND channel=?4 AND quality=?5 AND version=?6 AND entry=?7 AND plan_sha256=?8 AND integrity_sha256 IS ?9
             AND body_id IS ?10 AND required_launcher IS ?11",
-            args,
+            &args[..11],
             |_| Ok(false),
         )
     }

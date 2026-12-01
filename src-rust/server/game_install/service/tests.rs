@@ -101,6 +101,7 @@ fn publish_from_queue(root: &Path, db: &Database, mut slot: Slot) -> io::Result<
         folder: r.folder.clone(),
         revision: r.revision.clone(),
         required_launcher: None,
+        prefix_launcher: None,
         channel: String::new(),
         quality: String::new(),
         version: "1".into(),

@@ -3,15 +3,21 @@
 mod actions;
 mod blocks;
 mod catalog;
+mod import;
 mod journal;
+mod patcher_pak;
 mod paths;
 mod sophon;
 #[cfg(test)]
 mod tests;
 mod validate;
 
+use super::prefix_launcher::PrefixLauncher;
 use crate::server::resource_updater::game::{InstallSource, ReleaseNames};
 pub(crate) use blocks::{ChunkBlock, ChunkFile, SophonComponent};
+pub(crate) use import::{import_entry, validate_import_entry};
+pub(crate) use patcher_pak::Pak;
+pub(super) use patcher_pak::{PakMember, loose_files};
 pub(crate) use paths::{component_key, validate_folder, validate_path};
 use serde::{Deserialize, Serialize};
 use std::{fmt, io};
@@ -84,6 +90,9 @@ pub(crate) enum Install {
         setup: String,
         // 摘要绑定安装器产物入口；下载的安装器自身仍使用资产摘要。
         entry_sha256: String,
+        // C: 默认安装与 G: 自选目录使用同一产物摘要；路径本身只由渠道配置提供。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix_entry: Option<String>,
     },
     Archive {
         format: ArchiveFormat,
@@ -101,12 +110,25 @@ pub(crate) enum Install {
         files: Vec<ChunkFile>,
         unpacked_bytes: u64,
     },
+    PatcherPak {
+        packs: Vec<Pak>,
+        unpacked_bytes: u64,
+    },
 }
 
 impl Install {
+    pub(crate) fn prefix_entry(&self) -> Option<&str> {
+        match self {
+            Self::Installer { prefix_entry, .. } => prefix_entry.as_deref(),
+            _ => None,
+        }
+    }
+
     pub(crate) fn unpacked_bytes(&self) -> Option<u64> {
         match self {
-            Self::Archive { unpacked_bytes, .. } | Self::Blocks { unpacked_bytes, .. } => Some(*unpacked_bytes),
+            Self::Archive { unpacked_bytes, .. } | Self::Blocks { unpacked_bytes, .. } | Self::PatcherPak { unpacked_bytes, .. } => {
+                Some(*unpacked_bytes)
+            }
             _ => None,
         }
     }
@@ -122,6 +144,8 @@ pub(crate) struct Plan {
     // 离线启动使用安装时已知的必需前置；旧冻结计划可缺少此字段。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub required_launcher: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_launcher: Option<PrefixLauncher>,
     pub channel: String,
     pub quality: String,
     pub version: String,
@@ -187,12 +211,14 @@ pub(crate) fn freeze(game_id: &str, key: (&str, &str), revision: &str) -> io::Re
     let (entry, assets, install) = target_media(&source, target)?;
     // 此时所有输入均在内存中，锁不延续到冻结日志写入、联网或安装。
     let required_launcher = std::mem::take(&mut source.rules).required_launcher(&reference.selection)?;
+    let prefix_launcher = source.prefix_launcher(&reference.selection.channel).flatten().cloned();
     let (folder, revision) = source.into_identity();
     let mut plan = Plan {
         game_id: game_id.to_owned(),
         folder,
         revision,
         required_launcher,
+        prefix_launcher,
         channel: reference.selection.channel,
         quality: reference.selection.quality,
         version: reference.selection.version,

@@ -10,9 +10,9 @@ SSMT4_ELECTRON=$root/runtime/electron
 if [ -x "$root/runtime/electron-wrapper" ]; then SSMT4_ELECTRON=$root/runtime/electron-wrapper; fi
 export SSMT4_ELECTRON
 unset SSMT4_DESKTOP_PORT ELECTRON_RUN_AS_NODE
-case ${1-} in
-    '') set -- desktop ;;
-    --version) cat "$root/VERSION"; exit ;;
-    dev) echo '安装包不提供 Nuxt 开发服务' >&2; exit 2 ;;
-esac
+if [ "$#" -eq 0 ]; then set -- desktop; fi
+if [ "$1" = dev ]; then
+    echo '安装包不提供 Nuxt 开发服务' >&2
+    exit 2
+fi
 exec "$root/bin/ssmt4-linux" "$@"

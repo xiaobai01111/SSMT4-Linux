@@ -37,6 +37,8 @@ pub(super) struct Evidence {
     pub setup: String,
     pub source: String,
     pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_entry: Option<String>,
     // 顺序与 Bound::roots 一致，载入回执不反查已经解析过的显示路径。
     roots: [Identity; 4],
     image: Identity,
@@ -170,6 +172,7 @@ impl Evidence {
             setup: setup.into(),
             source,
             digest,
+            prefix_entry: plan.install.prefix_entry().map(str::to_owned),
             roots: bound.roots(dirs)?,
             image: identity(&bound.setup)?,
         };

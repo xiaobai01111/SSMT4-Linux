@@ -94,7 +94,7 @@ impl Logger {
         self.emit(Source::Rust, event)
     }
 
-    /// 渲染器只提交前端告警与错误，宿主决定它们的来源和会话。
+    /// 页面提交操作、警告与错误；来源、会话和生效等级由宿主决定。
     pub fn nuxt(&self, event: Event) -> io::Result<()> {
         self.emit(Source::Nuxt, event)
     }

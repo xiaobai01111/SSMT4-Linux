@@ -21,6 +21,7 @@ enum SourcePolicy {
     Public,
     Game,
     Migoto,
+    Launcher,
 }
 
 #[derive(Clone)]
@@ -73,6 +74,23 @@ impl Client {
         Self { policy: if migoto { SourcePolicy::Migoto } else { SourcePolicy::Game }, ..self.clone() }
     }
 
+    pub(in super::super) fn launcher_installer(&self) -> Self {
+        Self { policy: SourcePolicy::Launcher, ..self.clone() }
+    }
+
+    pub(super) fn open_stream(&self, source: Url, stop: &Stop<'_>) -> Result<(Url, Response<Body>), TransferError> {
+        if !matches!(self.policy, SourcePolicy::Launcher) {
+            return self.open_url(source, None, stop);
+        }
+        let (effective, response) = self.open_url(source.clone(), None, stop)?;
+        if effective != source && matches!(response.status().as_u16(), 401 | 403) {
+            // 临时下载授权可能已经失效；只重取固定入口，不重发已被拒绝的签名地址。
+            drop(response);
+            return self.open_url(source, None, stop);
+        }
+        Ok((effective, response))
+    }
+
     /// 探测可随 URL 跳转；
     /// 附带 If-Range 的请求固定在已确认的最终 URL。
     pub(super) fn open_url(
@@ -121,8 +139,9 @@ impl SourcePolicy {
         match self {
             Self::Public => Ok(()),
             Self::Game => check_game_hop(url),
-            Self::Migoto if url.scheme() == "https" => Ok(()),
+            Self::Migoto | Self::Launcher if url.scheme() == "https" => Ok(()),
             Self::Migoto => Err(TransferError::Redirect("导入器附件仅允许 HTTPS")),
+            Self::Launcher => Err(TransferError::Redirect("启动器安装包仅允许 HTTPS")),
         }
     }
 }

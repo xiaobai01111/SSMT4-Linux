@@ -9,10 +9,10 @@ import 'daisyui/components/modal.css'
 import 'daisyui/components/select.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import RemoteModDescriptionDialog from '@/components/mods/RemoteModDescriptionDialog.vue'
-import { handledFailure } from '@/diagnostics'
-import { showNotification } from '@/feedback'
-import type { GameModSummary, RemoteModDetails, RemoteModItem, RemoteModPage, RemoteModProvider, RemoteModSites } from '@/mods'
-import { formatBytes } from '@/downloadJobs'
+import { handledFailure } from '@/diagnostics/operations'
+import { showNotification } from '@/features/feedback/notifications'
+import type { GameModSummary, RemoteModDetails, RemoteModItem, RemoteModPage, RemoteModProvider, RemoteModSites } from '@/features/mods/model'
+import { formatBytes } from '@/features/downloads/jobs'
 
 const props = defineProps<{
   hasRemoteBridge: boolean

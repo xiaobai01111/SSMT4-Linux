@@ -2,7 +2,7 @@ import { boundLogFields } from '../../src/shared/log-fields.ts'
 import { spawn } from 'node:child_process'
 import { Socket } from 'node:net'
 import { helperPath } from './helper.mjs'
-import { frameBytes, handshake, readReply, unwrap } from './log-wire.mjs'
+import { batchLimit, controlEnvelope, externalBatch, externalReceipt, frameBytes, handshake, readReply, severeLogLevel, unwrap } from './log-wire.mjs'
 
 const maxPending = 256
 // 宿主已做完日志初始化。其套接字等待须短于 Rust 监督进程的退出上限。
@@ -44,8 +44,8 @@ function childWriter(root) {
   }
 }
 
-function writerError(message, captureKind) {
-  return Object.assign(new Error(message), { captureKind })
+function writerError(message, captureKind, delivery = 'notSent') {
+  return Object.assign(new Error(message), { captureKind, delivery })
 }
 
 function withDeadline(task, timeMs, message) {
@@ -87,21 +87,24 @@ function channel(transport, link, timeouts) {
     return readReply(chunks, limit)
   }
 
-  async function transmit(line, control) {
+  async function transmit(line, control, batchCount) {
     ensureConnected()
-    const response = await withDeadline(exchange(line, control ? 1024 * 1024 : 512), timeouts.ack, '等待原生日志回执超时')
+    const reply = withDeadline(exchange(line, control && !batchCount ? 1024 * 1024 : 512),
+      timeouts.ack, '等待原生日志回执超时')
+    const response = await (batchCount ? reply.then(text => externalReceipt(text, batchCount)) : reply)
       .catch(error => {
         abort()
-        // 超时仅用于这次未确认的请求，随后的断线请求不能重复计为超时。
-        throw Object.assign(error, { captureKind: error.captureKind ?? 'writerUnavailable' })
+        // 报错、超时或回执无法校验，都不能证明对端未接收已发出的记录。
+        throw Object.assign(error, { captureKind: error.captureKind ?? 'writerUnavailable', delivery: 'unconfirmed' })
       })
-    if (control) return unwrap(JSON.parse(response))
+    if (control && !batchCount) return unwrap(JSON.parse(response))
+    if (batchCount && typeof response === 'object') return response
     if (response === 'ok') return
     // 有效的失败回执仍保持帧同步，可以继续尝试队列中的下一条记录。
     const failure = eventFailures.get(response)
-    if (failure) throw writerError(...failure)
+    if (failure) throw writerError(...failure, 'confirmed')
     abort()
-    throw writerError('原生日志回执无效', 'writerUnavailable')
+    throw writerError('原生日志回执无效', 'writerUnavailable', 'unconfirmed')
   }
 
   async function waitForEof() {
@@ -111,17 +114,17 @@ function channel(transport, link, timeouts) {
     if (!await closed) throw new Error('原生日志进程异常退出')
   }
 
-  function enqueue(payload, control = false) {
+  function enqueue(payload, control = false, batchCount = 0) {
     if (closing) throw writerError('日志通道不可用', 'writerUnavailable')
     ensureConnected()
     // 低等级日志不能占满最后的席位，控制帧与严重异常仍有机会入队。
     const body = payload.native ?? payload.electron ?? payload.external ?? payload
-    const urgent = control || ['ERROR','FATAL','CRITICAL'].includes(body.level)
+    const urgent = batchCount ? payload.args.events.some(event => severeLogLevel(event?.level)) : control || severeLogLevel(body.level)
     if (queued >= maxPending - (urgent ? 0 : 32)) throw writerError('日志队列已满', 'writerDropped')
     const line = encodeEvent(payload)
     queued += 1
     // 发送方收到属于自己的 ACK；尾 Promise 只跟踪所有已接受请求是否结束。
-    const result = tail.then(() => transmit(line, control)).finally(() => { queued -= 1 })
+    const result = tail.then(() => transmit(line, control, batchCount)).finally(() => { queued -= 1 })
     tail = result.catch(() => {})
     return result
   }
@@ -140,13 +143,24 @@ function channel(transport, link, timeouts) {
     return closing
   }
 
+  function submitCommand(action, args) {
+    const payload = controlEnvelope(action, args)
+    if (action !== externalBatch) return enqueue(payload, true)
+    // 批次保留通用管理封套，但不能借用管理请求的队列保留位。
+    const events = args?.events
+    if (!Array.isArray(events) || !events.length || events.length > batchLimit) {
+      throw writerError('批量日志条数无效', 'writerRejected')
+    }
+    return enqueue(payload, true, events.length)
+  }
+
   return {
     sessionId, close: closeAfterAcks,
     send: item => enqueue(boundLogFields(item)),
     native: item => enqueue({ native: boundLogFields(item) }),
     electron: item => enqueue({ electron: boundLogFields(item) }),
     external: item => enqueue({ external: boundLogFields(item) }),
-    request: (action, args) => enqueue({ v: 2, action, args }, true),
+    request: submitCommand,
   }
 }
 

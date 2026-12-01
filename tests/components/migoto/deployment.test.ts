@@ -1,9 +1,10 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import MigotoSettings from '@/components/settings/MigotoSettings.vue'
-import type { IpcFailure } from '@/desktop'
-import type { MigotoSnapshot } from '@/migoto'
+import MigotoSettings from '@/components/settings/migoto/MigotoSettings.vue'
+import type { IpcFailure } from '@/desktop/bridge'
+import type { MigotoSnapshot } from '@/features/mods/migoto'
 import { mountSurface } from '../support/mount'
+import { importedDirectory, installed, installStatus } from '../games/fixtures'
 import { action, at, core, desktopMigoto, expectFailure, failure, field, gimi, options, setValue, snapshot, srmi, t, taskId, version } from './fixtures'
 
 const library = 'v1.3.0', importer = 'v7.2.1'
@@ -23,7 +24,9 @@ test('仅保存 Bridge 后才能部署所选本地包；失败重试使用相同
   const pending = Promise.withResolvers<MigotoSnapshot | IpcFailure>()
   migoto.save.mockResolvedValueOnce({ ...snapshot, importers: [srmi] }).mockResolvedValueOnce(configured)
   migoto.deploy.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(deployed)
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto } } })
+  const value = installStatus({ gameId: gimi.gameId, installed: { ...installed, jobId: taskId } })
+  const downloads = { gameStatus: vi.fn().mockResolvedValue({ value }) }
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, downloads } } })
   // 发行来源单选按钮使用相同译文，只在部署区按标签查找版本选择框。
   const deployment = await vi.waitFor(() => at(root, '.deploy-panel'))
   const lib = field<HTMLSelectElement>(deployment, 'migoto.download.libraries')
@@ -77,6 +80,34 @@ test('仅保存 Bridge 后才能部署所选本地包；失败重试使用相同
   expect(migoto.deploy).toHaveBeenNthCalledWith(2, gimi.id, packages)
   expect(root.textContent).toContain(t('migoto.deployment.deployed', { task: taskId, library, importer: gimi.name, version: importer }))
   expect(root.querySelector('[role="alert"]')).toBeNull()
+})
+
+test('C: 已登记的启动器仍须先关联有效游戏入口，部署沿用原任务', async () => {
+  const migoto = withLocalPackages(snapshot)
+  const launch = { ...installed, jobId: taskId, entryInPrefix: true } as const
+  const body = { ...importedDirectory, jobId: taskId, associated: true }
+  const value = installStatus({ gameId: gimi.gameId, installed: launch, imported: { ...body, entry: '' } })
+  const downloads = { gameStatus: vi.fn().mockResolvedValue({ value }) }
+  const packages = { library, importer }
+  migoto.deploy.mockResolvedValue({ ...snapshot, importers: [{ ...gimi, deployment: packages }, srmi] })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, downloads } } })
+  const panel = await vi.waitFor(() => at(root, '.deploy-panel'))
+  const lib = field<HTMLSelectElement>(panel, 'migoto.download.libraries')
+  const imp = field<HTMLSelectElement>(panel, 'migoto.download.package', { importer: gimi.name })
+  const deploy = action(panel, 'migoto.deployment.deploy')
+  await vi.waitFor(() => expect(lib.disabled || imp.disabled).toBe(false))
+  await setValue(lib, library, 'change')
+  await setValue(imp, importer, 'change')
+  expect(panel.textContent).toContain(t('game.launch.publisherBodyRequired'))
+  expect(deploy.disabled).toBe(true)
+  deploy.click()
+  expect(migoto.deploy).not.toHaveBeenCalled()
+
+  downloads.gameStatus.mockResolvedValue({ value: { ...value, imported: body } })
+  window.dispatchEvent(new Event('focus'))
+  await vi.waitFor(() => expect(deploy.disabled).toBe(false))
+  deploy.click()
+  await vi.waitFor(() => expect(panel.textContent).toContain(t('migoto.deployment.deployed', { task: taskId, library, importer: gimi.name, version: importer })))
 })
 
 test('取消旧版部署以宿主回执为准，不会移除已下载的资源包', async () => {

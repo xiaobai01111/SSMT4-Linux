@@ -1,17 +1,17 @@
 <script setup lang="ts">
-import { handledFailure, pollRecovered } from '@/diagnostics'
+import { handledFailure, pollRecovered } from '@/diagnostics/operations'
 import 'daisyui/components/button.css'
 import 'daisyui/components/input.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import BookmarkEditor from '@/components/websites/BookmarkEditor.vue'
 import ContentBackdrop from '@/components/layout/ContentBackdrop.vue'
 import WebLinkCard from '@/components/websites/WebLinkCard.vue'
-import { accessBookmarks, type Bookmark } from '@/bookmarks'
+import { accessBookmarks, type Bookmark } from '@/features/storage/bookmarks'
 
 const t = useUiText()
 const catalog = computed(() => [
   { title: 'websites.catalog.projects', sites: [
-    { name: 'SSMT4 Linux', detail: t('websites.catalog.sourceDetail'), url: 'https://github.com/xiaobai01111/SSMT4-Linux', icon: 'home' },
+    { name: 'SSMT4-Linux', detail: t('websites.catalog.sourceDetail'), url: 'https://github.com/xiaobai01111/SSMT4-Linux', icon: 'home' },
     { name: t('websites.catalog.releases'), detail: t('websites.catalog.releasesDetail'), url: 'https://github.com/xiaobai01111/SSMT4-Linux/releases', icon: 'download' },
     { name: t('websites.catalog.resourceRepo'), detail: t('websites.catalog.resourceRepoDetail'), url: 'https://github.com/xiaobai01111/SSMT4-Linux-resource', icon: 'folder' },
   ] },

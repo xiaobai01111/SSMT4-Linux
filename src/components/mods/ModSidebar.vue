@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import 'daisyui/components/badge.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import type { GameModSummary, ModSection } from '@/mods'
+import type { GameModSummary, ModSection } from '@/features/mods/model'
 
 const props = defineProps<{
   activeSection: ModSection

@@ -4,9 +4,9 @@ import 'daisyui/components/button.css'
 import 'daisyui/components/loading.css'
 import 'daisyui/components/modal.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import { handledFailure } from '@/diagnostics'
-import { showNotification } from '@/feedback'
-import type { RemoteModImage, RemoteModItem, RemoteModProvider } from '@/mods'
+import { handledFailure } from '@/diagnostics/operations'
+import { showNotification } from '@/features/feedback/notifications'
+import type { RemoteModImage, RemoteModItem, RemoteModProvider } from '@/features/mods/model'
 import { webAddress } from '@/shared/web-address'
 
 // 每次打开独立保存失败来源，目录缩略图和下一次查看不受影响。

@@ -216,48 +216,51 @@ fn ordered_shutdown_preserves_running_intent_and_releases_the_store() -> TestRes
 // 三类真实组件安装分别停在解包和发布边界验证盘点，最后复验自动回收。
 #[test]
 fn cache_inventory_protects_components_through_publication() -> TestResult {
-    cache_fixture("cache_component_scan.py")
+    cache_fixture("cache.component_scan")
 }
 
 // 两次快照之间修改临时文件和链接，验证统计、续页和权限隔离。
 #[test]
 fn cache_inventory_counts_allocated_space_and_stable_pages() -> TestResult {
-    cache_fixture("cache_space_scan.py")
+    cache_fixture("cache.space_scan")
 }
 
 // 安全清理要在身份变化时跳过替代物，同时删除同批次未改变的已释放文件。
 #[test]
 fn cache_safe_cleanup_retains_same_name_replacement_and_refreshes() -> TestResult {
-    cache_fixture("cache_safe_clean.py")
+    cache_fixture("cache.safe_clean")
 }
 
 // 真实宿主执行手动预览和确认，过期选择与换入的同名候选须分别受保护。
 #[test]
 fn cache_manual_preview_confirms_only_the_selected_released_files() -> TestResult {
-    cache_fixture("cache_manual_clean.py")
+    cache_fixture("cache.manual_clean")
 }
 
 // 两个独立的游戏父任务生成可释放分卷并触发宿主后台清理，比较开关两侧。
 #[test]
 fn cache_auto_cleanup_follows_real_game_settlement_and_policy() -> TestResult {
-    cache_fixture("cache_auto_clean.py")
+    cache_fixture("cache.auto_clean")
 }
 
 // 两个启动开关、业务锁和迁移屏障都经过生产宿主，随后才允许启动清理。
 #[test]
 fn cache_startup_cleanup_waits_for_locks_and_stable_storage() -> TestResult {
-    cache_fixture("cache_startup_clean.py")
+    cache_fixture("cache.startup_clean")
 }
 
 // 在真实解绑前终止宿主，以跨进程身份和日志核对安全恢复及重复执行。
 #[test]
 fn cache_cleanup_reopens_interrupted_quarantine_safely() -> TestResult {
-    cache_fixture("cache_cleanup_restart.py")
+    cache_fixture("cache.cleanup_restart")
 }
 
 fn cache_fixture(name: &str) -> TestResult {
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src-rust/tests/fixtures").join(name);
-    let status = Command::new("python3").arg("-B").arg(script).arg(env!("CARGO_BIN_EXE_ssmt4-linux")).status()?;
+    let status = Command::new("python3")
+        .arg("-B")
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src-rust/tests/fixtures"))
+        .args([name, env!("CARGO_BIN_EXE_ssmt4-linux")])
+        .status()?;
     assert!(status.success(), "缓存场景 {name} 失败：{status}");
     Ok(())
 }

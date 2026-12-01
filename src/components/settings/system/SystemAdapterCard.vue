@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import type { AdapterInfo } from '@/desktop'
+import type { AdapterInfo } from '@/desktop/bridge'
 
 const { gpu } = defineProps<{ gpu: AdapterInfo }>()
 const t = useUiText()

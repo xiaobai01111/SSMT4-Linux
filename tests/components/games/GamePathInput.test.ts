@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import { h, nextTick, ref } from 'vue'
 import GamePathInput from '../../../src/components/games/GamePathInput.vue'
-import type { GamePathKind, GamePathReply } from '../../../src/desktop'
+import type { GamePathKind, GamePathReply } from '../../../src/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, enter, notice, t } from './fixtures'
 

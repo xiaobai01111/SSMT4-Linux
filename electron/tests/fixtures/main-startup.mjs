@@ -34,11 +34,24 @@ async function nativeHelper(root, hello) {
   // 启动前存储探测和页面内重读由同一个私有宿主完成，不借用本机数据。
   const storageReply = JSON.stringify(storage), preferencesReply = JSON.stringify(prefs)
   // 原生夹具故意携带私有字段，用来验证主进程不会把恢复载荷直接给页面。
+  // 重启后才会有发布回执；受限窗口的待办不能用同一时间戳表示。
+  // 夹具模拟字段过滤，不承担原生阻断条件或 SQLite 发布的验证。
   const metadata = JSON.stringify({
     reportId: 'a'.repeat(64), directory: join(root, 'Metadata'), startedAt: 1, closedAt: null,
     interrupted: false, mode: hello.mode, pending,
     items: [{ id: 'c'.repeat(64), kind: 'config', key: 'global', state: 'changed', fields: ['language'],
       actions: ['restore', 'accept'], generation: 2, payload: { private: 42 } }],
+    rebuiltAt: hello.mode === 'normal' ? 1712345000456 : null,
+    ...(hello.mode === 'recovery' ? { rebuild: {
+      blocker: null,
+      items: [
+        { kind: 'game_launch_profiles', key: 'demo', status: 'trusted', needsConfiguration: ['arguments'], payload: { private: 42 } },
+        { kind: 'game_directory_imports', key: 'demo', status: 'original', needsConfiguration: [], path: '/private/original' },
+        { kind: 'database', key: '*', status: 'unavailable', needsConfiguration: [], sql: 'private' },
+        { kind: 'download-history', key: 'archive', status: 'archive', needsConfiguration: [] },
+      ],
+      payload: 'private',
+    } } : {}),
   })
   const history = JSON.stringify({ rows: [{ kind: 'history', key: 'job', jobId: '9007199254740993',
     status: 'finished', hidden: true, payload: 'private' }], nextCursor: null })
@@ -63,10 +76,14 @@ case "$1" in
     case "$2" in
       browser-observe) cat >/dev/null; printf '%s\\n' '{"mode":"normal"}' ;;
       history) printf '%s\\n' '${history}' ;;
-      plan)
+      plan|rebuild)
         cat > "$SSMT4_TEST_PLAN"
         if grep -q '"reportId":"bbbb' "$SSMT4_TEST_PLAN"; then
           printf '{"kind":"businessError","errorCode":"METADATA_REPORT_STALE","operationId":"%s"}\\n' "$SSMT4_OPERATION_ID" >&2
+          exit 1
+        fi
+        if grep -q '"reportId":"dddd' "$SSMT4_TEST_PLAN"; then
+          printf '{"kind":"businessError","errorCode":"METADATA_OPERATION_FAILED"}\\n' >&2
           exit 1
         fi
         printf '%s\\n' '${metadata}' ;;

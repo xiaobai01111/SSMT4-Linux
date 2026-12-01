@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import type { SystemDependencies } from '@/desktop'
+import type { SystemDependencies } from '@/desktop/bridge'
 import SettingsView from '@/views/SettingsView.vue'
 import { mountSurface } from '../support/mount'
 import { button, t } from './fixtures'

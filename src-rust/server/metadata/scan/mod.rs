@@ -4,11 +4,11 @@ mod baseline;
 mod fields;
 mod source;
 
-pub(super) use baseline::{import_blobs, initial_kind, seed};
+pub(super) use baseline::{adopt_imports, import_blobs, initial_kind, seed};
 pub(super) use fields::{changed_fields, equivalent, roles};
 pub(super) use source::{blocked, capture_with_browser, covers};
 
-use super::{Snapshot, comparison, fixed::Store, history, objects, package_issue, sql};
+use super::{Snapshot, comparison, fixed::Store, history, objects, package_issue, rebuild, sql};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::io;
@@ -44,13 +44,16 @@ pub(super) struct Report {
     pub id: String,
     pub rows: Vec<Row>,
     pub snapshot: Snapshot,
+    pub rebuild: Option<rebuild::Preview>,
 }
 impl Row {
     fn blocks_start(&self) -> bool {
         // 没有可信头的历史读错不必阻止原生启动，但关闭仍不能标为干净一致。
         let advisory = matches!(self.kind.as_str(), "credential" | "runtime" | "session") || self.source == "backup";
-        let untracked_history = history::is_kind(&self.kind) && self.generation == 0 && self.state == "unavailable";
-        !advisory && !untracked_history && !matches!(self.state.as_str(), "consistent" | "runtime-pending")
+        let unverified = self.generation == 0
+            && self.state == "unavailable"
+            && (history::is_kind(&self.kind) || self.kind == super::directory_imports::KIND);
+        !advisory && !unverified && !matches!(self.state.as_str(), "consistent" | "runtime-pending")
     }
 }
 
@@ -83,8 +86,9 @@ pub(super) fn build(store: &Store, mut s: Snapshot) -> io::Result<Report> {
     let rows = comparison::rows(store, &s)?;
     // 报告 ID 绑定两个世代和见证；未选项目变化也会使整份旧报告过期。
     let version = rows.iter().map(|r| (&r.id, &r.state, &r.actual, &r.trusted, &r.witness, &r.reason, r.generation)).collect::<Vec<_>>();
-    let id = objects::digest(&serde_json::to_vec(&version)?);
-    Ok(Report { id, rows, snapshot: s })
+    let rebuild = rebuild::preview(store, &s, &rows)?;
+    let id = objects::digest(&serde_json::to_vec(&(version, rebuild.as_ref().map(|r| &r.fingerprint)))?);
+    Ok(Report { id, rows, snapshot: s, rebuild })
 }
 // 来源参与稳定 ID，因此同一键的 `.bak` 和可信头可以独立选择。
 pub(super) fn id(k: &str, key: &str, source: &str) -> String {

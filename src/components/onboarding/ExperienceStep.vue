@@ -4,9 +4,9 @@ import 'daisyui/components/button.css'
 import 'daisyui/components/select.css'
 import 'daisyui/components/toggle.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import { handledFailure } from '@/diagnostics'
+import { handledFailure } from '@/diagnostics/operations'
 import { usePreferencesStore, type Theme } from '@/stores/preferences'
-import type { LogStoragePolicy } from '@/shared/log-storage'
+import type { LogStoragePolicy } from '@/shared/diagnostics/log-storage'
 
 const t = useUiText()
 const preferences = usePreferencesStore()

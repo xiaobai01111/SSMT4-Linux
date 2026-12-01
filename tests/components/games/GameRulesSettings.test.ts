@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import { h, nextTick, ref } from 'vue'
-import GameRulesSettings from '../../../src/components/games/GameRulesSettings.vue'
-import type { GameMaintenance, GameRulesPreview, ProtonReply } from '../../../src/desktop'
+import GameRulesSettings from '../../../src/components/games/install/GameRulesSettings.vue'
+import type { GameMaintenance, GameRulesPreview, ProtonReply } from '../../../src/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, installed, installStatus, notice, t } from './fixtures'
 
@@ -9,7 +9,9 @@ import { button, installed, installStatus, notice, t } from './fixtures'
 const ready: GameRulesPreview = {
   phase: 'ready', revision: 'signed-r7', blocked: false, bytes: '320', launcher: 'atlas.exe', paths: ['mods/config.ini'],
   rules: [{ action: 'disable', path: 'old.dll' },
-    { action: 'set_field', path: 'config.json', key_path: ['video', 'quality'], from: 'high', to: 'medium' }],
+    { action: 'set_field', path: 'config.json', key_path: ['video', 'quality'], from: 'high', to: 'medium' },
+    { action: 'set_field', path: 'KRSDKConfig.json', key_path: ['KR_ChannelId'], to: '205' },
+    { action: 'steam_deck' }],
 }
 
 function mountRules(downloads: Record<string, unknown>) {
@@ -41,6 +43,8 @@ test('规则预览显示文件变更，应用和还原发送与登记绑定的�
   await vi.waitFor(() => expect(root.textContent).toContain('old.dll.disable'))
   expect(previewRules).toHaveBeenCalledExactlyOnceWith('atlas', installed.jobId)
   expect(root.textContent).toContain('video.quality "high" → "medium"')
+  expect(root.textContent).toContain('KR_ChannelId → "205"')
+  expect(root.textContent).toContain('STEAMDECK=1 · SteamOS=1')
   expect(root.textContent).toContain('mods/config.ini')
   expect(root.textContent).toContain('atlas.exe')
   expect(root.textContent).toContain('320')

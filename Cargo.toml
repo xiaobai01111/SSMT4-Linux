@@ -85,15 +85,15 @@ semver = "1"
 
 [[test]]
 name = "storage_locations"
-path = "src-rust/tests/storage_locations.rs"
+path = "src-rust/tests/storage_locations/mod.rs"
 
 [[test]]
 name = "proton"
-path = "src-rust/tests/proton.rs"
+path = "src-rust/tests/proton/mod.rs"
 
 [[test]]
 name = "resource_updater"
-path = "src-rust/tests/resource_updater.rs"
+path = "src-rust/tests/resource_updater/mod.rs"
 
 [[test]]
 name = "game_install"

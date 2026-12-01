@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import SystemInfoSettings from '@/components/settings/system/SystemInfoSettings.vue'
-import type { AdapterInfo, SystemInfo } from '@/desktop'
+import type { AdapterInfo, SystemInfo } from '@/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, failure, notice, t } from './fixtures'
 

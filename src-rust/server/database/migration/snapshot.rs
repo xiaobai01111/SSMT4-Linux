@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension};
 pub(super) type Schema = Vec<(String, String, String, String)>;
 
 // 对照发布对象的真实定义：约束、索引和触发器漂移不能靠版本号识别。
-fn schema(db: &Connection) -> DatabaseResult<Schema> {
+pub(super) fn schema(db: &Connection) -> DatabaseResult<Schema> {
     let mut statement = db.prepare(
         "SELECT type,name,tbl_name,sql FROM main.sqlite_schema
          WHERE name NOT GLOB 'sqlite_*'

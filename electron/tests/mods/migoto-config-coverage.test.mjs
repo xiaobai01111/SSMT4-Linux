@@ -1,0 +1,49 @@
+import assert from 'node:assert/strict'
+import { readFile } from 'node:fs/promises'
+import { test } from 'node:test'
+import { failed, game, migotoWindow } from '../fixtures/coverage-migoto.mjs'
+
+test('配置读取、库版本选择和部署使用独立助手动作', async t => {
+  const { root, request, events } = await migotoWindow(t)
+  assert.deepEqual(await request('read'), { enabled: false })
+  // 轮询不落日常日志，保存或部署才产生完成记录。
+  for (const action of ['local', 'releases']) {
+    const value = { source: game }
+    assert.deepEqual(await request(action, value), { action, value })
+  }
+  assert.deepEqual(events, [])
+  const value = { enabled: true }, packages = { library: '1.2.0', importer: '2.3.0' }
+  const snapshot = { importer: game, packages }
+  assert.deepEqual(await request('save', value), { action: 'save', value })
+  // 部署使用当前 Electron Node 校验文件，而非 PATH 上名称相同的执行器。
+  assert.deepEqual(await request('deploy', snapshot), { runtime: process.execPath, directory: root, snapshot })
+  assert.deepEqual(await request('undeploy', { importer: game }), { action: 'undeploy', value: { importer: game } })
+  assert.deepEqual(events.map(entry => [entry.event, entry.level]), [['save', 'INFO'], ['deploy', 'INFO'], ['undeploy', 'INFO']])
+})
+
+test('越权、额外字段与 UTF-8 超限草稿不会执行助手', async t => {
+  const { request, event, contents, handlers, binary } = await migotoWindow(t)
+  // 对象字符预算与序列化字节预算不同；中文草稿能触发第二重限制。
+  assert.deepEqual(await request('save', { note: '界'.repeat(22000) }), { error: '3DMigoto 配置超过 64 KiB。' })
+  const requests = [['read', {}], ['rebuild', {}], ['save', []], ['save', {}, {}], ['local', { source: '../outside' }],
+    ['releases', { source: game, refresh: true }], ['deploy', { importer: game, packages: { library: '', importer: 'v1' } }],
+    ['deploy', { importer: game, packages: ['one', 'two'] }], ['undeploy', { importer: 'http://example.org' }],
+    ['undeploy', { importer: game, path: '/tmp/extra' }]]
+  for (const args of requests) assert.deepEqual(await request(...args), failed)
+  const handle = handlers.get('ssmt4:migoto')
+  assert.deepEqual(await handle({ ...event, senderFrame: { url: contents.mainFrame.url } }, 'read'), failed)
+  await assert.rejects(readFile(binary + '.calls'), { code: 'ENOENT' })
+})
+
+test('本地原生错误携带诊断引用，不能解析的回执使用服务降级提示', async t => {
+  // 即使标准输出失败，也不能把助手原始回执或命令附到反馈。
+  const { request, events } = await migotoWindow(t)
+  const malformed = await request('save', { fixture: 'malformed' })
+  assert.match(malformed.error, /^无法访问桌面 3DMigoto 配置服务。 \[诊断 /)
+  assert.equal(malformed.operationId, events[0].operationId)
+  // 关联错误保留助手提供的可处理原因，技术错误不会原样出现在渲染回执。
+  const native = await request('save', { fixture: 'missing' })
+  assert.match(native.error, /^安装登记已更新 \[诊断 /)
+  assert.equal(native.operationId, events[1].operationId)
+  assert.notEqual(native.operationId, malformed.operationId)
+})

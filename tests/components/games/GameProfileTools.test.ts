@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
-import GameSettingsDialog from '../../../src/components/games/GameSettingsDialog.vue'
+import GameSettingsDialog from '../../../src/components/games/profile/GameSettingsDialog.vue'
 import { mountSurface } from '../support/mount'
 import { button, enter, field, installStatus, notice, resource, t } from './fixtures'
 

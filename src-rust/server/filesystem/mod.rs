@@ -17,6 +17,8 @@ pub(crate) use io::{publish_metadata, stage_metadata, write_at, write_new_at};
 pub(crate) use user_dir::open_child;
 pub(crate) use user_dir::{open_existing, storage_base, user_home};
 
+pub(crate) const LAUNCHER_INSTALLERS: &str = "launcher-installers";
+
 use std::{
     fs::File,
     io::Result as IoResult,

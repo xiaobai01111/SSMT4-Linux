@@ -1,7 +1,10 @@
 //! 目标始终是私有暂存目录。普通文件逐字节校验，SQLite 通过备份接口包含已提交的 WAL。
 
 use super::{Paths, user_dir};
-use crate::server::{filesystem::descriptor, game_install::uninstall::Rebind};
+use crate::server::{
+    filesystem::{LAUNCHER_INSTALLERS, descriptor},
+    game_install::uninstall::Rebind,
+};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::{
@@ -114,10 +117,11 @@ pub(super) struct Context<'a> {
 
 impl Context<'_> {
     fn directory(&mut self, source: &Path, target: &Path, layout: bool) -> io::Result<()> {
-        // 受管安装的祖先不能受宽松 umask 影响，对其他用户开放写入。
+        // 受管安装和安装包的祖先不能受宽松 umask 影响，对其他用户开放写入。
         let mode = match layout {
             false => 0o755,
             true if source.starts_with(self.paths.data.join("Game")) => 0o700,
+            true if source.starts_with(self.paths.data.join(LAUNCHER_INSTALLERS)) => 0o700,
             true => 0o777,
         };
         let created = fs::DirBuilder::new().mode(mode).create(target);

@@ -25,7 +25,7 @@ fn terminal(phase: &str) -> bool {
 }
 
 fn subject_kind(kind: &str) -> bool {
-    matches!(kind, "proton" | "dxvk" | "vkd3d" | "game" | "migoto" | "remote_mod")
+    matches!(kind, "proton" | "dxvk" | "vkd3d" | "game" | "migoto" | "remote_mod" | "launcher_installer")
 }
 
 // 自由文本不进入历史对象；只有可在界面按代码翻译的阶段名会被保留。

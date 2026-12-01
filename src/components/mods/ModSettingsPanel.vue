@@ -7,13 +7,14 @@ import GameIcon from '@/components/games/GameIcon.vue'
 import AppearanceGroup from '@/components/settings/shared/AppearanceGroup.vue'
 import AppearanceRow from '@/components/settings/shared/AppearanceRow.vue'
 import SettingsSwitch from '@/components/settings/shared/SettingsSwitch.vue'
-import type { GameInstallStatus } from '@/desktop'
+import type { GameInstallStatus } from '@/desktop/bridge'
+import { migotoTargetIssue } from '@/features/games/migoto'
 import type {
   GameModSummary,
   LocalModFilter,
   LocalModSort,
   ModPreferences,
-} from '@/mods'
+} from '@/features/mods/model'
 
 const props = defineProps<{
   available: boolean
@@ -36,21 +37,26 @@ const emit = defineEmits<{
 const t = useUiText()
 const id = useId()
 
-const isProtonOnline = computed(() =>
-  props.selectedEntry?.runtimeMode !== 'native' && props.installStatus?.installed?.online === true)
+const targetIssue = computed(() => {
+  if (props.selectedEntry?.runtimeMode === 'native') return 'game.launch.migotoUnavailable'
+  return migotoTargetIssue(props.installStatus?.installed, props.installStatus?.imported, props.selectedEntry?.importer?.taskId)
+})
 const hasImporter = computed(() => Boolean(props.selectedEntry?.importer))
 const canToggleGame = computed(() => {
   if (!props.selectedEntry || props.togglingGameMigoto || props.installReading) return false
   if (props.selectedEntry.migotoEnabled) return true
-  return props.available ? isProtonOnline.value && hasImporter.value : hasImporter.value
+  return hasImporter.value && (!props.available || !targetIssue.value)
 })
 
 const toggleHint = computed(() => {
-  if (!props.selectedEntry) return 'mods.settings.noGameSelected'
-  if (props.available && !isProtonOnline.value) return 'game.launch.migotoUnavailable'
-  if (!hasImporter.value) return 'game.launch.migotoUnsupported'
-  if (!props.globalEnabled) return 'mods.settings.globalDisabledHint'
-  return undefined
+  if (!props.selectedEntry) return t('mods.settings.noGameSelected')
+  if (props.available && targetIssue.value) return t(targetIssue.value)
+  if (!hasImporter.value) return t('game.launch.migotoUnsupported')
+  const hint = props.globalEnabled ? '' : t('mods.settings.globalDisabledHint')
+  const installed = props.installStatus?.installed
+  if (!props.available || !(installed?.entryInPrefix || installed?.prefixLauncher)) return hint
+  const publisherHint = t('game.launch.prefixLauncher.migoto')
+  return hint ? `${hint} ${publisherHint}` : publisherHint
 })
 
 const localSwitches = [
@@ -86,7 +92,7 @@ function updateField<K extends keyof ModPreferences>(key: K, value: ModPreferenc
       <AppearanceRow
         :control="`${id}-switch`"
         :label="selectedEntry?.displayName ?? t('mods.overview.noGames')"
-        :description="toggleHint && t(toggleHint)"
+        :description="toggleHint"
       >
         <div class="game-toggle-control">
           <GameIcon v-if="selectedEntry" :game="selectedEntry.game" class="game-toggle-icon" />

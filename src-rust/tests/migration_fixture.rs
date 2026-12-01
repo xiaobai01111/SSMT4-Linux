@@ -24,11 +24,16 @@ pub(super) fn seed_legacy(path: &Path, names: &[&str]) -> Result<(), Box<dyn Err
 }
 
 pub(super) fn assert_launcher_baseline(db: &Connection) -> rusqlite::Result<()> {
-    // 单行摘要同时拒绝多余历史和缺失的头版本。
+    // 基线身份必须稳定，后续增量的连续历史与数据库头版本一致。
     let version: i32 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let history: (i64, i32, String) =
-        db.query_row("SELECT count(*),min(version),min(name) FROM refinery_schema_history", [], |row| row.try_into())?;
-    assert_eq!(version, 1);
-    assert_eq!((history.0, history.1, history.2.as_str()), (1, 1, "launcher"));
+    let mut statement = db.prepare("SELECT version,name FROM refinery_schema_history ORDER BY version")?;
+    let history = statement.query_map([], |row| row.try_into())?.collect::<rusqlite::Result<Vec<(i32, String)>>>()?;
+    assert_eq!(history.first(), Some(&(1, "launcher".into())));
+    assert!(history.iter().map(|(number, _)| *number).eq(1..=version));
+    // 安装包与游戏任务只使用共享表，也不能在建库时生成任何旧专表。
+    let sql = "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='download_tasks')
+        AND NOT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name IN ('game_tasks','launcher_installer_jobs'))";
+    let shared: bool = db.query_row(sql, [], |r| r.get(0))?;
+    assert!(shared);
     Ok(())
 }

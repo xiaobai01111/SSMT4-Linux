@@ -1,19 +1,20 @@
 import { expect, test, vi } from 'vitest'
 import { h, reactive } from 'vue'
-import GameRuntimeSettings from '../../../src/components/games/GameRuntimeSettings.vue'
-import { runtimeDefaults } from '../../../src/game-settings/runtime'
+import GameRuntimeSettings from '../../../src/components/games/profile/GameRuntimeSettings.vue'
+import { runtimeDefaults } from '../../../src/features/games/runtime'
 import { mountSurface } from '../support/mount'
 import { enter, field, notice, t } from './fixtures'
 
 async function mountRuntime(picker = vi.fn().mockResolvedValue({ status: 'selected', path: '/runtime/test proton' })) {
   const runtime = reactive(runtimeDefaults())
+  const write = vi.fn<NonNullable<Window['ssmt4Logging']>['write']>().mockResolvedValue(undefined)
   // 旧配置中的非预设 HUD 值必须保留，不能在打开编辑器时被默认项吞掉。
   runtime.dxvk.hud = 'devinfo,memory'
   // 共享父级草稿与真实表单，避免只验证下拉框显示而漏掉保存值。
   const { root } = await mountSurface({ render: () => h(GameRuntimeSettings, { modelValue: runtime }) }, {
-    globals: { ssmt4Desktop: { chooseGamePath: picker } },
+    globals: { ssmt4Desktop: { chooseGamePath: picker }, ssmt4Logging: { write } },
   })
-  return { root, runtime, picker }
+  return { root, runtime, picker, write }
 }
 
 function select(root: ParentNode, key: string) {
@@ -75,7 +76,7 @@ test('WineD3D 和关闭 D3D12 分别隐藏不适用的图形选项', async () =>
 })
 
 test('高级运行时编辑保存字段类型并提示停用容器的影响', async () => {
-  const { root, runtime } = await mountRuntime()
+  const { root, runtime, write } = await mountRuntime()
   const hud = select(root, 'DXVK_HUD')
   expect(hud.selectedOptions[0]?.disabled).toBe(true)
   expect(hud.value).toBe('devinfo,memory')
@@ -103,6 +104,12 @@ test('高级运行时编辑保存字段类型并提示停用容器的影响', as
   // 高级字段写完再切换容器；告警不应覆盖刚才填写的选项。
   input(root, 'game.runtime.pressureVessel').click()
   await notice(t('game.runtime.hostLibrariesWarning'))
+  // 同一告警持续展示时再编辑其他字段，不产生第二条日志。
+  await enter(input(root, 'game.runtime.maxFps'), '60')
+  expect(write).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    level: 'WARNING', module: 'ui', event: 'game.runtime.hostLibrariesWarning',
+    message: t('game.runtime.hostLibrariesWarning'),
+  }))
   expect(runtime.proton).toMatchObject({ windows: '11', language: 'ja', dllOverrides: 'winmm=n,b', wineDebug: '+seh',
     registryFile: '/runtime/game.reg', gamescopeResolution: '1920x1080', gamescopeRefresh: 59.94, pressureVessel: false })
 })

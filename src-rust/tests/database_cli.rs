@@ -37,6 +37,53 @@ fn roots() -> anyhow::Result<(tempfile::TempDir, tempfile::TempDir)> {
     Ok((home, worktree))
 }
 
+#[test]
+fn public_queries_are_headless_and_stateless() -> TestResult {
+    let (home, worktree) = roots()?;
+    let run = |arg| -> anyhow::Result<String> {
+        // 清除 DISPLAY、WAYLAND_DISPLAY、XDG 路径与父进程的原生助手环境。
+        let output = Command::new(env!("CARGO_BIN_EXE_ssmt4-linux"))
+            .env_clear()
+            .env("HOME", home.path())
+            .env("SSMT4_VERSION", "not-a-build-version")
+            .current_dir(worktree.path())
+            .arg(arg)
+            .output()
+            .with_context(|| format!("启动 {arg}"))?;
+        assert_eq!(output.status.code(), Some(0), "{arg}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(output.stderr.is_empty(), "{arg}: {}", String::from_utf8_lossy(&output.stderr));
+        assert!(home.path().read_dir()?.next().is_none(), "{arg} 改动了 HOME");
+        assert!(!worktree.path().join(".SSMT4-Linux").exists(), "{arg} 初始化了开发存储目录");
+        Ok(String::from_utf8(output.stdout)?)
+    };
+    let help = run("--help")?;
+    assert_eq!(run("-h")?, help);
+    for syntax in [
+        "SSMT4-Linux desktop",
+        "SSMT4-Linux --help",
+        "SSMT4-Linux --version",
+        "SSMT4-Linux db <status|verify|migrate>",
+        "SSMT4-Linux resource-update status",
+        "SSMT4-Linux resource-update check [来源 id]",
+        "SSMT4-Linux resource-update apply <提交号> [来源摘要]",
+        "SSMT4-Linux resource-update restore [来源 id]",
+        "<check-local-git|local-git|restore-local-git> <仓库目录> <引用>",
+    ] {
+        assert!(help.contains(syntax), "缺少公开用法：{syntax}");
+    }
+    for syntax in ["SSMT4-Linux dev cargo run", "SSMT4-Linux dev [Nuxt 参数]"] {
+        assert_eq!(help.contains(syntax), cfg!(debug_assertions), "{syntax}");
+    }
+    for syntax in ["dev-status", "dev-verify", "dev-migrate", "dev-reset --confirm"] {
+        assert_eq!(help.contains(syntax), cfg!(ssmt4_database_dev), "{syntax}");
+    }
+    for private in ["--rust-logs", "--nuxt-logs", "--ssmt4-", "ui-", "storage-bootstrap", "log-writer", "game-art"] {
+        assert!(!help.contains(private), "内部用法不应公开：{private}");
+    }
+    assert_eq!(run("--version")?, concat!(env!("SSMT4_VERSION"), "\n"));
+    Ok(())
+}
+
 // 直接设置已发布的布局，不让被测 db 命令顺便应用带副作用的迁移待办。
 fn choose_active_config(data: &Path, config: &Path) -> anyhow::Result<()> {
     let index = serde_json::to_vec(&serde_json::json!({

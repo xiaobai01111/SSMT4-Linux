@@ -2,7 +2,7 @@
 
 use super::{Logger, output, storage_policy::StoragePolicy};
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{
     io::{self, Write},
     time::Duration,
@@ -46,24 +46,34 @@ impl From<io::ErrorKind> for Failure {
 // 对象的外层只允许协议字段；具体动作再校验自己的参数。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Command {
+pub(super) struct Command<'a> {
     v: u8,
     pub(super) action: String,
-    pub(super) args: Value,
+    // 外部批次必须独立解码事件；这里先借用原文，不让单个坏字段破坏封套。
+    #[serde(borrow)]
+    pub(super) args: &'a RawValue,
 }
 
-impl Command {
+impl Command<'_> {
     pub(super) fn validate(&self) -> io::Result<()> {
-        let args = self.args.as_object().ok_or_else(|| invalid("诊断协议参数无效"))?;
         if self.v != 2 {
             return Err(invalid("诊断协议版本无效"));
         }
-        // 禁止无参操作静默吞掉字段，避免调用方误以为筛选条件已经生效。
-        let no_args = ["logFiles", "flush", "liveStart", "liveStop", "storagePolicy"].contains(&self.action.as_str());
-        if no_args && !args.is_empty() {
-            return Err(invalid("无参诊断操作不能携带其他字段"));
+        let args = self.args.get();
+        if !args.starts_with('{') {
+            return Err(invalid("诊断协议参数无效"));
         }
         Ok(())
+    }
+
+    pub(super) fn checked_args(&self) -> io::Result<Value> {
+        let args: Value = serde_json::from_str(self.args.get())?;
+        // 禁止无参操作静默吞掉字段，避免调用方误以为筛选条件已经生效。
+        let no_args = ["logFiles", "flush", "liveStart", "liveStop", "storagePolicy"].contains(&self.action.as_str());
+        if no_args && args.as_object().is_some_and(|object| !object.is_empty()) {
+            return Err(invalid("无参诊断操作不能携带其他字段"));
+        }
+        Ok(args)
     }
 }
 
@@ -115,11 +125,11 @@ impl Logger {
     }
 }
 
-// 持久化操作不接触实时游标，设置只影响下一次打开的写者。
+// 写者继续使用启动时的磁盘策略；新游戏会话可读取刚保存的开关。
 fn storage_action(action: &str, args: Value) -> io::Result<Value> {
     match action {
-        "storagePolicy" => Ok(serde_json::to_value(StoragePolicy::load()?)?),
-        "setStoragePolicy" => Ok(serde_json::to_value(serde_json::from_value::<StoragePolicy>(args)?.save()?)?),
+        "storagePolicy" => Ok(StoragePolicy::load()?.control_value()),
+        "setStoragePolicy" => Ok(serde_json::from_value::<StoragePolicy>(args)?.save()?.control_value()),
         _ => history(action, args),
     }
 }

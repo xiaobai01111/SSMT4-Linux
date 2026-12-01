@@ -64,6 +64,7 @@ fn read_status(path: &Path) -> DatabaseResult<&'static str> {
 }
 
 fn status(db: &Connection) -> DatabaseResult<&'static str> {
+    migration::require_development_marker(db)?;
     // 除缺行和无效值外，也要拒绝外部绕过约束写入的第二行。
     let status = db.query_row(
         "SELECT status FROM main.ui_onboarding WHERE singleton=1

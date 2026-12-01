@@ -3,6 +3,9 @@
 
 mod cache_scan;
 mod control;
+mod enqueue;
+mod external_update;
+mod import;
 mod journal;
 mod maintenance;
 mod processing;
@@ -23,9 +26,11 @@ use crate::server::{
 };
 pub(crate) use cache_scan::{GameRelease, LockedGameRelease, cache_scan};
 pub(crate) use control::Control;
+pub(crate) use enqueue::Enqueued;
+pub(crate) use external_update::{FilePage, check_external_update_idle, check_external_update_relocation};
 use journal::{Record, invalid};
 pub(crate) use maintenance::{Action, Maintenance};
-pub(crate) use status::{Enqueued, GameStatus};
+pub(crate) use status::GameStatus;
 use std::{
     collections::BTreeMap,
     fs::File,
@@ -34,6 +39,12 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard},
     time::Instant,
 };
+
+// 历史库搬运只验证父记录，不打开目录、导入旧日志或启动工人。
+pub(in crate::server) fn validate_recovery_parent(id: i64, text: &str) -> io::Result<()> {
+    let record: Record = serde_json::from_str(text)?;
+    record.validate(id)
+}
 
 // 每个活动父号只有一个槽；
 // 速度、当前持槽者及退避只属于本轮宿主。
@@ -55,6 +66,7 @@ struct Slot {
 struct State {
     active: BTreeMap<i64, Slot>,
     maintenance: maintenance::Worklist,
+    external_updates: external_update::Worklist,
     receipts: Database,
     closed: bool,
 }
@@ -110,7 +122,7 @@ impl Slot {
 
 impl State {
     fn new(receipts: Database) -> Self {
-        Self { receipts, active: BTreeMap::new(), maintenance: Default::default(), closed: false }
+        Self { receipts, active: BTreeMap::new(), maintenance: Default::default(), external_updates: Default::default(), closed: false }
     }
 
     fn require_open(&self) -> io::Result<()> {
@@ -144,6 +156,7 @@ impl Service {
         let root = task_cache::root()?;
         let mut state = State::new(database::for_user()?);
         state.maintenance = maintenance::Worklist::restore(&mut state.receipts)?;
+        external_update::restore(state.receipts.read_connection().map_err(io::Error::other)?)?;
         let mut startup = startup::Publications::default();
         for id in task_cache::entries(&root)? {
             if let Some(slot) = Self::restore(&root, id, &state.receipts)? {

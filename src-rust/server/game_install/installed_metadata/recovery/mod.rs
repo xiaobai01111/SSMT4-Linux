@@ -46,6 +46,9 @@ struct Record {
     format_version: u32,
     receipt: Installed,
     launcher: Option<String>,
+    // 恢复自选 G: 入口时同样禁止套用后来发布的前置启动器；旧档未作此选择。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    receipt_entry_only: bool,
     binding: Vec<u8>,
     marker: [u64; 4],
     plan: Blob,
@@ -102,8 +105,10 @@ fn check_url(text: &str) -> io::Result<()> {
 
 fn plan_matches(plan: &Plan, row: &Installed) -> io::Result<()> {
     // 正文不需要重新扫描；冻结计划必须仍属于回执登记的同一发布。
-    if (&plan.game_id, &plan.folder, &plan.channel, &plan.quality, &plan.version, &plan.entry)
-        != (&row.game_id, &row.folder, &row.channel, &row.quality, &row.version, &row.entry)
+    let entry_matches = row.entry == plan.entry || row.prefix_entry().is_some_and(|path| plan.install.prefix_entry() == Some(path));
+    if !entry_matches
+        || (&plan.game_id, &plan.folder, &plan.channel, &plan.quality, &plan.version)
+            != (&row.game_id, &row.folder, &row.channel, &row.quality, &row.version)
     {
         return Err(invalid("原冻结计划不属于此安装"));
     }
@@ -189,12 +194,12 @@ fn record(source: &Source<'_>, row: Installed) -> io::Result<(Record, Option<Fil
     }
     let (root, binding, marker) = uninstall::recovery_binding(source.data, &row)?;
     type Evidence =
-        (Option<String>, Option<[u8; 64]>, Option<[u8; 64]>, Option<String>, Option<String>, bool, bool, bool, Option<[u8; 16]>);
+        (Option<String>, bool, Option<[u8; 64]>, Option<[u8; 64]>, Option<String>, Option<String>, bool, bool, bool, Option<[u8; 16]>);
     // 摘要在两个表分别登记。比较发生在 SQL 快照内，不接受只修改其中一表。
     let fields: Option<Evidence> = source
         .db
         .query_row(
-            "SELECT i.required_launcher,i.body_id,i.migrated_body_id,i.integrity_sha256,m.stage_name,
+            "SELECT i.required_launcher,i.prefix_launcher IS 'null',i.body_id,i.migrated_body_id,i.integrity_sha256,m.stage_name,
             m.plan_path IS NOT NULL,m.integrity_path IS NOT NULL,
             m.plan_sha256=i.plan_sha256 AND m.integrity_sha256 IS i.integrity_sha256,m.cache_id
          FROM game_installations i JOIN game_installed_metadata m USING(job_id) WHERE i.job_id=?1",
@@ -203,7 +208,7 @@ fn record(source: &Source<'_>, row: Installed) -> io::Result<(Record, Option<Fil
         )
         .optional()
         .map_err(io::Error::other)?;
-    let (launcher, primary, copy, integrity, stage, external_plan, external_index, matches, cache_id) =
+    let (launcher, receipt_entry_only, primary, copy, integrity, stage, external_plan, external_index, matches, cache_id) =
         fields.ok_or_else(|| invalid("没有已登记的原计划，未重新登记"))?;
     if !matches || stage.is_some() || ![primary, copy].contains(&Some(binding)) {
         return Err(invalid("安装代次、原件摘要或发布状态不符，未重新登记"));
@@ -215,6 +220,7 @@ fn record(source: &Source<'_>, row: Installed) -> io::Result<(Record, Option<Fil
         plan: Blob { digest: row.plan_sha256.clone() },
         receipt: row,
         launcher,
+        receipt_entry_only,
         binding: binding.to_vec(),
         marker,
         integrity: integrity.map(|digest| Blob { digest }),

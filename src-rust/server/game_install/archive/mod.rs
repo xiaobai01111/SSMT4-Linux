@@ -5,6 +5,7 @@ mod body;
 mod ffi;
 mod input;
 mod parts;
+mod patcher_pak;
 mod rar;
 mod rar_header;
 #[cfg(test)]
@@ -17,11 +18,12 @@ use super::{
     progress::{Meter, Report},
 };
 use crate::server::game_install::progress::Stage;
-pub(super) use blocks::{Target as BlockTarget, WrittenFiles, expand as expand_blocks};
+pub(super) use blocks::{Target as BlockTarget, WrittenFiles, assemble_one as assemble_block_file, expand as expand_blocks};
 use body::Output;
 use ffi::{Api, Reader, Utf8Locale};
 use input::Input;
 use parts::Parts;
+pub(super) use patcher_pak::extract as extract_patcher_pak;
 use std::{fmt, fs::File, io};
 
 const LIMIT: usize = 1_000_000;

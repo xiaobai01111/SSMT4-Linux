@@ -1,11 +1,16 @@
 //! 使用生产宿主、正式 HTTP 范围服务和临时 HOME；不安装到运行测试的用户目录。
 
-use std::{path::Path, process::Command};
+use std::process::Command;
+
+const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src-rust/tests/fixtures");
 
 fn scenario(name: &str) {
-    let cases = Path::new(env!("CARGO_MANIFEST_DIR")).join("src-rust/tests/fixtures/game_install_cases.py");
-    let status =
-        Command::new("python3").arg("-B").arg(cases).args([name, env!("CARGO_BIN_EXE_ssmt4-linux")]).status().expect("启动游戏安装场景");
+    let status = Command::new("python3")
+        .arg("-B")
+        .arg(FIXTURES)
+        .args(["game.cases", name, env!("CARGO_BIN_EXE_ssmt4-linux")])
+        .status()
+        .expect("启动游戏安装场景");
     assert!(status.success(), "游戏安装场景 {name}：{status}");
 }
 
@@ -15,9 +20,63 @@ fn preserves_tree_without_running_programs() {
     scenario("tree");
 }
 
+// 两类导入只使用临时盘。宿主重启、断盘和撤销都不能影响磁盘上的游戏及存档。
+#[test]
+fn external_directory_keeps_source_and_private_workspace_separate() {
+    scenario("external-directory");
+}
+
+#[test]
+fn external_directory_association_preserves_installed_launcher() {
+    scenario("external-launcher");
+}
+
+// 对外部文件只允许发布确认过的变更；实际 HTTP 记录区分比对与重复下载。
+#[test]
+fn external_update_checks_before_applying_to_original_files() {
+    scenario("update-files");
+}
+
+#[test]
+fn external_update_sophon_downloads_only_required_chunks() {
+    scenario("update-sophon");
+}
+
+#[test]
+fn external_update_requires_confirmation_after_disk_or_content_changes() {
+    scenario("update-conflict");
+}
+
+#[test]
+fn external_update_restarts_with_frozen_selection_and_preserves_workspace() {
+    scenario("update-restart");
+}
+
+// 媒体摘要错误不碰正常文件，手动指定的另一入口也不属于替换清单。
+#[test]
+fn external_update_refuses_bad_media_without_changing_external_data() {
+    scenario("update-integrity");
+}
+
+#[test]
+fn external_update_preserves_a_corrected_import_entry() {
+    scenario("update-corrected");
+}
+
 #[test]
 fn extracts_byte_split_zip_without_disturbing_other_tasks() {
     scenario("split");
+}
+
+// 分别验证真实断电边界和整包摘要正确但拆包成员摘要错误的场景。
+#[test]
+fn patcher_pak_resumes_partial_merge_without_refetch() {
+    scenario("patcher-pak-resume");
+}
+
+#[test]
+fn patcher_pak_refuses_mismatched_member() {
+    scenario("patcher-pak-bad-member");
 }
 
 // 跨进程继续应使用旧计划，而不是移动或更新后的资源库。
@@ -97,9 +156,8 @@ fn legacy_tree_needs_its_original_checksums() {
 }
 
 // 两个缓存场景都用正式下载宿主，从磁盘和原有游戏维护入口验证结果。
-fn cache_case(name: &str) -> std::io::Result<()> {
-    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("src-rust/tests/fixtures");
-    let status = Command::new("python3").arg("-B").arg(directory.join(name)).arg(env!("CARGO_BIN_EXE_ssmt4-linux")).status()?;
+fn fixture_case(name: &str) -> std::io::Result<()> {
+    let status = Command::new("python3").arg("-B").arg(FIXTURES).args([name, env!("CARGO_BIN_EXE_ssmt4-linux")]).status()?;
     assert!(status.success(), "游戏缓存场景 {name} 失败：{status}");
     Ok(())
 }
@@ -107,16 +165,16 @@ fn cache_case(name: &str) -> std::io::Result<()> {
 // 使用已发布分卷的真实账本区分安装介质、兼容凭据和正式游戏数据。
 #[test]
 fn cache_inventory_preserves_published_archive_game() -> std::io::Result<()> {
-    cache_case("cache_game_scan.py")
+    fixture_case("cache.game_scan")
 }
 
 #[test]
 fn cache_cleanup_preserves_legacy_verification_and_uninstall() -> std::io::Result<()> {
-    cache_case("cache_game_maintenance.py")
+    fixture_case("cache.game_maintenance")
 }
 
 // 强杀发生在已成功登记的一份进程日志进入隔离区之后。相同字节的替代物须保留。
 #[test]
 fn restarts_retirement_without_claiming_replaced_logs() -> std::io::Result<()> {
-    cache_case("game_retirement_restart.py")
+    fixture_case("game.retirement_restart")
 }

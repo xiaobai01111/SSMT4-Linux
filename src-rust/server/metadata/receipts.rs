@@ -35,14 +35,20 @@ pub(crate) fn prepare_change((kind, key): (&str, &str), before: Option<&Value>, 
 
 // 可信指针与只读历史必须随所属事务一并提交；旧上一代等提交后才可回收。
 pub(super) fn advance(db: &Connection, (kind, key): (&str, &str), target: Option<&str>) -> io::Result<Option<String>> {
+    let old = point(db, (kind, key), target)?;
+    if super::history::is_kind(kind) {
+        archive(db, (kind, key), target)?;
+    }
+    Ok(old)
+}
+
+// 重建后的活动历史可以为空，但不能为此在原有只读档案中虚构一次用户删除。
+pub(super) fn point(db: &Connection, (kind, key): (&str, &str), target: Option<&str>) -> io::Result<Option<String>> {
     let old = lookup(db, "SELECT previous FROM heads WHERE kind=? AND key=?", [kind, key])?.flatten();
     const ADVANCE: &str = "INSERT INTO heads(kind,key,current,generation) VALUES(?1,?2,?3,1)
          ON CONFLICT(kind,key) DO UPDATE SET previous=current,current=excluded.current,
          generation=generation+1,result='consistent' WHERE current IS NOT excluded.current";
     let moved = db.execute(ADVANCE, params![kind, key, target]).map_err(sql)?;
-    if super::history::is_kind(kind) {
-        archive(db, (kind, key), target)?;
-    }
     Ok(old.filter(|_| moved != 0))
 }
 

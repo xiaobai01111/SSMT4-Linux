@@ -48,6 +48,9 @@ impl Center<'_> {
         }
         let mut store = self.ledger()?;
         self.accepting()?;
+        if let Some(row) = store.control_launcher(self.manager, id, command)? {
+            return Ok(row);
+        }
         if let Some(row) = store.control_remote(id, command)? {
             return Ok(row);
         }

@@ -49,7 +49,7 @@ export function bindWindowLifecycle(window, page, { icon, quit, isQuitting, repo
       // 托盘菜单也使用主窗口作为父窗口，取消后仍能继续操作。
       show()
       const result = await dialog.showMessageBox(window, {
-        type: 'question', title: 'SSMT4 Linux', message: t('desktop.quit.question'),
+        type: 'question', title: 'SSMT4-Linux', message: t('desktop.quit.question'),
         buttons: [t('desktop.quit.cancel'), t('desktop.quit.action')],
         cancelId: 0, defaultId: 0, noLink: true,
       })
@@ -76,7 +76,7 @@ export function bindWindowLifecycle(window, page, { icon, quit, isQuitting, repo
       // 托盘与窗口共用图案，但不需要传输窗口用的大图。
       tray = new Tray(icon.resize({ width: 48 }))
       tray.on('click', show)
-      tray.setToolTip('SSMT4 Linux')
+      tray.setToolTip('SSMT4-Linux')
     }
     // Linux 托盘需要重新设置完整菜单，已有菜单项的文本不会自动刷新。
     tray.setContextMenu(Menu.buildFromTemplate([

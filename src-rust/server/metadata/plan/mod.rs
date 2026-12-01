@@ -10,7 +10,7 @@ use super::{
 };
 use publication::Targets;
 use rusqlite::{Connection, TransactionBehavior, params};
-pub(super) use selection::select;
+pub(super) use selection::{rebuild, select};
 use step::{Source, Step};
 
 /// 桌面端按稳定错误码提示重新检查，不依赖系统语言或错误文字。
@@ -33,6 +33,7 @@ pub(super) fn cancel(store: &mut Store) -> io::Result<()> {
             return Err(invalid("批次已开始发布，请复核并继续；不能撤销已发布的原件"));
         }
         let retired = remove_choices(&tx)?;
+        tx.execute("DELETE FROM state WHERE name='rebuildPreview'", []).map_err(sql)?;
         // 执行删除并提交后才交还内容所有权，不让回收走在索引前面。
         let committed = tx.commit();
         committed.map_err(sql)?;
@@ -70,7 +71,13 @@ fn finish(store: &mut Store, batch: Vec<Step>) -> io::Result<()> {
             return Err(stale());
         }
         save(&tx, "publishing", false)?;
-        let cleanup = tx.execute("DELETE FROM state WHERE name IN ('databaseStage','planLayout')", []);
+        if rebuild_id(&tx)?.is_some() {
+            align_archive((&tx, &s.objects), &verified, &mut retired)?;
+            // 只有暂存与活动库都已回读，才在同一事务内签发成功时间。
+            let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
+            save(&tx, "rebuiltAt", u64::try_from(elapsed.as_millis()).map_err(io::Error::other)?)?;
+        }
+        let cleanup = tx.execute("DELETE FROM state WHERE name IN ('databaseStage','planLayout','rebuildPreview')", []);
         cleanup.map_err(sql)?;
         let committed = tx.commit();
         committed.map_err(sql)?;
@@ -101,6 +108,41 @@ fn advance(tx: &Connection, step: &Step) -> io::Result<Option<String>> {
     receipts::advance(tx, (&step.item.kind, &step.item.key), step.target.as_deref())
 }
 
+fn align_archive((tx, dir): (&Connection, &File), report: &Report, retired: &mut Vec<String>) -> io::Result<()> {
+    let values: std::collections::BTreeMap<_, _> =
+        report.snapshot.items.iter().filter(|i| history::is_kind(&i.kind)).map(|i| ((i.kind.as_str(), i.key.as_str()), &i.value)).collect();
+    for row in report.rows.iter().filter(|r| history::is_kind(&r.kind) && r.actual != r.trusted) {
+        let key = (row.kind.as_str(), row.key.as_str());
+        // 只调整恢复库中活动读数的指针。原卷无此行时仍保留所有历史归档。
+        let target = values.get(&key).map(|v| objects::store_document(tx, dir, v)).transpose()?;
+        retired.extend(archive_head(tx, row, target.as_deref())?);
+    }
+    Ok(())
+}
+
+fn archive_head(tx: &Connection, row: &Row, target: Option<&str>) -> io::Result<Option<String>> {
+    let key = (row.kind.as_str(), row.key.as_str());
+    // 只归档新增的原库记录；对已有档案，不把新库空值或默认值记成用户操作。
+    match (row.generation, target) {
+        (0, Some(digest)) => receipts::advance(tx, key, Some(digest)),
+        (_, actual) => receipts::point(tx, key, actual),
+    }
+}
+
+fn rebuild_id(db: &Connection) -> io::Result<Option<String>> {
+    Ok(state::<Option<String>>(db, "rebuildPreview")?.flatten())
+}
+
+fn check_rebuild(report: &Report, expected: Option<&str>) -> io::Result<()> {
+    if let Some(expected) = expected {
+        let actual = report.rebuild.as_ref().filter(|p| p.blocker.is_none());
+        if !actual.is_some_and(|p| p.fingerprint == expected) {
+            return Err(stale());
+        }
+    }
+    Ok(())
+}
+
 /// 没有待办时可以重复运行。存在待办时不得借初始化器创建默认业务数据。
 pub(super) fn apply(store: &mut Store, report: &Report) -> io::Result<()> {
     let batch = Step::load(store)?;
@@ -111,13 +153,20 @@ pub(super) fn apply(store: &mut Store, report: &Report) -> io::Result<()> {
     complete_receipts(&store.db)?;
     let targets = Targets::locate(store, &batch, report)?;
     let resume = state::<bool>(&store.db, "publishing")?.unwrap_or(false);
-    let resumed = if resume { targets.resume_database(store, &batch, report)? } else { None };
+    let rebuild = rebuild_id(&store.db)?;
+    if !resume {
+        check_rebuild(report, rebuild.as_deref())?;
+    }
+    let resumed = if resume { targets.resume_database(store, &batch, (report, rebuild.is_some()))? } else { None };
     let report = resumed.as_ref().unwrap_or(report);
     // 先预检整批，业务库内所有选择共用暂存或事务；其他域则逐步保全、写入和回读。
     let database = targets.preflight(&batch, (report, resume))?;
-    targets.database(store, &batch, (database, resume))?;
-    for step in &batch {
-        targets.finish_step(store, step)?;
+    targets.database(store, &batch, (database, resume, rebuild.as_deref()))?;
+    // 整库已在同一候选上验证；只需下方最终回读，无须为每条记录重复扫描所有卷。
+    if rebuild.is_none() {
+        for step in &batch {
+            targets.finish_step(store, step)?;
+        }
     }
     finish(store, batch)
 }

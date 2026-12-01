@@ -4,7 +4,7 @@
 use super::{
     Deployment, Prepared, conflict, disk,
     journal::{Journal, Step, UNPACKED},
-    seal,
+    patcher_pak, seal,
 };
 use crate::server::game_install::progress::Meter;
 use crate::server::game_install::progress::Stage;
@@ -14,7 +14,7 @@ use crate::server::{
     game_install::{
         archive, installer,
         layout::MEDIA,
-        manifest::Install,
+        manifest::{Install, Pak, loose_files},
         transfer::{self, Frozen, Verified},
     },
 };
@@ -128,11 +128,37 @@ impl Deployment<'_> {
         self.extract((&dest, resume), j, input)
     }
 
+    fn unpack_patcher(
+        &self,
+        (candidate, j): (&File, &mut Journal),
+        (packs, bytes): (&[Pak], u64),
+        input: Inputs<'_>,
+    ) -> io::Result<seal::Seal> {
+        let dest = disk::checked((candidate, &self.plan.folder), j.game)?;
+        let media = disk::checked((&self.task, MEDIA), j.media)?;
+        let loose = || loose_files(&self.plan.assets, packs);
+        if j.step != Step::Merging {
+            // 此阶段没有移动过任何独立文件，只有已认领的展开残片允许重建。
+            self.clear_partial(&dest, j.step == Step::Extracting)?;
+            j.advance(self, Step::Extracting)?;
+            self.space(bytes)?;
+            self.with_proof(input, &media, |verified| {
+                archive::extract_patcher_pak(verified, packs, (&dest, bytes, self.report))?;
+                verified.check_tree(&media, self.report)
+            })?;
+            patcher_pak::prepare_merge(&dest, loose())?;
+            j.advance(self, Step::Merging)?;
+        }
+        patcher_pak::relocate((&media, &dest), loose())?;
+        self.seal_patcher(j, &dest, packs)
+    }
+
     fn build(&self, j: &mut Journal, input: Inputs<'_>) -> io::Result<()> {
         let candidate = j.mount(self)?;
         let tree = match &self.plan.install {
             Install::Files {} => self.direct(&candidate, j, input)?,
             Install::Archive { .. } | Install::Blocks { .. } => self.unpack(&candidate, j, input)?,
+            Install::PatcherPak { packs, unpacked_bytes } => self.unpack_patcher((&candidate, j), (packs, *unpacked_bytes), input)?,
             Install::Installer { .. } => self.verified_seal(&j.media_root(self)?, input)?,
             Install::Sophon { .. } => return Err(conflict("Sophon 索引尚未冻结")),
         };
@@ -181,7 +207,7 @@ impl Deployment<'_> {
         if let Some(ready) = j.prepared() {
             return Ok(ready);
         }
-        if matches!(j.step, Step::Building | Step::Extracting) {
+        if matches!(j.step, Step::Building | Step::Extracting | Step::Merging) {
             self.build(&mut j, (manager, verified))?;
         }
         if self.interactive() {
@@ -199,7 +225,7 @@ impl Deployment<'_> {
         let (game, prefix) = self.pair(&root, j)?;
         self.entry(&game)?;
         disk::empty(&prefix)?;
-        self.direct_index(j, &game)?;
+        self.direct_index(j, (&game, &prefix))?;
         super::receipt::install(self, &root, j)?;
         j.advance(self, Step::DirectReady)?;
         Ok(Prepared::Direct)

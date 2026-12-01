@@ -4,7 +4,8 @@ import { spawn } from 'node:child_process'
 import { authorizedFrame, validGameId } from '../shared/ipc.mjs'
 import { helperPath } from '../shared/helper.mjs'
 import { bindGamePathPicker } from './game-path-picker.mjs'
-import { drainNativeLog } from '../shared/native-log.mjs'
+import { drainGameLog } from '../shared/native-log.mjs'
+import { externalBatch } from '../shared/log-wire.mjs'
 
 const failure = '无法访问桌面游戏配置服务。'
 // 旧版资料可包含内嵌图像，保存限额须覆盖 Chromium 原有的本地存储容量。
@@ -16,7 +17,8 @@ const inspectionActions = new Set(['preview', 'paths'])
 const writes = new Map()
 const sessionPhases = new Set(['starting', 'running', 'stopping', 'finishing'])
 const validToken = token => typeof token === 'string' && token.length === 32 && /^[0-9a-f]{32}$/.test(token)
-const helperCaptureFlags = new Set(['collectorIncomplete', 'relayUnavailable', 'relayTimeout', 'outputIncomplete'])
+const helperCaptureFlags = new Set(['collectorIncomplete', 'relayUnavailable', 'relayTimeout', 'outputIncomplete',
+  'rawOutputTruncated', 'rawOutputIncomplete'])
 const helperCaptureCounts = new Set(['collectorDropped', 'relayDropped', 'relayRejected'])
 
 function helperCaptureWarning({ kind, count }) {
@@ -85,7 +87,7 @@ function runHelper(root, [action, id, payload], operationId, writer) {
       cwd: root, detached: launch, env, stdio,
     })
     // 采集不依赖查看器是否打开；所有记录经同一个宿主写者。
-    const logs = child.stdio[3] && drainNativeLog(child.stdio[3], event => writer.external(event))
+    const logs = child.stdio[3] && drainGameLog(child.stdio[3], events => writer.request(externalBatch, { events }))
     let output = '', error = ''
     child.once('error', cause => reject(new Error(failure, { cause })))
     // 文件即使被手动写入大段文本，也不能让主进程累计无限输出。

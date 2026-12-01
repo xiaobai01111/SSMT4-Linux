@@ -7,7 +7,8 @@ mod migration;
 mod tools;
 mod transaction;
 pub(super) use migration::{current_version, initialized_table, known_table, verify_history, verify_snapshot};
-pub use tools::database_command;
+pub(in crate::server) use migration::{pre_refactor, stage_pre_refactor};
+pub use tools::{DATABASE_USAGE, database_command};
 #[cfg(ssmt4_database_dev)]
 pub use tools::ui_onboarding;
 

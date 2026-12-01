@@ -4,15 +4,16 @@
 use super::{
     Deployment, conflict,
     journal::{Journal, Step},
-    product::Entry,
+    product::{self, Entry},
     receipt::Proof,
     seal::{self, Seal},
 };
 use crate::server::game_install::progress::Stage;
 use crate::server::game_install::{
     archive::WrittenFiles,
-    manifest::Install,
+    manifest::{Install, Plan},
     progress::Meter,
+    transfer::Stamp,
     verification::{INDEX, IndexWriter},
 };
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,9 @@ pub(super) struct Baseline {
     pub(super) staged: Proof,
     pub(super) digest: String,
     product: Option<Seal>,
+    // 只封印选中的 C: 文件；旧日志没有该字段，继续使用游戏正文入口。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prefix_product: Option<Stamp>,
 }
 
 impl Deployment<'_> {
@@ -33,7 +37,16 @@ impl Deployment<'_> {
         let (staged, digest, seal) = self.write_index(|out| super::block_index::capture(out, (game, written), &mut meter))?;
         // 调用者在同一次 Sealed 日志写入中提交索引和封印，
         // 中断前的临时文件没有发布权。
-        j.integrity = Some(Baseline { staged, digest, product: Some(seal) });
+        j.integrity = Some(Baseline { staged, digest, product: Some(seal), prefix_product: None });
+        Ok(seal)
+    }
+
+    pub(super) fn seal_patcher(&self, j: &mut Journal, game: &File, packs: &[super::super::manifest::Pak]) -> io::Result<Seal> {
+        let mut meter = Meter::start(self.report, Stage::Hashing, (None, None));
+        let (staged, digest, seal) =
+            self.write_index(|out| super::patcher_pak::capture((out, &mut meter), game, (&self.plan.assets, packs)))?;
+        // 有官方产物摘要的树只有在整体验收后才能成为安装时基线。
+        j.integrity = Some(Baseline { staged, digest, product: Some(seal), prefix_product: None });
         Ok(seal)
     }
 
@@ -46,11 +59,12 @@ impl Deployment<'_> {
         Ok((staged, digest, result))
     }
 
-    fn write_members(&self, out: &mut IndexWriter<'_>, game: &File) -> io::Result<Option<Seal>> {
+    fn write_members(&self, out: &mut IndexWriter<'_>, roots: (&File, &File)) -> io::Result<(Option<Seal>, Option<Stamp>)> {
         if !matches!(self.plan.install, Install::Files {}) {
             let mut meter =
                 Meter::start(self.report, Stage::Hashing, (None, self.plan.install.unpacked_bytes().filter(|_| !self.interactive())));
-            return Entry::from_plan(self.plan).capture(out, game, &mut meter).map(Some);
+            let (seal, prefix) = Entry::from_plan(self.plan).capture(roots, (out, &mut meter))?;
+            return Ok((Some(seal), prefix));
         }
         // 直装内容已由交接凭据证明，
         // 此处仅投影冻结的来源约束，不重读几十 GiB 正文。
@@ -60,26 +74,26 @@ impl Deployment<'_> {
             meter.add(1, 0);
         }
         meter.flush();
-        Ok(None)
+        Ok((None, None))
     }
 
-    fn stage_index(&self, j: &mut Journal, game: &File) -> io::Result<()> {
-        let (staged, digest, product) = self.write_index(|out| {
-            let product = self.write_members(out, game)?;
+    fn stage_index(&self, j: &mut Journal, roots: (&File, &File)) -> io::Result<()> {
+        let (staged, digest, (product, prefix_product)) = self.write_index(|out| {
+            let (product, prefix_product) = self.write_members(out, roots)?;
             // 在暂存文件移交前检查解码封印。
             // 若已被更改，临时索引直接释放。
             if !self.interactive() && product.is_some() && product != j.seal {
                 return Err(conflict("解包产物与原封印不符"));
             }
-            Ok(product)
+            Ok((product, prefix_product))
         })?;
-        j.integrity = Some(Baseline { staged, digest, product });
+        j.integrity = Some(Baseline { staged, digest, product, prefix_product });
         j.save(self)
     }
 
-    pub(super) fn direct_index(&self, j: &mut Journal, game: &File) -> io::Result<()> {
+    pub(super) fn direct_index(&self, j: &mut Journal, roots: (&File, &File)) -> io::Result<()> {
         if j.needs_index && j.integrity.is_none() {
-            self.stage_index(j, game)?;
+            self.stage_index(j, roots)?;
         }
         Ok(())
     }
@@ -98,8 +112,8 @@ impl Deployment<'_> {
         if j.integrity.is_some() {
             return Err(conflict("已记录此向导的产物基线"));
         }
-        let (game, _) = self.pair(&self.final_dir(&j)?, &j)?;
-        self.stage_index(&mut j, &game)
+        let (game, prefix) = self.pair(&self.final_dir(&j)?, &j)?;
+        self.stage_index(&mut j, (&game, &prefix))
     }
 }
 
@@ -113,12 +127,23 @@ impl Journal {
         Ok(self.integrity.as_ref())
     }
 
-    pub(super) fn product_unchanged(&self, game: &File) -> io::Result<bool> {
+    pub(super) fn prefix_product<'a>(&self, plan: &'a Plan) -> io::Result<Option<(&'a str, &Stamp)>> {
+        let Some(stamp) = self.integrity.as_ref().and_then(|index| index.prefix_product.as_ref()) else {
+            return Ok(None);
+        };
+        let path = plan.install.prefix_entry().ok_or_else(|| conflict("前缀入口不在冻结计划中"))?;
+        Ok(Some((path, stamp)))
+    }
+
+    pub(super) fn product_unchanged(&self, plan: &Plan, (game, prefix): (&File, &File)) -> io::Result<bool> {
         let Some(index) = self.baseline()? else {
             return Ok(false);
         };
         if index.product != Some(seal::tree(game, false)?) {
             return Err(conflict("向导完成后游戏文件已变更"));
+        }
+        if let Some((path, stamp)) = self.prefix_product(plan)? {
+            product::check_prefix(prefix, path, stamp)?;
         }
         Ok(true)
     }
@@ -133,5 +158,25 @@ impl Journal {
             result => result?,
         };
         Ok(Some((file, &index.digest)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Baseline;
+
+    #[test]
+    fn old_baseline_has_no_prefix_choice() -> serde_json::Result<()> {
+        let (file, product) = ([0_u8; 16], [1_u8; 32]);
+        // 原日志没有选根字段，正文封印和索引文件身份仍可读取。
+        let old = serde_json::json!({
+            "staged": {"initial": ".game-receipt-0123456789abcdef", "file": file},
+            "digest": "sha256",
+            "product": product,
+        });
+        let baseline: Baseline = serde_json::from_value(old)?;
+        assert_eq!(baseline.product, Some(product));
+        assert!(baseline.prefix_product.is_none());
+        Ok(())
     }
 }

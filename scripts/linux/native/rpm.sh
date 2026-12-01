@@ -1,6 +1,4 @@
-# 由 build.sh 加载；这里只安装构建工具，不解析应用的运行依赖。
-dnf5 -y --disable-repo=fedora-cisco-openh264 --setopt=install_weak_deps=False install rpm-build
-
+# 打包容器不联网，rpmbuild 及宏必须由 Fedora 工具镜像提供。
 # RPM 的波浪号保证稳定版可覆盖同一上游版本的预发布包。
 rpm_version=${upstream%%-*}
 if [[ $upstream == *-* ]]; then
@@ -43,7 +41,7 @@ cp -a /work/tree/. "%{buildroot}/"
 %files
 %defattr(-,root,root,-)
 /opt/ssmt4-linux
-/usr/bin/ssmt4-linux
+/usr/bin/SSMT4-Linux
 /usr/share/applications/ssmt4-linux.desktop
 /usr/share/pixmaps/ssmt4-linux.png
 EOF

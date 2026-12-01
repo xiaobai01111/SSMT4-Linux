@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <title></title>
+  <link rel="stylesheet" href="../../../node_modules/daisyui/components/badge.css">
+  <link rel="stylesheet" href="../../../node_modules/daisyui/components/button.css">
+  <link rel="stylesheet" href="../../../node_modules/daisyui/components/card.css">
+  <link rel="stylesheet" href="../../../node_modules/daisyui/components/fileinput.css">
+  <link rel="stylesheet" href="../../../node_modules/daisyui/components/input.css">
+  <link rel="stylesheet" href="../../../node_modules/daisyui/components/list.css">
+  <link rel="stylesheet" href="../../../node_modules/daisyui/components/select.css">
+  <link rel="stylesheet" href="../../../node_modules/daisyui/components/status.css">
+  <link rel="stylesheet" href="../../../node_modules/element-plus/theme-chalk/base.css">
+  <link rel="stylesheet" href="../../../node_modules/element-plus/theme-chalk/el-icon.css">
+  <link rel="stylesheet" href="../../../node_modules/element-plus/theme-chalk/el-progress.css">
+  <link rel="stylesheet" href="../../../node_modules/element-plus/theme-chalk/el-notification.css">
+  <link rel="stylesheet" href="./style.css">
+  <link rel="stylesheet" href="../../shared/notification.css">
+  <script src="../../../node_modules/vue/dist/vue.runtime.global.prod.js" defer></script>
+  <script src="../../../node_modules/element-plus/dist/index.full.min.js" defer></script>
+  <script src="../../shared/notification.js" defer></script>
+  <script src="./live.js" defer></script>
+  <script src="./history.js" defer></script>
+</head>
+<body>
+  <main id="live-log-viewer">
+    <header class="card card-border viewer-head">
+      <div class="viewer-brand">
+        <span class="viewer-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="3" y="4" width="18" height="13" rx="1.5" />
+            <path d="M12 17v4M8 21h8M7 9l3 2.5L7 14M12 14h4" />
+          </svg>
+        </span>
+        <div class="viewer-heading">
+          <h1 id="live-log-title"></h1>
+          <p id="live-log-policy"></p>
+        </div>
+      </div>
+
+      <div id="live-log-status-group" class="viewer-status-group">
+        <span id="live-log-status-pill" class="badge badge-ghost status-pill">
+          <span class="status status-xs status-neutral" aria-hidden="true"></span>
+          <span id="live-log-status" role="status"></span>
+        </span>
+        <span id="live-log-count" class="badge badge-ghost count-pill"></span>
+      </div>
+    </header>
+
+    <div id="log-view-modes" class="viewer-modes" role="group">
+      <button id="show-live-logs" type="button" class="btn btn-sm btn-active" aria-controls="live-logs" aria-pressed="true" data-i18n="logViewer.history.liveMode"></button>
+      <button id="show-log-history" type="button" class="btn btn-sm" aria-controls="log-history" aria-pressed="false" data-i18n="logViewer.history.savedMode"></button>
+    </div>
+
+    <section id="live-logs" class="card card-border viewer-panel" aria-labelledby="show-live-logs">
+      <div class="viewer-toolbar">
+        <div class="toolbar-filters">
+          <select id="live-log-level" class="select select-xs"></select>
+          <input id="live-log-filter" type="search" class="input input-xs" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="toolbar-actions">
+          <button id="live-log-bottom" type="button" class="btn btn-xs is-hidden"></button>
+          <button id="live-log-clear" type="button" class="btn btn-xs btn-ghost"></button>
+        </div>
+      </div>
+
+      <section id="live-log-scroll" tabindex="0" aria-labelledby="show-live-logs">
+        <ol id="live-log-events" class="list"></ol>
+        <div id="live-log-empty" class="viewer-empty" aria-hidden="false">
+          <span class="status status-sm status-info" aria-hidden="true"></span>
+          <p id="live-log-empty-text"></p>
+        </div>
+      </section>
+    </section>
+
+    <section id="log-history" class="card card-border viewer-panel" aria-labelledby="show-log-history" hidden>
+      <div class="viewer-toolbar history-controls">
+        <label>
+          <span data-i18n="logViewer.history.file"></span>
+          <select id="history-log-file" class="select select-sm" disabled></select>
+        </label>
+        <button id="refresh-log-history" type="button" class="btn btn-sm" data-i18n="logViewer.history.refresh"></button>
+      </div>
+      <section class="history-content" tabindex="0" aria-labelledby="show-log-history">
+        <p id="history-status" role="status"></p>
+        <p id="history-log-source" class="viewer-source"></p>
+        <pre id="history-log-lines"></pre>
+        <section class="history-section" aria-labelledby="external-log-title">
+          <h2 id="external-log-title" data-i18n="logViewer.history.externalTitle"></h2>
+          <label class="external-picker">
+            <span data-i18n="logViewer.history.filePicker"></span>
+            <input id="external-log-file" class="file-input file-input-sm" type="file" accept=".log,.txt,.jsonl,text/plain">
+          </label>
+          <p id="external-log-status" role="status"></p>
+          <p id="external-log-source" class="viewer-source"></p>
+          <pre id="external-log-preview" tabindex="0" hidden></pre>
+        </section>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

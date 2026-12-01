@@ -7,7 +7,7 @@ use super::{
     source::{contention, diagnostic, migrated_view, readonly, version},
 };
 use crate::server::database;
-use crate::server::metadata::{Snapshot, configuration, history, installs, personal};
+use crate::server::metadata::{Snapshot, configuration, directory_imports, history, installs, personal, rebuild::Origin};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::{ffi::OsStr, fs::File, io, os::unix::fs::MetadataExt};
@@ -77,6 +77,9 @@ impl Capture<'_> {
         if no_main(&files) {
             // 孤立日志不是可打开的库，旧式配置投影仍可独立检查。
             report_orphan(&files, &self.root, snapshot);
+            if files[1..].iter().all(Option::is_none) {
+                missing(snapshot, &self.root, self.data)?;
+            }
             return personal::capture_legacy(self.config, None, snapshot);
         }
         let result = self.read_committed(snapshot);
@@ -105,16 +108,54 @@ impl Capture<'_> {
             AND (SELECT application_id FROM pragma_application_id)=0";
         let empty: bool = db.query_row(blank_header, [], database::first_column).map_err(super::sql)?;
         if empty {
+            missing(snapshot, &self.root, self.data)?;
             return personal::capture_legacy(self.config, None, snapshot);
         }
         // 结构核验失败时仅展示可验证的独立记录，不建立 schema 可信头。
-        let source_version = version(&db).inspect_err(|_| personal::capture_readable(&db, snapshot))?;
+        let source_version = match version(&db) {
+            Ok(version) => version,
+            Err(error) => return self.incompatible(&db, error, snapshot),
+        };
         identified(self.config, &self.root)?;
         if source_version == database::current_version() {
             // 当前库直接投影原事务，避免迁移副本掩盖现有的业务值。
             return project((self.data, self.config), &db, snapshot);
         }
         migrated_view(&db, |reading| project((self.data, self.config), reading, snapshot))
+    }
+
+    fn incompatible(&self, db: &Connection, error: io::Error, snapshot: &mut Snapshot) -> io::Result<()> {
+        if error.kind() == io::ErrorKind::Unsupported {
+            if !database::pre_refactor(db).map_err(io::Error::other)? {
+                snapshot.rebuild = Some(Origin::Blocked(diagnostic(&error)));
+                return Err(error);
+            }
+            // 只在私有副本解释已冻结的旧历史，不向原库补写历史、表或事务。
+            let legacy = self.legacy_rows(db, snapshot);
+            snapshot.rebuild = Some(legacy.err().map_or(Origin::Known, |e| Origin::Blocked(e.to_string())));
+            report(snapshot, "已识别重构前的数据库；请预览并确认重建新库".into(), Some(&self.root));
+            return Ok(());
+        }
+        personal::capture_readable(db, snapshot);
+        // 已知历史但局部损坏时，只读取定义仍完全吻合的登记表，不执行源库提供的迁移。
+        if let Ok(version) = database::verify_history(db)
+            && database::known_table(db, version, directory_imports::KIND).map_err(io::Error::other)?
+        {
+            directory_imports::capture(self.data, db, snapshot)?;
+        }
+        let authorized = super::source::settled(db).and_then(|()| disk_settled(self.data, Some(db)));
+        snapshot.rebuild = Some(authorized.err().map_or(Origin::Readable, |e| Origin::Blocked(e.to_string())));
+        Err(error)
+    }
+
+    fn legacy_rows(&self, db: &Connection, snapshot: &mut Snapshot) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let stage = tempfile::Builder::new().permissions(std::fs::Permissions::from_mode(0o700)).tempdir()?;
+        let path = stage.path().join(DATABASE_FILE);
+        database::stage_pre_refactor(db, &path).map_err(io::Error::other)?;
+        let copy = readonly(&path)?;
+        disk_settled(self.data, Some(&copy))?;
+        project_rows((self.data, self.config), &copy, snapshot)
     }
 }
 
@@ -128,11 +169,43 @@ pub(super) fn before_publication((data, config): (&Path, &Path), writer: Option<
     Ok(snapshot)
 }
 
-fn project((data, config): (&Path, &Path), db: &Connection, snapshot: &mut Snapshot) -> io::Result<()> {
-    // 只有各业务投影均完成，才发布代表当前结构通过核验的 schema 项。
+fn disk_settled(data: &Path, db: Option<&Connection>) -> io::Result<()> {
+    // 即使主库丢失，磁盘上的下载请求仍可能独立持有工作区。
+    crate::server::download::check_moving_targets(&data.join("cache"), db, |_| true)
+}
+
+fn missing(snapshot: &mut Snapshot, root: &File, data: &Path) -> io::Result<()> {
+    let guard = disk_settled(data, None);
+    snapshot.rebuild = Some(guard.err().map_or(Origin::Missing, |e| Origin::Blocked(e.to_string())));
+    snapshot.witnesses.insert((KIND.into(), KEY.into()), witness(root)?);
+    Ok(())
+}
+
+fn project_rows((data, config): (&Path, &Path), db: &Connection, snapshot: &mut Snapshot) -> io::Result<()> {
     personal::capture_db(config, db, snapshot)?;
     installs::capture_db(data, db, snapshot)?;
-    history::capture_db(data, db, snapshot)?;
+    directory_imports::capture(data, db, snapshot)?;
+    history::capture_db(data, db, snapshot)
+}
+
+pub(in crate::server::metadata) fn candidate((data, config): (&Path, &Path), path: &Path) -> io::Result<Snapshot> {
+    let db = readonly(path)?;
+    if version(&db)? != database::current_version() {
+        return Err(super::invalid("暂存数据库不是当前结构"));
+    }
+    disk_settled(data, Some(&db))?;
+    let mut snapshot = Snapshot::default();
+    project((data, config), &db, &mut snapshot)?;
+    // 稳定键上的源错误不能变成一份缺行但完整性检查通过的候选；凭据角色不是源错误。
+    if let Some((_, _, reason)) = snapshot.issues.iter().find(|(kind, _, _)| super::is_kind(kind) || history::is_kind(kind)) {
+        return Err(super::invalid(reason));
+    }
+    Ok(snapshot)
+}
+
+fn project(roots: (&Path, &Path), db: &Connection, snapshot: &mut Snapshot) -> io::Result<()> {
+    // 只有各业务投影均完成，才发布代表当前结构通过核验的 schema 项。
+    project_rows(roots, db, snapshot)?;
     snapshot.items.push(Item { kind: KIND.into(), key: KEY.into(), value: schema_value() });
     Ok(())
 }

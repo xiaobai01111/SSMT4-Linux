@@ -20,6 +20,7 @@ fn checked_plan(value: &Value) -> io::Result<Plan> {
     let target = catalog::target(&bytes, "fixture", &selection())?;
     let mut plan = Plan {
         required_launcher: None,
+        prefix_launcher: None,
         game_id: "fixture".into(),
         folder: "游戏 文件".into(),
         revision: "a".repeat(64),
@@ -113,6 +114,38 @@ fn schema_cannot_expand_execution_authority() {
         value["install"] = action;
         assert!(checked_plan(&value).is_err());
     }
+}
+
+#[test]
+fn patcher_pak_requires_exact_media_spans_and_output_tree() {
+    let mut value = target();
+    value["assets"][1]["size"] = json!(30);
+    value["install"] = json!({
+        "kind": "patcherpak",
+        "unpackedBytes": 12,
+        "packs": [{"asset": 1, "members": [
+            {"path": "Media/A", "offset": 4, "size": 8, "hash": {"md5": "a".repeat(32)}},
+            {"path": "Media/B", "offset": 15, "size": 4, "hash": {"md5": "b".repeat(32)}}
+        ]}]
+    });
+    assert_eq!(checked_plan(&value).unwrap().total_size, 4_294_967_327);
+    // 分别破坏编号、偏移、总量和两个产物的路径，再检查同一下载成员不能被两个分包引用。
+    for (path, change) in [
+        ("/install/packs/0/asset", json!(2)),
+        ("/install/packs/0/members/1/offset", json!(11)),
+        ("/install/packs/0/members/1/offset", json!(u64::MAX)),
+        ("/install/packs/0/members/1/path", json!("media/B")),
+        ("/install/packs/0/members/1/path", json!("游戏 文件/Run.exe")),
+        ("/install/packs/0/members/1/path", json!("../external")),
+        ("/install/unpackedBytes", json!(11)),
+    ] {
+        let mut bad = value.clone();
+        *bad.pointer_mut(path).unwrap() = change;
+        assert!(checked_plan(&bad).is_err(), "{path}");
+    }
+    let repeated = value["install"]["packs"][0].clone();
+    value["install"]["packs"].as_array_mut().unwrap().push(repeated);
+    assert!(checked_plan(&value).is_err());
 }
 
 // 默认项故意使用空渠道和画质，覆盖没有区服概念的独立游戏。
@@ -220,6 +253,19 @@ fn replay_binds_the_exact_journal_bytes() {
     let mut stream = fs::OpenOptions::new().append(true).open(&file).unwrap();
     stream.write_all(b" ").unwrap();
     assert!(Plan::load(&task, &digest).is_err());
+}
+
+#[test]
+fn installer_prefix_candidate_is_an_exact_relative_executable() {
+    let mut value = target();
+    value["install"] = json!({"kind":"installer","setup":"游戏 文件/Run.exe","entrySha256":"f".repeat(64),
+        "prefixEntry":"Program Files/示例/Start.exe"});
+    assert_eq!(checked_plan(&value).unwrap().install.prefix_entry(), Some("Program Files/示例/Start.exe"));
+    // 不能把绝对盘符、父目录或非程序文件登记为可验收的位置。
+    for invalid in ["C:/Start.exe", "../Start.exe", "Start.dll"] {
+        value["install"]["prefixEntry"] = json!(invalid);
+        assert!(checked_plan(&value).is_err(), "{invalid}");
+    }
 }
 
 #[test]

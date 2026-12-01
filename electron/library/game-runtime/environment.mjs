@@ -139,10 +139,11 @@ function compatibilityEnvironment(context, runtime, files) {
   if (!runtime.proton.disableD3d12 && runtime.vkd3d.version !== 'disabled') vkd3dEnvironment(env, runtime.vkd3d, inherited)
 }
 
-export function launchEnvironment(config, files, inherited = process.env) {
+export function launchEnvironment({ config, target }, files, inherited = process.env) {
   // 环境仅交给游戏子进程，桌面进程及后续其他游戏读取的环境不会被改写。
   const env = Object.fromEntries(Object.entries(inherited).filter(([key]) => allowed(key)))
-  const written = {}
+  // 仅已应用的安装回执提供这两个默认值，不改变宿主或其他游戏的环境。
+  const written = target?.steamDeck === true ? { STEAMDECK: '1', SteamOS: '1' } : {}
   const { runtime, launch } = config
   const appId = steamId(runtime.steamAppId)
   if (appId) Object.assign(written, { SteamAppId: appId, SteamGameId: appId })

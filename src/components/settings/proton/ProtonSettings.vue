@@ -7,10 +7,10 @@ import 'daisyui/components/select.css'
 import ProtonFamilyPanel from '@/components/settings/proton/ProtonFamilyPanel.vue'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import { useProtonManager } from '@/composables/useProtonManager'
-import { groupProtonVersions } from '@/proton'
-import { showMessage } from '@/feedback'
-import { versionKindLabel, type ProtonImport, type VersionKind } from '@/desktop'
+import { useProtonManager } from '@/composables/settings/useProtonManager'
+import { groupProtonVersions } from '@/features/runtime/proton'
+import { showMessage } from '@/features/feedback/notifications'
+import { versionKindLabel, type ProtonImport, type VersionKind } from '@/desktop/bridge'
 
 const props = withDefaults(defineProps<{ kind?: VersionKind }>(), { kind: 'proton' })
 const t = useUiText()

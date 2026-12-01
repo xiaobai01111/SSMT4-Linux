@@ -27,13 +27,13 @@ mod version_check;
 pub use version_check::program_version;
 
 pub use config::ui_preferences;
-pub use database::database_command;
+pub use database::{DATABASE_USAGE, database_command};
 #[cfg(ssmt4_database_dev)]
 pub use database::ui_onboarding;
 pub use game_launch::ui_game_profile;
 // 桌面助手读写与游戏启动共用的导入器设置，不在此执行游戏。
 pub use migoto::ui_migoto;
-pub use resource_updater::{resource_command, update_resources_from_git};
+pub use resource_updater::{RESOURCE_UPDATE_USAGE, resource_command, update_resources_from_git};
 // 存储助手与宿主在同一处取得有效布局和生命周期锁。
 pub use filesystem::locations::{desktop_profile, storage_session, ui_storage};
 pub(crate) use system::library_probe_exit;

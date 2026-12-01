@@ -1,7 +1,7 @@
 import { expect, vi } from 'vitest'
 import { nextTick } from 'vue'
 import { translate } from '../../../locales/translate.mjs'
-import type { GameInstallStatus, GameResource } from '../../../src/desktop'
+import type { GameInstallStatus, GameResource } from '../../../src/desktop/bridge'
 
 export const t = (key: string, params?: Record<string, string | number>) => translate('zh-CN', key, params)
 
@@ -51,8 +51,23 @@ export const installed = {
   online: true, channel: 'global', quality: 'high', version: '2.1.0',
 } satisfies NonNullable<GameInstallStatus['installed']>
 
+export const importedDirectory = {
+  jobId: '9223372036854775807', root: '/external/资料盘/Atlas Copy', gameDir: '/managed/Game/Atlas',
+  prefix: '/managed/Game/Prefix', channel: 'global', entry: 'Client/Binaries/Game.exe',
+  associated: false, state: 'ready', windowsPath: null, prefixLauncher: false,
+} satisfies NonNullable<GameInstallStatus['imported']>
+
+// 渠道与文件名均为样例，防止设置页按产品身份推断安装器。
+export const guidedGame = {
+  gameId: 'orbit-odyssey',
+  installation: {
+    ...installed, gameDir: '/games/Orbit {Trial}', prefix: '/prefixes/orbit', channel: 'preview-cabinet',
+    prefixLauncher: { name: 'Orbit Desk', path: 'Program Files/Orbit Desk/OrbitHub.exe', website: 'https://orbit.example.test/windows' },
+  },
+}
+
 // 默认是成功读取但尚未安装的状态，不等同于没有取得任何回执。
 export function installStatus(patch: Partial<GameInstallStatus> = {}): GameInstallStatus {
-  return { gameId: 'atlas', options: null, installed: null, job: null, pendingLocation: null,
-    maintenance: null, containerLogs: null, error: null, ...patch }
+  return { gameId: 'atlas', options: null, installed: null, imported: null, importChannels: [], job: null, pendingLocation: null,
+    externalUpdate: null, maintenance: null, containerLogs: null, error: null, ...patch }
 }

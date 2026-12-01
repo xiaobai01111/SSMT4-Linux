@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import 'daisyui/components/button.css'
 import 'daisyui/components/steps.css'
-import { ElDialog } from 'element-plus'
+import { ElDialog } from 'element-plus/es/components/dialog/index'
 import 'element-plus/es/components/dialog/style/css'
 import AgreementsStep from './AgreementsStep.vue'
 import EnvironmentStep from './EnvironmentStep.vue'
@@ -12,7 +12,7 @@ import RuntimeStep from './RuntimeStep.vue'
 import StorageStep from './StorageStep.vue'
 import WelcomeStep from './WelcomeStep.vue'
 import { usePreferencesStore } from '@/stores/preferences'
-import { useStorageStore } from '@/stores/storage'
+import { useStorageStore } from '@/stores/storage/locations'
 
 const props = defineProps<{ version: string, saving: boolean, completionError: string, canComplete: boolean }>()
 const emit = defineEmits<{ complete: [] }>()

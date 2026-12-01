@@ -5,6 +5,7 @@ use super::{
     Deployment, conflict,
     disk::{self, Id},
     journal::Journal,
+    product,
 };
 use crate::server::{
     download::object_identity,
@@ -14,6 +15,7 @@ use crate::server::{
 use rustix::fs::{RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize};
 use std::{
+    borrow::Cow,
     ffi::OsStr,
     fs::File,
     io::{self, Read, Write},
@@ -28,10 +30,16 @@ pub(super) struct Proof {
     file: Id,
 }
 
-// 向数据库和磁盘使用同一字段顺序与借用投影，
-// 避免版本或渠道漏写到其中一端。
-fn body(d: &Deployment<'_>) -> io::Result<Vec<u8>> {
-    Ok(serde_json::to_vec(&Receipt::from_plan(d.id, d.plan, d.sha))?)
+fn selected<'a>(d: &Deployment<'a>, j: &Journal) -> io::Result<Cow<'a, str>> {
+    match j.prefix_product(d.plan)? {
+        Some((path, _)) => Ok(Cow::Owned(product::prefix_name(path))),
+        None => Ok(Cow::Borrowed(&d.plan.entry)),
+    }
+}
+
+// 磁盘与库层使用同一持久化的入口选择，恢复不重新搜索产物位置。
+fn body(d: &Deployment<'_>, entry: &str) -> io::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(&Receipt { entry, ..Receipt::from_plan(d.id, d.plan, d.sha) })?)
 }
 
 impl Proof {
@@ -98,7 +106,7 @@ impl Proof {
 }
 
 pub(super) fn install(d: &Deployment<'_>, root: &File, j: &mut Journal) -> io::Result<()> {
-    let bytes = body(d)?;
+    let bytes = body(d, &selected(d, j)?)?;
     // 忽略或替换旧收据会掩盖目录冲突；
     // 只有同一个已保存的暂存证明可继续。
     if j.receipt.is_none() {
@@ -110,8 +118,10 @@ pub(super) fn install(d: &Deployment<'_>, root: &File, j: &mut Journal) -> io::R
     proof.check(root, &bytes)
 }
 
-pub(super) fn check(d: &Deployment<'_>, root: &File, j: &Journal) -> io::Result<()> {
+pub(super) fn check<'a>(d: &Deployment<'a>, root: &File, j: &Journal) -> io::Result<Cow<'a, str>> {
     // 重启时既核对归属又核对回执字段，不能从数字目录名重建登记。
     let receipt = j.receipt.as_ref().ok_or_else(|| conflict(RECEIPT))?;
-    receipt.check(root, &body(d)?)
+    let entry = selected(d, j)?;
+    receipt.check(root, &body(d, &entry)?)?;
+    Ok(entry)
 }

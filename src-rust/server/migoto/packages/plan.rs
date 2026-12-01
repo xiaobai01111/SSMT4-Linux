@@ -112,6 +112,7 @@ impl PackagePlan {
             expected_length: Some(member.size),
             sha256: member.sha256,
             md5: None,
+            launcher_installer: false,
             chunks: None,
             connections: None,
             bytes_per_second: None,
