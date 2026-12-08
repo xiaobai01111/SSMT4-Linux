@@ -1,7 +1,7 @@
 //! 宿主拥有下载服务锁之后才恢复维护回执；旧运行记录不能授权再次卸载或执行规则。
 use super::{Maintenance, Worklist};
 use crate::server::database::Database;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use std::io;
 
 impl Worklist {
@@ -28,6 +28,19 @@ impl Worklist {
             return Err(io::Error::other("游戏维护回执缺失或已经结算"));
         }
         Ok(())
+    }
+
+    pub(super) fn verification(db: &Database, (game, job): (&str, i64), run: i64) -> io::Result<Maintenance> {
+        // 旧代或其他操作的回执不代表当前游戏已核验；只读指定运行对应的持久快照。
+        let conn = db.read_connection().map_err(io::Error::other)?;
+        let sql = "SELECT r.report FROM game_maintenance_runs r JOIN game_installations i
+            ON i.game_id=r.game AND i.job_id=r.job_id
+            WHERE r.run_id=?1 AND r.game=?2 AND r.job_id=?3 AND json_extract(r.report,'$.action')='verify'";
+        let selected = conn.query_row(sql, params![run, game, job], |r| r.get(0)).optional().map_err(io::Error::other)?;
+        let body: String = selected.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "该安装已变更，或本次文件校验回执不可用"))?;
+        let mut report: Maintenance = serde_json::from_str(&body)?;
+        report.run_id = Some(run.to_string());
+        Ok(report)
     }
 
     pub(in crate::server::game_install::service) fn restore(db: &Database) -> io::Result<Self> {

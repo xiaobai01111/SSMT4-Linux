@@ -1,5 +1,6 @@
 //! CLI 和受限窗口共用同一离线执行器，早于 Config/Database 打开；普通页面拿不到载荷。
 mod archive;
+mod browser_check;
 mod interactive;
 mod safe_repair;
 
@@ -14,6 +15,9 @@ use std::{
 /// 只有导出接受宿主选定的目录；浏览器子命令另有档案授权。
 pub fn ui_metadata(args: &[OsString], input: impl Read, out: impl Write) -> io::Result<()> {
     let parts = args.iter().map(|s| s.to_str().ok_or_else(|| invalid("参数不是 UTF-8"))).collect::<io::Result<Vec<_>>>()?;
+    if matches!(parts.first().copied(), Some("browser-source-target" | "browser-source-result")) {
+        return serde_json::to_writer(out, &browser::source_command(&parts, input)).map_err(Into::into);
+    }
     if parts.first().is_some_and(|s| s.starts_with("browser-")) {
         return browser::command(args, input, out);
     }
@@ -39,10 +43,19 @@ fn dispatch(parts: &[&str], input: impl Read) -> io::Result<Value> {
 // 写入选择和实际应用是不同动作；只有后者须先取得独占布局租约。
 fn recovery(parts: &[&str], input: impl Read) -> io::Result<Value> {
     match parts {
-        ["safe-repair"] => safe_repair::run(),
         ["rebuild", flags @ ..] => queue(input.take(1_048_577), browser_available(flags)?, plan::rebuild),
         ["rebuild-browser-profile"] => queue(input.take(1_048_577), true, plan::rebuild_profile),
         ["plan", flags @ ..] => queue(input.take(1_048_577), browser_available(flags)?, plan::select),
+        ["check-browser-offline"] => browser_check::run(),
+        _ => repairs(parts),
+    }
+}
+
+// 派生修复和独立取证不接收计划载荷，也不进入计划排队流程。
+fn repairs(parts: &[&str]) -> io::Result<Value> {
+    match parts {
+        ["safe-repair"] => safe_repair::run(),
+        ["repair-game-evidence", key, report] => super::game_archive::run(key, report),
         _ => control(parts),
     }
 }
@@ -149,9 +162,23 @@ fn queue<T: serde::de::DeserializeOwned>(
     if input.limit() == 0 {
         return Err(invalid("恢复请求过长"));
     }
-    observe(browser, |store, report| {
+    let complete = |store: &mut Store, report| {
         submit(store, report, req)?;
         session::current(store)?.ok_or_else(|| invalid("尚未完成启动校验"))
+    };
+    with_observer(browser, |source| {
+        let mut store = required()?;
+        let compare_archive = browser && session::browser_offline_report(&store)?;
+        if !compare_archive {
+            let report = source.snapshot(&store)?;
+            return complete(&mut store, report);
+        }
+        // 独占检查不授权恢复。再次读取同一档案，由已有选择校验确认报告未过期。
+        browser::archive_check(&mut store, |store, profile| {
+            let report = source.snapshot(store)?;
+            profile.verify_handoff()?;
+            complete(store, report)
+        })
     })
 }
 // 取消也写入恢复库；共享布局租约保证不会和独占执行器交叉发布。

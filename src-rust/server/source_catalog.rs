@@ -46,17 +46,32 @@ fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
+// 两个工作树入口固定目录后再打开叶文件；权限错误不能被当作可选文件缺失。
+fn worktree_bytes(folder: &Path, name: &str) -> io::Result<Option<Vec<u8>>> {
+    match super::filesystem::open_existing(folder) {
+        Ok(directory) => read_optional(&descriptor(&directory).join(name)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// 从已选开发资源目录的父目录读取项目版本，不访问资源仓库的发布源清单。
 pub(super) fn worktree_version_file(resources: &Path) -> io::Result<(PathBuf, Vec<u8>)> {
     let project = resources.parent().expect("开发资源目录有项目父目录");
     let name = crate::project_version::VERSION_FILE;
     let path = project.join(name);
     // 同活动目录一样拒绝父目录和文件链接，不向生产副本回退。
-    let bytes = super::filesystem::open_existing(project)
-        .and_then(|dir| read_optional(&descriptor(&dir).join(name)))
+    let bytes = worktree_bytes(project, name)
         .and_then(|read| read.ok_or_else(|| io::ErrorKind::NotFound.into()))
         .map_err(|e| io::Error::new(e.kind(), format!("读取工作树版本失败 {}：{e}", path.display())))?;
     Ok((path, bytes))
+}
+
+pub(super) fn worktree_program_sources(resources: &Path) -> io::Result<Catalog> {
+    let folder = resources.join(FOLDER);
+    // 显式联网也只读取选定的工作树，不回退到当前目录或安装副本。
+    let bytes = worktree_bytes(&folder, NAME)?;
+    Ok(Catalog { path: folder.join(NAME), bytes: bytes.unwrap_or_else(|| EMPTY.to_vec()) })
 }
 
 /// 程序发布源有独立的配置目录。浏览器只可申请编辑当前助手实际使用的配置。

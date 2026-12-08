@@ -19,6 +19,10 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const BAD_RECORD: &str = "Chromium 用户数据格式无法完整校验，原件未修改";
 const NEEDS_URL: &str = "书签包含带凭据的地址；需重新配置，原件未修改";
 
+pub(super) fn role_read_failed(reason: &str) -> bool {
+    matches!(reason, BAD_RECORD | NEEDS_URL)
+}
+
 /// 完整读数包含已校验值、无法读取的角色以及需要重配的凭据标签。
 #[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,7 +51,7 @@ impl Records {
 
     fn validate_record(&self, record: &str, value: &Value) -> io::Result<()> {
         let role = Role::from_name(record)?;
-        if self.unreadable.contains(record) {
+        if self.blocked(record) {
             return Err(bad_record());
         }
         validate_role(role, value)

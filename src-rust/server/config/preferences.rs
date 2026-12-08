@@ -34,7 +34,8 @@ impl Appearance {
         if let Some(range) = self.ranges.get(key) {
             return range.bounded_value(text).is_some();
         }
-        let boolean = self.switches.contains_key(key) || matches!(key, "closeToTray" | "confirmExit" | "checkUpdatesOnStart");
+        let boolean =
+            self.switches.contains_key(key) || matches!(key, "closeToTray" | "confirmExit" | "checkUpdatesOnStart" | "includePrereleases");
         boolean && text.parse::<bool>().is_ok()
     }
 
@@ -86,7 +87,7 @@ fn snapshot(fields: &Settings, appearance: &Appearance) -> Value {
     let enabled = |key| fields.get(key).is_some_and(|value| value == "true");
     json!({ "theme": theme, "language": language, "appearance": appearance.snapshot(fields),
         "closeToTray": enabled("closeToTray"), "confirmExit": enabled("confirmExit"),
-        "checkUpdatesOnStart": enabled("checkUpdatesOnStart") })
+        "checkUpdatesOnStart": enabled("checkUpdatesOnStart"), "includePrereleases": enabled("includePrereleases") })
 }
 
 /// 只有完成替换后的配置才能作为成功回执交还渲染进程。

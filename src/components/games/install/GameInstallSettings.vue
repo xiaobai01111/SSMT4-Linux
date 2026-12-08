@@ -8,6 +8,7 @@ import DownloadJobRow from '@/components/downloads/DownloadJobRow.vue'
 import GameRulesSettings from './GameRulesSettings.vue'
 import GameDirectoryBinding from './GameDirectoryBinding.vue'
 import GameDirectoryUpdate from './GameDirectoryUpdate.vue'
+import GameManagedRepair from './GameManagedRepair.vue'
 import GameReleasePicker from './GameReleasePicker.vue'
 import { errorText, type DownloadControl, type GameInstallStatus, type GameReleaseChoice } from '@/desktop/bridge'
 import { showNotification } from '@/features/feedback/notifications'
@@ -18,7 +19,7 @@ import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
 const props = defineProps<{
   gameId?: string, gameName?: string, status: GameInstallStatus | null, readError: string, reading: boolean,
   refresh: (id?: string) => Promise<void>,
-  startLauncher?: () => Promise<void>,
+  startLauncher?: (jobId: string) => Promise<void>, launcherBusy?: boolean,
 }>()
 const t = useUiText(), jobs = useVersionJobsStore()
 const canReadStatus = import.meta.client && Boolean(window.ssmt4Desktop?.downloads)
@@ -29,9 +30,11 @@ const installed = computed(() => props.status?.installed)
 const imported = computed(() => props.status?.imported)
 const launcher = computed(() => installed.value?.entryInPrefix === true)
 const launcherStatus = computed(() => installed.value?.online ? 'game.import.launcherReady' : 'game.import.launcherOffline')
-const publisher = computed(() => launcher.value || imported.value?.associated || imported.value?.prefixLauncher)
+const publisher = computed(() => launcher.value || installed.value?.prefixLauncher || imported.value?.prefixLauncher)
 // 关联正文离线不妨碍独立安装的官方启动器使用自己的 Prefix。
-const launcherOnline = computed(() => launcher.value ? installed.value?.online : imported.value?.state === 'ready')
+const launcherJob = computed(() => launcher.value || installed.value?.prefixLauncher
+  ? installed.value?.online ? installed.value.jobId : undefined
+  : imported.value?.state === 'ready' && imported.value.prefixLauncher ? imported.value.jobId : undefined)
 const bodyUnavailable = computed(() => imported.value && imported.value.state !== 'ready')
 const importTone = computed(() => {
   const state = imported.value?.state
@@ -66,8 +69,10 @@ const maintenanceIssue = computed(() => {
   return item?.phase === 'failed' || item?.phase === 'interrupted' ? item : null
 })
 const updating = computed(() => ['checking', 'applying'].includes(props.status?.externalUpdate?.phase ?? ''))
-const locked = computed(() => pending.value || props.reading || updating.value || maintenance.value?.phase === 'running' ||
+const maintenanceLocked = computed(() => pending.value || props.reading || updating.value || maintenance.value?.phase === 'running' ||
   (!!props.gameId && gameMaintenanceState.has(props.gameId)))
+const repairPhase = computed(() => props.status?.repair?.phase)
+const locked = computed(() => maintenanceLocked.value || repairPhase.value === 'checking' || repairPhase.value === 'applying')
 const logs = computed(() => props.status?.containerLogs)
 watch(target, () => { confirmId.value = '' })
 // 破坏性确认先聚焦“取消”，不让触发卸载的回车键顺势落在确认按钮上。
@@ -215,16 +220,23 @@ function maintain(action: 'verify' | 'uninstall', jobId: string) {
       <DownloadJobRow :key="job.jobId" :job="job" featured :pending="locked || jobs.pending.has(job.jobId)" @control="control" />
     </section>
 
+    <section v-if="status && status.gameId === gameId && installed && (!imported || launcher)" class="card card-border install-card">
+      <h3 class="card-title">{{ t('dataRecovery.gameVerify.repairTitle') }}</h3>
+      <GameManagedRepair :key="`${status.gameId}:${installed.jobId}`" :status="status" :disabled="maintenanceLocked"
+        :refresh="refresh" :start-launcher="startLauncher" :launcher-busy="launcherBusy" />
+    </section>
+
     <GameDirectoryBinding v-if="status && (imported || (canBindDirectory && !job && (!installed || launcher)))"
       :status="status" :locked="locked" :execute="execute" />
 
-    <section v-if="publisher && (launcher || !bodyUnavailable)" class="card card-border install-card">
+    <section v-if="publisher && (launcher || !bodyUnavailable) && repairPhase !== 'publisherOnly'" class="card card-border install-card">
       <h3 class="card-title">{{ t(bodyUnavailable ? 'game.import.launcher' : 'game.update.title') }}</h3>
       <p v-if="!bodyUnavailable" class="editor-help">{{ t('game.update.publisherHint') }}</p>
       <div class="card-actions">
-        <button type="button" class="btn btn-sm" :disabled="locked || !launcherOnline || !startLauncher" @click="startLauncher?.()">
+        <button v-if="startLauncher && launcherJob" type="button" class="btn btn-sm" :disabled="locked || launcherBusy" @click="startLauncher(launcherJob)">
           {{ t(bodyUnavailable ? 'game.import.startLauncher' : 'game.update.openLauncher') }}
         </button>
+        <p v-else>{{ t('dataRecovery.gameVerify.launcherUnavailable') }}</p>
       </div>
     </section>
     <GameDirectoryUpdate v-else-if="!publisher && status && imported" :key="`${status.gameId}:${imported.jobId}`"

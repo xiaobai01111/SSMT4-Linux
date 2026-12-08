@@ -57,6 +57,38 @@ export function readDirectoryUpdate(args) {
   return target && args.length === 5 && count(offset) && offset <= 0xffffffff ? { ...target, offset } : null
 }
 
+const repairWithPlan = new Set(['ready', 'applying', 'interrupted', 'complete'])
+const repairWithoutPlan = new Set(['checking', 'publisherOnly', 'insufficientEvidence'])
+
+function repairProgress(value, phase) {
+  if (value === undefined) return true
+  const stages = phase === 'checking' ? ['scanning'] : ['downloading', 'rechecking', 'writing', 'verifying']
+  if (!value || !['checking', 'applying'].includes(phase) || !stages.includes(value.stage)
+      || !count(value.completed) || !count(value.total) || value.completed > value.total) return false
+  if (value.currentFile !== undefined && (!value.currentFile || !relativeEntry(value.currentFile))) return false
+  return (value.fileBytes === undefined && value.fileSize === undefined)
+    || (count(value.fileBytes) && count(value.fileSize) && value.fileBytes <= value.fileSize && Boolean(value.currentFile))
+}
+
+function validManagedRepair({ repair, installed }) {
+  // 旧宿主可以不返回此功能；非空回执必须绑定当前安装，不能借旧任务的计划授权。
+  if (repair == null) return true
+  if (!positiveId(repair.jobId) || repair.jobId !== installed?.jobId || !absolutePath(installed.gameDir)
+      || !choice(installed.channel) || !choice(installed.quality) || !updateToken(repair.token)) return false
+  const { phase, version, missingFiles, downloadBytes, error, progress } = repair
+  if ((error !== undefined && (typeof error !== 'string' || !error.trim())) || !repairProgress(progress, phase)) return false
+  const noPlan = version === undefined && missingFiles === undefined && downloadBytes === undefined
+  const plan = choice(version) && Boolean(version.trim()) && count(missingFiles) && count(downloadBytes)
+  if (repairWithPlan.has(phase)) return plan && missingFiles > 0 && (phase === 'interrupted' || error === undefined)
+  if (phase === 'healthy') return plan && missingFiles === 0 && downloadBytes === 0 && error === undefined
+  if (repairWithoutPlan.has(phase)) return noPlan && (phase !== 'checking' || error === undefined)
+  return (phase === 'failed' || phase === 'cancelled') && (noPlan || (plan && (missingFiles > 0 || downloadBytes === 0)))
+}
+
+export function validRepairFiles(request, value) {
+  return validUpdateFiles(request, value) && value.items.every(item => item.kind === 'add')
+}
+
 // 离线仍有登记和路径；缺失字段不能解释成“未导入”或普通目录。
 function validImport(value) {
   if (value === null) return true
@@ -81,6 +113,7 @@ export function validGameStatus({ gameId }, value) {
   return value.gameId === gameId && validImport(value.imported)
     && Array.isArray(value.importChannels) && value.importChannels.every(choice)
     && validDirectoryUpdate(value.externalUpdate)
+    && validManagedRepair(value)
     && (value.error === null || (typeof value.error === 'string' && Boolean(value.error.trim())))
 }
 

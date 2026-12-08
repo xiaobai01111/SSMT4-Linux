@@ -48,6 +48,8 @@ impl Context<'_> {
         match current {
             Some(item) if installs::is_kind(&row.kind) => installs::safe_accept(old, item),
             Some(_) => true,
+            // 登记消失不能证明用户卸载；只有卸载事务的回执能结算删除。
+            None if installs::is_kind(&row.kind) => false,
             None => self.confirmed_absence(&row.kind),
         }
     }

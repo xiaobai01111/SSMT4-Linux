@@ -1,6 +1,8 @@
-//! 官方 latest 接口返回 404 时，只有同仓库的发布列表能区分预发布和无发布。
+//! 仅从受信的官方发布列表判定发布类型；普通检测只在 latest 返回 404 后查询列表。
 
+use super::Source;
 use crate::server::http;
+use semver::Version;
 use serde_json::Value;
 use std::{io, mem};
 use ureq::{
@@ -12,10 +14,21 @@ use url::Url;
 // 列表附带说明和附件元数据；和其他 GitHub 发布列表一样逐页限制正文大小。
 const PAGE_LIMIT: u64 = 16 * 1024 * 1024;
 
-pub(super) enum Release {
-    Stable(String),
-    Preview(String),
-    Unavailable,
+pub(super) struct Release {
+    pub tag: String,
+    pub prerelease: bool,
+    pub version: Option<Version>,
+}
+
+impl Release {
+    fn ranks_below(&self, version: Option<&Version>, prerelease: bool, tag: &str) -> bool {
+        let order = match (version, self.version.as_ref()) {
+            (Some(candidate), Some(current)) => candidate.cmp_precedence(current),
+            _ => version.is_some().cmp(&self.version.is_some()),
+        };
+        // 版本优先级相同时先展示正式发布，再按原标签固定展示结果，而不是采用 API 顺序。
+        order.then_with(|| (self.prerelease, self.tag.as_str()).cmp(&(prerelease, tag))).is_gt()
+    }
 }
 
 pub(super) fn list_url(latest: &Url) -> Option<Url> {
@@ -44,35 +57,64 @@ pub(super) fn fetch_page(agent: &Agent, url: &Url) -> io::Result<Response<Body>>
     request.call().map_err(io::Error::other)
 }
 
-pub(super) fn release(mut list: Url, pointer: &str, mut fetch: impl FnMut(&Url) -> io::Result<Response<Body>>) -> io::Result<Release> {
-    let mut page = 1;
-    let mut preview = None;
-    loop {
-        // Link 只表示有下页，绝不向响应提供的域名或仓库发送请求。
-        list.query_pairs_mut().clear().append_pair("per_page", "100").append_pair("page", &page.to_string());
-        let (entries, next) = read_page(fetch(&list)?)?;
-        if entries.is_empty() && (page != 1 || next) {
-            return Err(io::Error::other("GitHub 发布列表缺少分页条目"));
+impl Source {
+    // 两种通道共用分页契约，只有选择候选与提前结束的条件不同。
+    pub(super) fn list(
+        &self,
+        mut list: Url,
+        include_prereleases: bool,
+        mut fetch: impl FnMut(&Url) -> io::Result<Response<Body>>,
+    ) -> io::Result<Option<Release>> {
+        let mut page = 1;
+        let mut best: Option<Release> = None;
+        loop {
+            // Link 只表示有下页，绝不向响应提供的域名或仓库发送请求。
+            list.query_pairs_mut().clear().append_pair("per_page", "100").append_pair("page", &page.to_string());
+            let (entries, next) = read_page(fetch(&list)?, page == 1)?;
+            for entry in entries {
+                if self.consider_release(entry, include_prereleases, &mut best)? {
+                    return Ok(best);
+                }
+            }
+            // 预发布通道须穷尽各页，不能从第一页推断最高版本。
+            if !next {
+                return Ok(best);
+            }
+            page += 1;
         }
-        if let Some(stable) = candidates(entries, pointer, &mut preview)? {
-            return Ok(Release::Stable(stable));
+    }
+
+    // 返回 true 表示只找正式版的调用已拿到第一条正式发布，可以停止翻页。
+    fn consider_release(&self, mut entry: Value, previews: bool, best: &mut Option<Release>) -> io::Result<bool> {
+        if flag(&entry, "draft")? {
+            return Ok(false);
         }
-        // 预发布和空列表都需要确认没有剩余页；后续失败仍按失败处理。
-        if !next {
-            return Ok(preview.map_or(Release::Unavailable, Release::Preview));
+        let prerelease = flag(&entry, "prerelease")?;
+        let tag = tag(&mut entry, &self.tag_pointer)?;
+        if !previews && prerelease && best.is_some() {
+            return Ok(false);
         }
-        page += 1;
+        let version = super::published_version(tag, self.tag_prefix.as_deref());
+        if previews && best.as_ref().is_some_and(|old| !old.ranks_below(version.as_ref(), prerelease, tag)) {
+            return Ok(false);
+        }
+        *best = Some(Release { tag: mem::take(tag), prerelease, version });
+        Ok(!previews && !prerelease)
     }
 }
 
-fn read_page(mut response: Response<Body>) -> io::Result<(Vec<Value>, bool)> {
+fn read_page(mut response: Response<Body>, first: bool) -> io::Result<(Vec<Value>, bool)> {
     // 206、重定向和无正文的响应都不是完整发布列表。
     let status = response.status();
     if status != StatusCode::OK || response.headers().contains_key(header::CONTENT_RANGE) {
         return Err(io::Error::other(format!("GitHub 未返回完整发布列表 (HTTP {})", status.as_u16())));
     }
     let next = next_page(response.headers())?;
-    let entries = serde_json::from_slice(&http::read_body(response.body_mut(), PAGE_LIMIT)?)?;
+    let entries: Vec<Value> = serde_json::from_slice(&http::read_body(response.body_mut(), PAGE_LIMIT)?)?;
+    // 只有第一页且无后继时，空数组才是完整的「无发布」。
+    if entries.is_empty() && (!first || next) {
+        return Err(io::Error::other("GitHub 发布列表缺少分页条目"));
+    }
     Ok((entries, next))
 }
 
@@ -95,24 +137,6 @@ fn next_relation(link: &str) -> io::Result<bool> {
         Some("rel=\"prev\"" | "rel=\"first\"" | "rel=\"last\"") => Ok(false),
         _ => Err(io::Error::other("GitHub 发布列表分页头无效")),
     }
-}
-
-fn candidates(entries: Vec<Value>, pointer: &str, preview: &mut Option<String>) -> io::Result<Option<String>> {
-    for mut entry in entries {
-        // 草稿可能只对持令牌的维护者可见，不能披露标签或抢占正式版。
-        if flag(&entry, "draft")? {
-            continue;
-        }
-        let prerelease = flag(&entry, "prerelease")?;
-        let tag = tag(&mut entry, pointer)?;
-        if !prerelease {
-            return Ok(Some(mem::take(tag)));
-        }
-        if preview.is_none() {
-            *preview = Some(mem::take(tag));
-        }
-    }
-    Ok(None)
 }
 
 fn flag(release: &Value, key: &str) -> io::Result<bool> {

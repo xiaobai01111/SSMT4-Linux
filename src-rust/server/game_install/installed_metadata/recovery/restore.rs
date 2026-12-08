@@ -2,7 +2,8 @@
 //! 外置原件的发布可独立恢复，业务登记则只能由调用者在同一事务内写入。
 //! 缺少卷、目录身份或摘要的任何一项都保留现场，不试探性写入再回滚。
 use super::{
-    Blob, Record, cache_parent, check_original, completion, deploy, invalid, manifest, metadata, storage, uninstall, verify_bytes,
+    Blob, CACHE_DIRECTORY, Record, RecoverySite, cache_parent, check_original, completion, deploy, evidence, evidence_error, invalid,
+    manifest, metadata, storage, verify_bytes,
 };
 use crate::server::{
     database::first_column,
@@ -13,6 +14,7 @@ use crate::server::{
 };
 use rusqlite::{Connection, params};
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     fs::File,
     io::{self, Read},
@@ -21,8 +23,12 @@ use std::{
 
 impl Record {
     fn from_item(item: &Item) -> io::Result<Self> {
-        let record = Self::deserialize(&item.value)?;
-        if !record.matches_key(&item.key) || !record.valid_format() || !record.valid_digests() {
+        Self::from_value(&item.key, &item.value)
+    }
+
+    fn from_value(key: &str, value: &Value) -> io::Result<Self> {
+        let record = Self::deserialize(value)?;
+        if !record.matches_key(key) || !record.valid_format() || !record.valid_digests() {
             return Err(invalid("游戏恢复凭据格式或任务身份无效"));
         }
         // 收据只接受原本体相对路径，或受管 Prefix 的 C: 可执行入口。
@@ -52,11 +58,10 @@ impl Record {
     }
 
     fn check_disk(&self, data: &Path) -> io::Result<Option<File>> {
-        let (root, binding, marker) = uninstall::recovery_binding(data, &self.receipt)?;
-        if binding.as_slice() != self.binding || marker != self.marker {
-            return Err(invalid("游戏任务根、本体或收据已被替换，未重新登记"));
-        }
-        self.cache.map(|expected| verified_parent(&root, expected)).transpose()
+        let site = RecoverySite::open(data, &self.receipt)?;
+        let expected = self.binding.as_slice().try_into().map_err(|_| invalid("游戏本体绑定格式不符"))?;
+        let device = site.verify(data, (expected, self.marker))?;
+        self.cache.map(|expected| verified_parent(site.root(), expected, device)).transpose()
     }
 
     // 预检、断点探测和实际应用采用同一套格式与身份约束。
@@ -76,12 +81,33 @@ impl Record {
     }
 }
 
-fn verified_parent(root: &File, expected: [u64; 4]) -> io::Result<File> {
+fn verified_parent(root: &File, expected: [u64; 4], device: u64) -> io::Result<File> {
     let dir = cache_parent(root)?;
-    if metadata::installs::disk_identity(&dir)? != expected {
-        return Err(invalid("外置校验原件的父目录不是原对象，未重新登记"));
+    let identity = metadata::installs::disk_identity(&dir).map_err(evidence_error(CACHE_DIRECTORY))?;
+    if expected[0] != device || identity[1..] != expected[1..] {
+        return Err(evidence(CACHE_DIRECTORY));
     }
     Ok(dir)
+}
+
+// 调用方已比对逻辑字段；两份物理投影均须与同一组已固定的原件吻合。
+pub(crate) fn same_site_after_renumbering(data: &Path, key: &str, (actual, trusted): (&Value, &Value)) -> io::Result<bool> {
+    let actual = Record::from_value(key, actual)?;
+    let trusted = Record::from_value(key, trusted)?;
+    if actual.marker[0] == trusted.marker[0] {
+        return Ok(false);
+    }
+    let site = RecoverySite::open(data, &trusted.receipt)?;
+    if site.binding()?.as_slice() != actual.binding || site.marker()? != actual.marker {
+        return Ok(false);
+    }
+    let expected = trusted.binding.as_slice().try_into().map_err(|_| invalid("游戏本体绑定格式不符"))?;
+    let device = site.verify(data, (expected, trusted.marker))?;
+    match (actual.cache, trusted.cache) {
+        (None, None) => Ok(true),
+        (Some(actual), Some(trusted)) => Ok(metadata::installs::disk_identity(&verified_parent(site.root(), trusted, device)?)? == actual),
+        _ => Ok(false),
+    }
 }
 
 fn external(cache: &File, leaf: &str, digest: &str) -> io::Result<bool> {
@@ -123,6 +149,7 @@ pub(crate) fn resumable(data: &Path, item: &Item) -> io::Result<bool> {
         return Ok(false);
     };
     for (blob, is_external, leaf) in record.blobs() {
+        // 内联对象始终无发布阶段，不能把它们算作断点续作的磁盘证据。
         if is_external && external(&cache, leaf, &blob.digest)? {
             return Ok(true);
         }
@@ -191,7 +218,7 @@ pub(crate) fn restore(data: &Path, db: &Connection, item: &Item) -> io::Result<(
     Ok(())
 }
 
-fn guard_tasks(db: &Connection, row: &Installed) -> io::Result<()> {
+pub(super) fn guard_tasks(db: &Connection, row: &Installed) -> io::Result<()> {
     // 同一个业务 ID 或任务编号有未结工作时，都不能插入另一个归属关系。
     let active: bool = db
         .query_row(
@@ -247,6 +274,7 @@ fn save_registration(db: &Connection, record: &Record) -> io::Result<()> {
 fn save_originals(db: &Connection, record: &Record, cache: Option<&File>) -> io::Result<()> {
     let row = &record.receipt;
     let integrity = record.integrity.as_ref().map(|r| r.digest.as_str());
+    // 即使前置步骤已读过对象，写入 SQLite 的字节也从按摘要寻址的原件重读。
     let plan_bytes = inline(&record.plan, record.external_plan)?;
     let index_bytes = record.integrity.as_ref().map(|b| inline(b, record.external_index)).transpose()?.flatten();
     let cache_id = cache.map(object_identity).transpose()?;

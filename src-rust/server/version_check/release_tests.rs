@@ -32,13 +32,18 @@ fn linked(body: &str, links: &'static str) -> Response<Body> {
     response
 }
 
-fn fallback(source: &Source, replies: impl IntoIterator<Item = io::Result<Response<Body>>>) -> io::Result<Value> {
+fn list_report(
+    source: &Source,
+    (local, include_prereleases): (&Version, bool),
+    replies: impl IntoIterator<Item = io::Result<Response<Body>>>,
+) -> io::Result<Value> {
     let mut replies = replies.into_iter();
     let mut number = 0;
     source.resolve(
-        &Version::new(1, 0, 0),
-        // 1.0.0 是问题发生时的已装版本，404 才能进入列表解析。
+        (local, include_prereleases),
+        // 正式版只对 latest 的 404 尝试列表；预发布不查询 latest。
         |url, _| {
+            assert!(!include_prereleases, "预发布检测应直接查询发布列表");
             assert_eq!(url.as_str(), LATEST);
             Err(ureq::Error::StatusCode(404))
         },
@@ -51,6 +56,10 @@ fn fallback(source: &Source, replies: impl IntoIterator<Item = io::Result<Respon
     )
 }
 
+fn fallback(source: &Source, replies: impl IntoIterator<Item = io::Result<Response<Body>>>) -> io::Result<Value> {
+    list_report(source, (&Version::new(1, 0, 0), false), replies)
+}
+
 #[test]
 fn latest_success_remains_authoritative_for_github_and_mirrors() -> io::Result<()> {
     // 保留 JSON Pointer、配置的查询参数、标签前缀和正式版下载页。
@@ -59,7 +68,7 @@ fn latest_success_remains_authoritative_for_github_and_mirrors() -> io::Result<(
         source.tag_pointer = "/metadata/version".into();
         source.tag_prefix = Some("pkg-".into());
         let report = source.resolve(
-            &Version::new(1, 9, 0),
+            (&Version::new(1, 9, 0), false),
             |request, pointer| {
                 assert_eq!(request.as_str(), url);
                 assert_eq!(pointer, "/metadata/version");
@@ -69,6 +78,12 @@ fn latest_success_remains_authoritative_for_github_and_mirrors() -> io::Result<(
         )?;
         assert_eq!(report, json!({"tag": "pkg-v1.10.0", "status": "update", "page": PAGE}));
     }
+    let report = source("https://mirror.example/latest").resolve(
+        (&Version::new(1, 9, 0), false),
+        |_, _| Ok("nightly".into()),
+        |_| panic!("镜像不应查询列表"),
+    )?;
+    assert_eq!(report, json!({"tag": "nightly", "status": "unknown", "page": PAGE}));
     Ok(())
 }
 
@@ -100,6 +115,7 @@ fn terminal_page_can_include_previous_link_without_hiding_the_preview() -> io::R
 #[test]
 fn stable_release_beats_preview_and_drafts_across_pages() -> io::Result<()> {
     // 列表和 latest 对同一个配置指针及版本前缀必须给出相同的比较。
+    // 两页都使用嵌套指针，防止分页查询悄悄切回默认 tag_name。
     let mut source = source(LATEST);
     source.tag_prefix = Some("product-".into());
     source.tag_pointer = "/metadata/version".into();
@@ -153,10 +169,9 @@ fn broken_pagination_cannot_confirm_preview_only() {
     assert!(fallback(&source, [Ok(linked(ALPHA, NEXT)), Ok(page(200, "[]"))]).is_err());
 }
 
-#[test]
-fn only_official_latest_404_allows_list_lookup() {
+fn unsupported_latest_cases() -> [(&'static str, u16); 8] {
     // 对镜像、代理端口或不同路径透传错误，不猜测它们的发布状态。
-    let cases = [
+    [
         (LATEST, 403),
         ("https://api.github.com.evil.example/repos/Owner/Project/releases/latest", 404),
         ("https://api.github.com:8443/repos/Owner/Project/releases/latest", 404),
@@ -165,14 +180,91 @@ fn only_official_latest_404_allows_list_lookup() {
         ("https://api.github.com/repos/Owner/Project%2Falt/releases/latest", 404),
         ("https://api.github.com/repos/Owner/Project/releases/latest?track=stable", 404),
         ("https://github.com/Owner/Project/releases/latest", 404),
-    ];
+    ]
+}
+
+#[test]
+fn only_official_latest_404_allows_list_lookup() {
     // 官方地址的非 404 错误同样不能靠列表兜底。
-    for (url, status) in cases {
+    for (url, status) in unsupported_latest_cases() {
         let report = source(url).resolve(
-            &Version::new(1, 0, 0),
+            (&Version::new(1, 0, 0), false),
             |_, _| Err(ureq::Error::StatusCode(status)),
             |_| panic!("自定义接口或非 404 响应不应查询列表"),
         );
         assert!(report.unwrap_err().to_string().contains(&status.to_string()));
     }
+}
+
+#[test]
+fn preview_does_not_guess_a_list_url_for_unsupported_sources() {
+    // 不支持预发布的镜像即使能返回 latest，也不能据此猜测发布列表。
+    for (url, status) in unsupported_latest_cases() {
+        if status != 404 {
+            continue;
+        }
+        let preview = source(url).resolve(
+            (&Version::new(1, 0, 0), true),
+            |_, _| panic!("自定义接口不应回退为稳定版检测"),
+            |_| panic!("自定义接口不应猜测发布列表"),
+        );
+        assert_eq!(preview.unwrap(), json!({"status": "preview_unsupported"}));
+    }
+}
+
+#[test]
+fn preview_selects_highest_comparable_release_across_pages() -> io::Result<()> {
+    let mut source = source(LATEST);
+    source.tag_prefix = Some("pkg-".into());
+    source.tag_pointer = "/metadata/version".into();
+    let first = r#"[
+        {"metadata":{"version":"nightly"},"draft":false,"prerelease":false},
+        {"metadata":{"version":"pkg-v2.0.0-rc.2"},"draft":false,"prerelease":true},
+        {"metadata":{"version":"pkg-v99.0.0"},"draft":true,"prerelease":false},
+        {"metadata":{"version":"pkg-v1.8.0"},"draft":false,"prerelease":false}
+    ]"#;
+    let last = r#"[
+        {"metadata":{"version":"pkg-v2.0.0-rc.10"},"draft":false,"prerelease":true,"html_url":"https://untrusted.example/"},
+        {"metadata":{"version":"pkg-v1.9.0"},"draft":false,"prerelease":false}
+    ]"#;
+    let report = list_report(&source, (&Version::new(1, 0, 0), true), [Ok(linked(first, NEXT)), Ok(page(200, last))])?;
+    assert_eq!(report, json!({"tag": "pkg-v2.0.0-rc.10", "status": "update", "prerelease": true, "page": PAGE}));
+    Ok(())
+}
+
+#[test]
+fn preview_prefers_a_higher_stable_release_without_downgrading() -> io::Result<()> {
+    // 最高正式版本相同但构建标记不同，结果必须与上游列表的巧合顺序无关。
+    let releases = r#"[
+        {"tag_name":"v2.0.0-rc.10","draft":false,"prerelease":true},
+        {"tag_name":"v2.0.0+z","draft":false,"prerelease":false},
+        {"tag_name":"v2.0.0+a","draft":false,"prerelease":false}
+    ]"#;
+    let source = source(LATEST);
+    for (local, status) in [(Version::new(2, 0, 0), "current"), (Version::new(2, 1, 0), "local_newer")] {
+        let report = list_report(&source, (&local, true), [Ok(page(200, releases))])?;
+        assert_eq!(report, json!({"tag": "v2.0.0+a", "status": status, "page": PAGE}));
+    }
+    Ok(())
+}
+
+#[test]
+fn preview_distinguishes_absent_uncomparable_and_incomplete_results() -> io::Result<()> {
+    let source = source(LATEST);
+    let local = Version::new(1, 0, 0);
+    // 草稿和空列表都没有公开标签；存在不可比较的公开标签则必须保留。
+    for body in ["[]", r#"[{"draft":true}]"#] {
+        let report = list_report(&source, (&local, true), [Ok(page(200, body))])?;
+        assert_eq!(report, json!({"status": "unavailable"}));
+    }
+    let unknown = r#"[{"tag_name":"nightly","draft":false,"prerelease":true}]"#;
+    let report = list_report(&source, (&local, true), [Ok(page(200, unknown))])?;
+    assert_eq!(report, json!({"tag": "nightly", "status": "unknown", "prerelease": true, "page": PAGE}));
+    // 没拿齐分页时，即使已经看到候选，也不能报告它是最高版本。
+    let missing = Err(io::Error::other(ureq::Error::StatusCode(404)));
+    assert!(list_report(&source, (&local, true), [missing]).unwrap_err().to_string().contains("404"));
+    let failure = Err(io::Error::new(io::ErrorKind::ConnectionReset, "连接断开"));
+    let partial = list_report(&source, (&local, true), [Ok(linked(ALPHA, NEXT)), failure]);
+    assert_eq!(partial.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    Ok(())
 }

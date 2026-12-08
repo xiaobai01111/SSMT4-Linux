@@ -41,6 +41,19 @@ test('启动等待同游戏已发出的保存，且不能提交草稿作为启�
   assert.deepEqual(calls.at(-1), ['launch', 'fixture', undefined])
 })
 
+test('发行方启动绑定当前游戏和安装代次，不接受脚本、路径或配置', async t => {
+  const { root } = await nativeWorkspace(t, `
+    test "$*:$#" = "ui-game-profile launch-publisher fixture 9007199254740993:4"
+    test -z "$(cat)"
+    printf '%s\\n' '{"completed":true}'
+  `)
+  const { call } = bridge(undefined, undefined, root)
+  for (const args of [['/tmp/launcher.exe'], ['01'], [5], ['9007199254740993', '{}'], []]) {
+    assert.ok((await call('launch-publisher', 'fixture', ...args)).error)
+  }
+  assert.deepEqual(await call('launch-publisher', 'fixture', '9007199254740993'), { value: { completed: true } })
+})
+
 test('保存关闭单游戏的配置可返回清理阶段代码，而不是成功回执', async t => {
   // 已保存的配置和未完成的部署清理是两个结果，页面要能区分二者。
   const { root } = await nativeWorkspace(t, `
@@ -252,6 +265,7 @@ test('启动助手无需开窗便通过私有 fd 3 转发到宿主，其他操�
     seen.push([action, events])
     return { accepted: events.length, dropped: 0, rejected: 0 }
   } }, { getPrimaryDisplay: () => ({ detected: true, size: { width: 1600, height: 900 }, scaleFactor: 1.5 }) })
+  // 同一助手也处理查询和终止，只有启动可以取得采集通道。
   assert.deepEqual(await call('read', 'fixture'), { value: { fd: null } })
   assert.deepEqual(await call('launch', 'fixture'), { value: { fd: '3', size: '2400x1350', completed: true } })
   assert.deepEqual(await call('session', 'fixture'), { value: { phase: 'idle' } })

@@ -23,6 +23,10 @@ test('下载中心保留分页、清表和安装确认的动作边界', async ()
     [d.checkGameDirectoryUpdate(game, task, ''), ['checkGameDirectoryUpdate', game, task, '']],
     [d.applyGameDirectoryUpdate(game, task, version, '/恶意路径'), ['applyGameDirectoryUpdate', game, task, version, '/恶意路径']],
     [d.gameDirectoryUpdateFiles(game, task, version, 100), ['gameDirectoryUpdateFiles', game, task, version, 100]],
+    [d.repairPreview(game, task), ['repairPreview', game, task]],
+    [d.repairFiles(game, task, version, 100), ['repairFiles', game, task, version, 100]],
+    [d.repairApply(game, task, version), ['repairApply', game, task, version]],
+    [d.repairCancel(game, task, version), ['repairCancel', game, task, version]],
     [d.enqueueLauncherInstaller(game, task), ['enqueueLauncherInstaller', game, task]],
     [d.previewRules(game, task), ['previewRules', game, task]],
     [d.applyRules(game, task, 'revision'), ['applyRules', game, task, 'revision']],
@@ -122,6 +126,7 @@ test('隔离窗口保留正常桥，但不能上报原 Chromium 档案', async (
   assert.deepEqual(gameProfile, { channel: 'ssmt4:game-profile', args: ['read', 'demo'] })
   for (const bridge of ['ssmt4Logging', 'ssmt4Preferences', 'ssmt4Diagnostics']) assert.ok(restricted[bridge])
   const { metadata } = restricted.ssmt4Desktop
+  assert.equal(metadata.checkBrowserSource, undefined)
   // 历史分页保持文本游标，恢复动作不得透传额外路径或原生指令。
   const selected = { reportId: 'report', items: [{ id: 'project', action: 'accept' }] }
   const reportId = 'a'.repeat(64)
@@ -133,8 +138,11 @@ test('隔离窗口保留正常桥，但不能上报原 Chromium 档案', async (
     [metadata.check(), ['check']],
     [metadata.check(checkId), ['check', checkId]],
     [metadata.check(checkId, 'extra'), ['check', checkId, 'extra']],
+    [metadata.checkBrowserOffline(), ['check-browser-offline']],
+    [metadata.checkBrowserOffline('/tmp/other-profile'), ['check-browser-offline', '/tmp/other-profile']],
     [metadata.safeRepair(), ['safe-repair']],
     [metadata.safeRepair('extra'), ['safe-repair', 'extra']],
+    [metadata.repairGameEvidence('demo/9', reportId), ['repair-game-evidence', 'demo/9', reportId]],
     [metadata.plan(selected), ['plan', selected]],
     [metadata.rebuild(rebuild), ['rebuild', rebuild]],
     [metadata.rebuildBrowserProfile(profile), ['rebuild-browser-profile', profile]],
@@ -152,6 +160,13 @@ test('隔离窗口保留正常桥，但不能上报原 Chromium 档案', async (
   // 档案重建确认与原档案观测独立，普通窗口仍应使用相同的确认协议。
   assert.deepEqual(await desktop.metadata.rebuildBrowserProfile(profile), {
     channel: 'ssmt4:metadata', args: ['rebuild-browser-profile', profile],
+  })
+  // 页面只传来源与报告标识，后续由原生助手解析获授权的来源。
+  assert.deepEqual(await desktop.metadata.checkBrowserSource(profile.items[0], reportId), {
+    channel: 'ssmt4:metadata', args: ['check-browser-source', profile.items[0], reportId],
+  })
+  assert.deepEqual(await desktop.metadata.checkBrowserSource(profile.items[0], reportId, 'file://'), {
+    channel: 'ssmt4:metadata', args: ['check-browser-source', profile.items[0], reportId, 'file://'],
   })
   // 两类窗口都只传预览标识；渲染器不能指定报告正文或输出目录。
   for (const bridge of [metadata, desktop.metadata]) {

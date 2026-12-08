@@ -2,7 +2,7 @@
 
 use super::{
     capture::{Capture, Stage},
-    options::{Launch, MigotoMode, Options},
+    options::{MigotoMode, Options},
     session::Session,
 };
 use crate::server::{
@@ -10,7 +10,6 @@ use crate::server::{
     game_install::{guard, imports, layout, prefix_launcher, registry, rules},
     migoto,
     resource_updater::game::InstallSource,
-    system::System,
 };
 use rusqlite::Connection;
 use serde_json::{Map, Value, json};
@@ -20,7 +19,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(super) mod mod_bridge;
 mod worker;
+
+use mod_bridge::{is_publisher_route, target_task};
 
 // 先用安装收据解析官方入口；关联的外部正文不是启动器的依赖或备用入口。
 fn installed_target((db, id): (&Connection, &str), report_offline: bool) -> io::Result<Option<registry::Installed>> {
@@ -49,11 +51,12 @@ enum TargetPurpose {
     Paths,
     Launch,
     Check,
+    Publisher,
 }
 
 fn resolve_target(game: (&Connection, &str), purpose: TargetPurpose) -> io::Result<Option<Value>> {
     let (db, id) = game;
-    if let Some(record) = installed_target(game, purpose == TargetPurpose::Check)? {
+    if let Some(record) = installed_target(game, matches!(purpose, TargetPurpose::Check | TargetPurpose::Publisher))? {
         return worker_target((db, &record), purpose).map(Some);
     }
     // 不因断盘或入口变化绕过登记，只有未登记时才可手动启动。
@@ -106,11 +109,16 @@ fn launch_source((db, id): (&Connection, &str)) -> io::Result<Option<InstallSour
 fn worker_target((db, record): (&Connection, &registry::Installed), purpose: TargetPurpose) -> io::Result<Value> {
     let paths = layout::paths(record.job_id, &record.folder)?;
     let source = launch_source((db, &record.game_id))?;
-    let prefix_launcher = prefix_launcher::select_for_launch((db, record), source.as_ref(), purpose != TargetPurpose::Check)?;
+    let update = matches!(purpose, TargetPurpose::Launch | TargetPurpose::Paths);
+    let prefix_launcher = prefix_launcher::select_for_launch((db, record), source.as_ref(), update)?;
     // 提取配置后立即释放资源目录租约，不把它带入风控的安装文件读取。
     let release_rules = source.map(|source| source.rules);
     // 路径查询只投影入口，不在扫描时触发实际启动的规则检查。
-    let (launcher, steam_deck) = if purpose == TargetPurpose::Paths { (None, false) } else { rules::launch(record, release_rules)? };
+    let (launcher, steam_deck) = if matches!(purpose, TargetPurpose::Paths | TargetPurpose::Publisher) {
+        (None, false)
+    } else {
+        rules::launch(record, release_rules)?
+    };
     let mut target = json!({"taskId": record.job_id.to_string(), "gameDir": paths.game, "prefix": paths.prefix,
         "entry": record.entry, "entryInPrefix": record.prefix_entry().is_some(),
         "version": record.version, "launcher": launcher, "prefixLauncher": prefix_launcher});
@@ -159,125 +167,6 @@ fn worker_input(profile: Value, target: Option<Value>, migoto: Option<Value>) ->
     Value::Object(input)
 }
 
-// 关闭任一开关都不要求资源。两者开启时，原生模式不能绕过 Windows Bridge。
-fn migoto_input(
-    game: (&Connection, &str),
-    (profile, launch): (&Value, &Launch),
-    target: Option<&Value>,
-) -> io::Result<Option<(Value, File)>> {
-    if !launch.migoto_enabled {
-        return Ok(None);
-    }
-    let Some(configured) = migoto::for_game(game)? else {
-        return Ok(None);
-    };
-    if profile["runtime"]["mode"] == "native" {
-        return Err(io::Error::other("3DMigoto 需要 Proton；请切回 Proton 或关闭模组后再启动。"));
-    }
-    let missing = || io::Error::other("3DMigoto 需要可用的受管安装或外部游戏登记。");
-    let target = target.ok_or_else(missing)?;
-    // 工作区按登记任务编号定位，而不从可能随路径变化的展示信息推导。
-    let task = target_task(target).ok_or_else(missing)?;
-    let workspace = migoto::local_mods::mode_workspace(game.0, (game.1, task), launch.migoto_mode)?;
-    let publisher = migoto_publisher_body(game, launch.migoto_mode, Some(target))?;
-    let data = UserDirs::current()?.data_dir();
-    let mut input = migoto_snapshot((&data, Some(task)), Some(configured), launch.migoto_mode);
-    add_publisher_body(&mut input, publisher);
-    Ok(Some((input, workspace)))
-}
-
-fn add_publisher_body(input: &mut Value, publisher: Option<PathBuf>) {
-    // 发行方仍由登记入口启动，Bridge 只接收同一任务已核验的游戏正文。
-    if let Some(body) = publisher {
-        input["publisherBody"] = json!(body);
-    }
-}
-
-fn migoto_snapshot(
-    (data, task): (&Path, Option<&str>),
-    configured: Option<(migoto::Importer, migoto::Options)>,
-    mode: MigotoMode,
-) -> Value {
-    let mut input = json!({"dataDir": data, "taskId": task});
-    // 只对所选 DX12 路径探测；普通启动和 DX11 依赖不变。
-    if mode != MigotoMode::Dx11 {
-        input["vulkan64"] = json!(System::vulkan64_status());
-        let deployed = configured
-            .as_ref()
-            .zip(task)
-            .ok_or_else(|| io::Error::other("缺少已登记的游戏部署任务。"))
-            .and_then(|((importer, options), task)| migoto::deployed_dx12((data, task), mode, (importer, options)));
-        match deployed {
-            Ok(fields) => input.as_object_mut().expect("启动快照为对象").extend(fields),
-            Err(error) => input["deploymentError"] = json!(error.to_string()),
-        }
-    }
-    add_importer_fields(&mut input, configured);
-    input
-}
-
-fn add_importer_fields(input: &mut Value, configured: Option<(migoto::Importer, migoto::Options)>) {
-    // 两份固定资源声明仍交给工作器，即使这次不从 DX12 部署读取文件。
-    let Some((importer, options)) = configured else { return };
-    input["importer"] = json!(importer.id);
-    input["options"] = json!(options);
-    if let Some(original) = importer.wwmi_dx12 {
-        input["wwmiDx12"] = json!(original);
-    }
-    if let Some(dx12) = importer.dx12 {
-        input["dx12"] = json!(dx12);
-    }
-}
-
-fn migoto_publisher_body(game: (&Connection, &str), mode: MigotoMode, target: Option<&Value>) -> io::Result<Option<PathBuf>> {
-    let Some(target) = target else {
-        return Ok(None);
-    };
-    match mode {
-        MigotoMode::Dx11 if target["entryInPrefix"] == true => {
-            let invalid_task = || io::Error::other("无效的游戏任务编号。");
-            let job = target_task(target).ok_or_else(invalid_task)?.parse().map_err(|_| invalid_task())?;
-            publisher_body(game, job).map(Some)
-        }
-        // 专用 DX12 模式只支持已登记的直接入口，不绕过发行方启动链。
-        MigotoMode::Zzmidx12 | MigotoMode::WwmiDx12 if is_publisher_route(target) => {
-            Err(io::Error::other("当前发行方启动链没有已验证的 DX12 本体参数传递方式。"))
-        }
-        _ => Ok(None),
-    }
-}
-
-fn is_publisher_route(target: &Value) -> bool {
-    target["entryInPrefix"] == true || !target["prefixLauncher"].is_null() || !target["launcher"].is_null()
-}
-
-fn target_task(target: &Value) -> Option<&str> {
-    // 任务号是十进制文本，不将它从可能被 JavaScript 舍入的数字反推。
-    target["taskId"].as_str()
-}
-
-pub(super) fn migoto_check(game: (&Connection, &str), profile: Value) -> io::Result<Value> {
-    let mode = options(&profile)?.launch.migoto_mode;
-    let data = UserDirs::current()?.data_dir();
-    // 草稿只选运行模式；DLL 钉选和导入器设置由当前已保存配置提供。
-    let configured = migoto::for_check(game, &data)?;
-    // 保留离线、换盘和入口错误供工作器呈现；只读取已登记的启动链。
-    let (target, error) = match resolve_target(game, TargetPurpose::Check) {
-        Ok(target) => (target, None),
-        Err(error) => (None, Some(error)),
-    };
-    let task = target.as_ref().and_then(target_task);
-    if let Some((_, task)) = configured.as_ref().zip(task) {
-        migoto::local_mods::mode_workspace(game.0, (game.1, task), mode)?;
-    }
-    let mut migoto = migoto_snapshot((&data, task), configured, mode);
-    match error.map_or_else(|| migoto_publisher_body(game, mode, target.as_ref()), Err) {
-        Ok(body) => add_publisher_body(&mut migoto, body),
-        Err(error) => migoto["targetError"] = json!(error.to_string()),
-    }
-    worker::run("migoto-check", &worker_input(profile, target, Some(migoto)), None)
-}
-
 fn options(profile: &Value) -> io::Result<Options> {
     let options = if profile.is_null() { Options::default() } else { Options::new(profile)? };
     options.launch.validate()?;
@@ -302,14 +191,14 @@ pub(super) fn inspect(game: (&Connection, &str), profile: Value, action: &str) -
     let launch = options(&profile)?.launch;
     let preview = action == "preview";
     let target = target(game, preview)?;
-    let migoto = if preview { migoto_input(game, (&profile, &launch), target.as_ref())?.map(|(input, _)| input) } else { None };
+    let migoto = if preview { mod_bridge::input(game, (&profile, &launch), target.as_ref())?.map(|(input, _)| input) } else { None };
     worker::run(action, &worker_input(profile, target, migoto), None)
 }
 
-fn load_profile(id: &str, load: impl FnOnce() -> io::Result<Option<Value>>, capture: &Capture<'_>) -> io::Result<(File, Value)> {
+fn load_profile((db, id): (&Connection, &str), capture: &Capture<'_>) -> io::Result<(File, Value)> {
     // 先拿租约再读取配置，禁用清理完成后不可能继续使用旧开关。
     let lease = guard::game(id).inspect_err(|_| capture.opened(None))?;
-    let loaded = load();
+    let loaded = super::profile::load_for_launch(db, id);
     let title = loaded.as_ref().ok().and_then(Option::as_ref).and_then(|profile| profile["info"]["name"].as_str());
     capture.opened(title);
     Ok((lease, loaded?.unwrap_or(Value::Null)))
@@ -323,13 +212,28 @@ struct PreparedLaunch {
     migoto: Option<Value>,
 }
 
+// 只复用已声明的入口、会话租约和注册的 Proton；不运行玩家的脚本、包装器或 Mod。
+fn publisher_target(game: (&Connection, &str), job: &str, profile: &Value) -> io::Result<(Value, Value)> {
+    let mut target = resolve_target(game, TargetPurpose::Publisher)?
+        .filter(|target| target_task(target) == Some(job) && (target["entryInPrefix"] == true || target["prefixLauncher"].is_object()))
+        .ok_or_else(|| io::Error::other("这个安装没有可核实的官方启动器入口。"))?;
+    target["publisherExact"] = Value::Bool(true);
+    let version = profile["runtime"]["proton"]["version"].as_str().filter(|version| *version != "custom").unwrap_or("default");
+    Ok((target, json!({"runtime": {"mode": "proton", "proton": {"version": version}}})))
+}
+
 impl PreparedLaunch {
-    fn new(game: (&Connection, &str), load: impl FnOnce() -> io::Result<Option<Value>>, capture: &mut Capture<'_>) -> io::Result<Self> {
-        let (lease, profile) = load_profile(game.1, load, capture)?;
+    fn new(game: (&Connection, &str), publisher_job: Option<&str>, capture: &Capture<'_>) -> io::Result<Self> {
+        let (lease, profile) = load_profile(game, capture)?;
+        if let Some(job) = publisher_job {
+            let (target, profile) = publisher_target(game, job, &profile)?;
+            let prefix = reserve_prefix(&profile, Path::new(""), Some(&target))?;
+            return Ok(Self { lease, profile, prefix, target: Some(target), migoto: None });
+        }
         let options = options(&profile)?;
         let target = target(game, true)?;
         // 持有游戏租约后冻结配置，确认启动链可用之后才占用 Prefix 租约。
-        let (migoto, workspace) = migoto_input(game, (&profile, &options.launch), target.as_ref())?.unzip();
+        let (migoto, workspace) = mod_bridge::input(game, (&profile, &options.launch), target.as_ref())?.unzip();
         if let Some(deployment) = migoto.as_ref() {
             if let Some(reason) = deployment["deploymentError"].as_str() {
                 return Err(io::Error::other(reason));
@@ -352,10 +256,10 @@ impl PreparedLaunch {
     }
 }
 
-fn launch(game: (&Connection, &str), load: impl FnOnce() -> io::Result<Option<Value>>, capture: &mut Capture<'_>) -> io::Result<Value> {
+fn launch(game: (&Connection, &str), publisher_job: Option<&str>, capture: &mut Capture<'_>) -> io::Result<Value> {
     // 保留租约直至 Node 完成，避免游戏或前缀在脚本执行期间被卸载、重建。
     let PreparedLaunch { lease, profile, target, prefix, migoto } =
-        PreparedLaunch::new(game, load, capture).inspect_err(|error| capture.failed(Stage::Preparation, error))?;
+        PreparedLaunch::new(game, publisher_job, capture).inspect_err(|error| capture.failed(Stage::Preparation, error))?;
     let session = Session::begin(std::iter::once(&lease).chain(prefix.iter().map(|(_, lock)| lock)))
         .inspect_err(|error| capture.failed(Stage::Preparation, error))?;
     let input = worker_input(profile, target, migoto);
@@ -373,11 +277,11 @@ fn run_session(mut input: Value, prefix: Option<&Path>, (session, capture): (&Se
     result
 }
 
-pub(super) fn operate(game: (&Connection, &str), load: impl FnOnce() -> io::Result<Option<Value>>, out: impl Write) -> io::Result<()> {
+pub(super) fn operate(game: (&Connection, &str), publisher_job: Option<&str>, out: impl Write) -> io::Result<()> {
     let mut capture = Capture::begin(game.1);
     let mut reply = None;
     // 阶段失败与真实顶层结果分别交付；告警不会改变它们的成功、失败或退出状态。
-    let result = launch(game, load, &mut capture).map(|value| {
+    let result = launch(game, publisher_job, &mut capture).map(|value| {
         reply = Some(value);
     });
     let warnings = capture.finish();
@@ -387,24 +291,4 @@ pub(super) fn operate(game: (&Connection, &str), load: impl FnOnce() -> io::Resu
     // 失败回执和告警走不同的流；即使告警写入失败，仍保留业务诊断和非零退出。
     let written = reply.map_or(Ok(()), |value| serde_json::to_writer(out, &value));
     result.and(written.map_err(io::Error::from))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn managed_dx12_modes_require_a_direct_registered_route() -> io::Result<()> {
-        let db = Connection::open_in_memory().map_err(io::Error::other)?;
-        let game = (&db, "example");
-        let direct = json!({"entry":"example.exe","entryInPrefix":false,"prefixLauncher":null,"launcher":null});
-        for mode in [MigotoMode::Zzmidx12, MigotoMode::WwmiDx12] {
-            for target in [json!({"entryInPrefix":true}), json!({"prefixLauncher":{}}), json!({"launcher":{}})] {
-                let error = migoto_publisher_body(game, mode, Some(&target)).unwrap_err();
-                assert!(error.to_string().contains("发行方启动链"));
-            }
-            assert!(migoto_publisher_body(game, mode, Some(&direct))?.is_none());
-        }
-        Ok(())
-    }
 }

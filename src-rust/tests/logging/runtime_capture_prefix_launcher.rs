@@ -296,3 +296,42 @@ fn prefix_game_receipt_keeps_its_executable_and_blocks_rebuild() -> TestResult {
     assert_eq!(status(home)?["entryInPrefix"], true);
     Ok(())
 }
+
+#[test]
+fn publisher_repair_launch_uses_exact_receipt_without_saved_hooks() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let (paths, db) = storage(home)?;
+    let data = active_path(&paths, "data")?;
+    register_source(data, &db)?;
+    install(data, &db, "C:/Studio/Game.exe")?;
+    let launch = |job| app(home).args(["ui-game-profile", "launch-publisher", GAME, job]).output();
+    // 即使已经有有效的发行方入口，另一代次也不能启动它。
+    rejected(launch("42")?, "没有可核实的官方启动器");
+    if !supports_user_sessions() {
+        return Ok(());
+    }
+
+    let hook = home.join("forbidden-hook");
+    executable(&hook, "#!/bin/sh\nprintf ran > \"$HOME/hook-ran\"\nexit 64\n")?;
+    let wrapper = home.join("umu-run");
+    executable(&wrapper, "#!/bin/sh\ncase \"$1\" in *reg.exe) exit 0 ;; esac\nprintf '%s\\n' \"$@\" > \"$HOME/publisher-argv\"\n")?;
+    executable(&home.join("proton"), "#!/bin/sh\nexit 64\n")?;
+    fixture_file(&home.join("toolmanifest.vdf"), "")?;
+    let tool = home.to_str().ok_or_else(|| io::Error::other("无效的夹具目录"))?;
+    let imported = app(home).args(["ui-proton", "import", tool]).output()?;
+    assert!(imported.status.success(), "{}", String::from_utf8_lossy(&imported.stderr));
+    let profile = json!({"launch":{"executable":hook,"prefix":home,"cwd":home,"args":"--do-not-pass",
+        "preScript":hook,"postScript":hook},"runtime":{"mode":"native","proton":{"version":format!("path:{tool}")}}});
+    let saved = profile_reply(home, "save", &profile)?;
+    assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
+
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(std::iter::once(home.to_owned()).chain(std::env::split_paths(&inherited)))?;
+    let started = app(home).env("PATH", path).args(["ui-game-profile", "launch-publisher", GAME, "41"]).output()?;
+    assert!(started.status.success(), "{}", String::from_utf8_lossy(&started.stderr));
+    assert!(!home.join("hook-ran").try_exists()?);
+    let received = fs::read_to_string(home.join("publisher-argv"))?;
+    assert_eq!(received.trim_end(), data.join("Game/41/Prefix/drive_c/Studio/Game.exe").display().to_string());
+    Ok(())
+}

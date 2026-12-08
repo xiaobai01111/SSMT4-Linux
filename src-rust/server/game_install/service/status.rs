@@ -20,6 +20,7 @@ pub(crate) struct GameStatus {
     installed: Option<Location>,
     imported: Option<imports::ImportStatus>,
     external_update: Option<super::external_update::Summary>,
+    repair: Option<super::external_update::repair::Summary>,
     import_channels: Vec<String>,
     job: Option<DownloadJob>,
     pending_location: Option<layout::Paths>,
@@ -96,6 +97,7 @@ struct Known {
     installed: Option<registry::Installed>,
     imported: Option<imports::Binding>,
     external_update: Option<super::external_update::Summary>,
+    repair: Option<super::external_update::repair::Summary>,
     activity: Activity,
     maintenance: Option<super::Maintenance>,
 }
@@ -108,7 +110,9 @@ impl Known {
         let registered_id = registered_task(installed.as_ref(), imported.as_ref());
         let activity = Activity::capture((state, db), game, registered_id)?;
         let external_update = state.external_updates.summary(db, game, imported.as_ref())?;
-        Ok(Self { installed, imported, activity, external_update, maintenance: state.maintenance.report(game) })
+        let repair =
+            installed.as_ref().map(|row| super::external_update::repair::summary(db, row, &state.external_updates)).transpose()?.flatten();
+        Ok(Self { installed, imported, activity, external_update, repair, maintenance: state.maintenance.report(game) })
     }
 }
 
@@ -159,7 +163,8 @@ impl Service {
         require_game(game)?;
         let mut error = None;
         let source = self.install_source(game);
-        let Known { installed, imported, activity, maintenance, external_update } = Known::capture(&*self.lock()?, game)?;
+        // 先解析发行来源，再采集活动任务；读取来源本身可能需要取得任务状态锁。
+        let Known { installed, imported, activity, maintenance, external_update, repair } = Known::capture(&*self.lock()?, game)?;
         let container_logs = log_location(activity.log_job, &mut error);
         let (job, pending_location) = activity.pending_location()?.unzip();
         let installed = installed.map(|record| self.install_location(record, &source, &mut error)).transpose()?;
@@ -172,6 +177,7 @@ impl Service {
             imported,
             import_channels,
             external_update,
+            repair,
             job,
             pending_location,
             maintenance,

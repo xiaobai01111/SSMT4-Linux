@@ -11,6 +11,7 @@ const props = defineProps<{
   temporaryProfile: boolean
   databaseUnavailable: boolean
   browserSourceCount: number
+  browserSourceCheckCount: number
   occupied: boolean
   label: (group: string, value: string) => string
   formatDate: (time: number | null | undefined) => string
@@ -63,13 +64,16 @@ const latestCheckSourceText = computed(() => {
               {{ t(`dataRecovery.center.overview.consistency.${summary.consistency}`) }}
             </h3>
           </div>
-          <p v-if="summary.consistency !== 'waiting' || !browserSourceCount" class="health-lead__summary">
+          <p v-if="summary.consistency !== 'waiting' || summary.waitingCount > browserSourceCount + browserSourceCheckCount" class="health-lead__summary">
             {{ t(`dataRecovery.center.overview.summary.${summary.consistency}`) }}
           </p>
           <div v-if="browserSourceCount" id="metadata-browser-sources" class="health-lead__summary">
             <span role="status">{{ t('dataRecovery.center.overview.browserSourcesPending', { n: browserSourceCount }) }}</span>
             <button type="button" class="btn btn-xs" :disabled="occupied" @click="emit('recheck')">{{ t('dataRecovery.check') }}</button>
           </div>
+          <p v-if="browserSourceCheckCount" class="health-lead__summary">
+            {{ t('dataRecovery.browserSource.waiting', { n: browserSourceCheckCount }) }}
+          </p>
           <p v-if="runtimeRestriction" class="health-lead__restriction">
             {{ runtimeRestriction }}
           </p>

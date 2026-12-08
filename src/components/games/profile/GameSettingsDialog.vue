@@ -20,7 +20,7 @@ const { bridge: diagnostics, openingViewer, openViewer } = useLogViewer()
 const props = defineProps<{
   game?: GameResource, status: GameInstallStatus | null, readError: string, reading: boolean,
   initialSection: 'info' | 'install', refresh: (id?: string) => Promise<void>,
-  startLauncher?: () => Promise<void>,
+  startLauncher?: (jobId: string) => Promise<void>, launcherBusy?: boolean,
 }>()
 const emit = defineEmits<{ closed: [] }>()
 const dialog = useTemplateRef<HTMLDialogElement>('dialog')
@@ -121,7 +121,7 @@ onMounted(() => dialog.value?.showModal())
       </header>
       <section :key="active" class="editor-content" aria-labelledby="editor-chapter" :inert="saving">
         <GameInstallSettings v-if="active === 'install'" :game-id="game?.id" :game-name="draft.info.displayName.trim() || game?.name"
-          :status="status" :read-error="readError" :reading="reading" :refresh="refresh" :start-launcher="startLauncher" />
+          :status="status" :read-error="readError" :reading="reading" :refresh="refresh" :start-launcher="startLauncher" :launcher-busy="launcherBusy" />
         <p v-else-if="loading" role="status">{{ t('game.common.loading') }}</p>
         <template v-else-if="!loadFailed">
           <GameInfoSettings v-if="active === 'info'" v-model="draft.info" :game="game"

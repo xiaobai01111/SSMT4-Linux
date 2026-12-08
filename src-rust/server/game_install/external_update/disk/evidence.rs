@@ -32,6 +32,7 @@ pub(in crate::server::game_install::external_update) struct Stamp {
 impl Stamp {
     pub fn capture(file: &File) -> io::Result<Self> {
         let meta = file.metadata()?;
+        // 硬链接或其他用户可写的文件不受此目录的发布约束，不能成为预像。
         if !meta.is_file() || meta.nlink() != 1 || meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
             return Err(invalid("外部文件不是独立的私有普通文件"));
         }
@@ -76,10 +77,22 @@ impl Preimage {
 
 // 固定偏移和读取上限；截短是错误，不把已读前缀当作完整文件。
 pub(super) fn digest_at<D: Digest>(file: &File, size: u64, report: &mut dyn FnMut(u64)) -> io::Result<Output<D>> {
+    digest_until::<D>(file, size, (&|| false, report))
+}
+
+// 大成员按块查取消；与系统调用被信号打断区分，后者仍重试同一偏移。
+pub(super) fn digest_until<D: Digest>(
+    file: &File,
+    size: u64,
+    (stop, report): (&dyn Fn() -> bool, &mut dyn FnMut(u64)),
+) -> io::Result<Output<D>> {
     let mut digest = D::new();
     let mut buffer = [0; 64 * 1024];
     let mut offset = 0;
     while offset < size {
+        if stop() {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let count = (size - offset).min(buffer.len() as u64) as usize;
         let read = match file.read_at(&mut buffer[..count], offset) {
             Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),

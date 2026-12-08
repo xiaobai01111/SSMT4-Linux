@@ -44,22 +44,27 @@ test('安装态助手优先使用 Rust 宿主的绝对路径，否则固定使�
 
 const preferenceReply = {
   theme: 'system', language: 'en', closeToTray: true, confirmExit: false, checkUpdatesOnStart: true,
+  includePrereleases: true,
   appearance: { showLinks: false, contentOpacity: 31, contentBlur: 7, titlebarHeight: 54 },
 }
 
 test('配置助手必须返回完整且可显示的偏好快照', async t => {
   const valid = JSON.stringify(preferenceReply)
   const invalid = JSON.stringify({ ...preferenceReply, appearance: { ...preferenceReply.appearance, titlebarHeight: 81 } })
+  const missingFlag = JSON.stringify({ ...preferenceReply, includePrereleases: undefined })
   // 原生回执不完整时，不能用默认高度填补后当成保存成功。
   const root = await nativeFixture(t, `
-    test "$1" = ui-preferences
-    if [ "$#" = 1 ]; then echo '${valid}'; exit 0; fi
-    test "$*" = 'ui-preferences theme light'
-    echo '${invalid}'
+    case "$*" in
+      ui-preferences) echo '${valid}' ;;
+      'ui-preferences theme light') echo '${invalid}' ;;
+      'ui-preferences includePrereleases false') echo '${missingFlag}' ;;
+      *) exit 65 ;;
+    esac
   `)
-  // 同一个助手能读到合法快照；只有实际保存路径提供无效高度。
+  // 不完整或无法显示的写入回执都不能当成保存成功。
   assert.deepEqual(await accessPreferences(root, []), preferenceReply)
   await assert.rejects(accessPreferences(root, ['theme', 'light']), /配置助手返回了无法显示的界面偏好/)
+  await assert.rejects(accessPreferences(root, ['includePrereleases', false]), /配置助手返回了无法显示的界面偏好/)
 })
 
 // 记录是否已经保存，不在磁盘、命令参数或回执里存放测试口令。
@@ -101,6 +106,7 @@ test('令牌仅经标准输入交付，读操作有序且畸形回执不泄露�
   assert.equal(invalid.operationId, failure.operationId)
   // 格式异常后队列仍可清除，再次读取反映的是宿主状态。
   assert.deepEqual(await Promise.all([token(event, null), token(event)]), [false, false])
+  // 被拒绝的回执仍保留诊断号，但既不回显宿主原文也不污染随后读写。
   assert.deepEqual(logs.map(entry => [entry.event, entry.level]), [['save', 'INFO'], ['save', 'ERROR'], ['clear', 'INFO']])
   const evidence = JSON.stringify({ invalid, logs })
   assert.doesNotMatch(evidence, /synthetic-/)
@@ -115,6 +121,7 @@ test('只读配置的偏好、首页游戏和令牌写入仍返回原生错误�
       'ui-preferences home-games') echo '{"ids":["demo"],"selected":"demo"}'; exit 0 ;;
       'ui-preferences github-token') echo true; exit 0 ;;
       'ui-preferences theme light'|'ui-preferences language zh-CN'|'ui-preferences home-games remove demo'|'ui-preferences github-token clear') ;;
+      'ui-preferences includePrereleases false') ;;
       'ui-preferences github-token save') cat >/dev/null ;;
       *) exit 65 ;;
     esac
@@ -135,8 +142,10 @@ test('只读配置的偏好、首页游戏和令牌写入仍返回原生错误�
   const invoke = (channel, ...args) => handlers.get('ssmt4:' + channel)(frame, ...args)
 
   // 只读状态由宿主拒绝写入，窗口仍可读取原配置。
+  assert.equal(await invoke('preferences', 'includePrereleases', 'false'), null)
   for (const [channel, ...args] of [
     ['preferences', 'theme', 'light'], ['preferences', 'language', 'zh-CN'],
+    ['preferences', 'includePrereleases', false],
     ['home-games', 'remove', 'demo'], ['github-token', 'synthetic-private-token'], ['github-token', null],
   ]) {
     const reply = await invoke(channel, ...args)

@@ -57,14 +57,15 @@ fn completed_legacy_migration_only_accepts_the_original_body() -> Result<()> {
     let receipt = site.receipt()?;
     let task = open_existing(&f.tmp.path().join("cache/9"))?;
     let games = open_existing(&f.tmp.path().join("Game"))?;
-    let dirs = (&site.root, &receipt, &task, &games);
+    let legacy = LegacySite { root: &site.root, receipt: &receipt, task: &task, games: &games };
+    let origin = (f.tmp.path(), &site.data);
     let db = f.db.read_connection()?;
     let tag = body_id(&site.root, &site.source()?)?.expect("夹具卷支持出生时间");
-    assert_eq!(ownership::migration_body(db, &f.row, dirs)?, Some(tag));
+    assert_eq!(legacy.migration_body((db, &f.row), origin)?, Some(tag));
     // 收据仍固定在原父目录；正文字节相同也不能继承旧部署的删除授权。
     relocate(&f.body(), &f.root().join("owned"))?;
     fs::create_dir(f.body())?;
-    assert!(ownership::migration_body(db, &f.row, dirs).is_err());
+    assert!(legacy.migration_body((db, &f.row), origin).is_err());
     Ok(())
 }
 

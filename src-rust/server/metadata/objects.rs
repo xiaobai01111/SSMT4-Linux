@@ -14,6 +14,7 @@ use std::{
 };
 
 mod receipt;
+pub(super) mod repair;
 
 pub(super) fn digest(data: &[u8]) -> String {
     crate::checksum::hex(Sha256::digest(data))
@@ -101,10 +102,23 @@ fn record(db: &Connection, id: &str, (dev, ino): Identity) -> io::Result<()> {
     let inserted = db.execute("INSERT INTO objects VALUES(?,?,?)", params![id, dev, ino]);
     inserted.map(drop).map_err(sql)
 }
-
 /// 核对已登记原件时，在命名/登记前拒绝不匹配的字节。
-pub(super) fn stream_expected(db: &Connection, dir: &ObjectDirectory, (mut reader, expected): (impl Read, &str)) -> io::Result<String> {
-    let mut tmp = tempfile::NamedTempFile::new_in(descriptor(dir))?;
+pub(super) fn stream_expected(db: &Connection, dir: &ObjectDirectory, (reader, expected): (impl Read, &str)) -> io::Result<String> {
+    let tmp = tempfile::NamedTempFile::new_in(descriptor(dir))?;
+    let (tmp, id) = stage_expected(tmp, reader, expected)?;
+    if let Some(identity) = indexed(db, &id)? {
+        verify_owned(dir, &id, identity)?;
+    } else {
+        install(db, dir, (tmp, &id))?;
+    }
+    Ok(id)
+}
+
+fn stage_expected(
+    mut tmp: tempfile::NamedTempFile,
+    mut reader: impl Read,
+    expected: &str,
+) -> io::Result<(tempfile::NamedTempFile, String)> {
     // 同卷暂存；原件按字节流处理，大文件不进入 JSON 或内存缓冲区。
     io::copy(&mut reader, &mut tmp)?;
     tmp.as_file().sync_all()?;
@@ -114,12 +128,7 @@ pub(super) fn stream_expected(db: &Connection, dir: &ObjectDirectory, (mut reade
     if expected != id {
         return Err(invalid("原件不匹配已登记摘要"));
     }
-    if let Some(identity) = indexed(db, &id)? {
-        verify_owned(dir, &id, identity)?;
-    } else {
-        install(db, dir, (tmp, &id))?;
-    }
-    Ok(id)
+    Ok((tmp, id))
 }
 
 // 调用者已核对所有权；未登记但同名的文件绝不覆盖或加入索引。

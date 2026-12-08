@@ -102,6 +102,7 @@ function handleConfirm() {
       <ul v-if="confirmation === 'plan'" class="confirm-list">
         <li v-for="{ item, action } in choices" :key="item.id" class="confirm-item" :data-source="item.source ?? 'trusted'">
           <strong :class="action === 'restore' ? 'confirm-dir--restore' : action === 'accept' ? 'confirm-dir--accept' : undefined">{{ directionLabel(item, action) }}</strong> — {{ label('kind', item.kind) }}: <code class="confirm-key"><bdi>{{ item.key }}</bdi></code>
+          <p v-if="action === 'restore' && item.kind === 'installed-game'" class="detail-line">{{ t('dataRecovery.gameEvidence.restoreScope') }}</p>
           <p v-if="item.source === 'previous'" class="detail-line detail-line--warn" data-previous-impact>{{ previousImpact(item) }}</p>
           <p v-if="item.source === 'previous' && item.fields.length" class="detail-line">
             <strong>{{ t('dataRecovery.fields', { n: item.fields.length }) }}</strong> <code class="confirm-key"><bdi>{{ item.fields.join(' · ') }}</bdi></code>

@@ -49,9 +49,16 @@ pub(super) struct Row {
     // 历史选择还绑定损坏的最新对象；包括实际字节的见证只在宿主使用。
     #[serde(skip)]
     pub latest_fault: Option<String>,
+    // 检查缓存保留报告与故障的绑定；页面只显示此项是否能维修。
+    #[serde(rename = "repairableGameEvidence", skip_serializing_if = "Option::is_none", serialize_with = "game_evidence_available")]
+    pub game_evidence: Option<String>,
     // 可信内容损坏与业务源离线是不同状态；见证不能把坏对象变回可选目标。
     #[serde(skip)]
     pub damaged: bool,
+}
+
+fn game_evidence_available<S: serde::Serializer>(binding: &Option<String>, serializer: S) -> Result<S::Ok, S::Error> {
+    serializer.serialize_bool(binding.is_some())
 }
 // 核对选择时在宿主持有同一轮现场快照；命令回执不跨边界携带这些值。
 pub(super) struct Report {
@@ -143,7 +150,7 @@ fn build_in_scope(store: &Store, mut s: Snapshot, database_only: bool) -> io::Re
             if let Some(group) = &r.receipt_group {
                 receipts.push((&r.id, group, r.receipt_state, r.receipt_database));
             }
-            if let Some(fault) = &r.latest_fault {
+            if let Some(fault) = r.latest_fault.as_ref().or(r.game_evidence.as_ref()) {
                 historical.push((&r.id, fault));
             }
             (&r.id, &r.state, &r.actual, &r.trusted, &r.witness, &r.reason, r.generation)

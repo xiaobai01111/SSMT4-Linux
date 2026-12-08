@@ -1,6 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import VersionCheckSettings from '@/components/settings/maintenance/VersionCheckSettings.vue'
 import type { ProgramVersions } from '@/desktop/bridge'
+import { defaults } from '@/desktop/preferences'
 import { mountSurface } from '../support/mount'
 import { button, notice, readText } from './dom'
 import notesFile from '../../../.version?raw'
@@ -162,6 +163,41 @@ test('工作树版本检测显示本地比较结果，不提供发布页入口',
   expect(readText(root, '.stat-value')).toEqual(['1.0.0', '2.0.0'])
   expect(readText(root, 'button')).not.toContain('前往发布页更新')
   expect(versionCheck.mock.calls).toEqual([['read'], ['check']])
+})
+
+test('明确开启开发版后才在线检查；切回时撤销旧发布页，不自动联网', async () => {
+  const checkout: ProgramVersions = { ...fresh, worktree: true, sources: [{ name: 'Local' }] }
+  const set = vi.fn(async (_key: string, includePrereleases: boolean) => ({ ...defaults, includePrereleases }))
+  const opened = Promise.withResolvers<VersionReply>()
+  const versionCheck = vi.fn<VersionBridge>().mockImplementation(async action => action === 'check-preview'
+    ? { report: { ...checkout, includePrereleases: true, sources: [
+      { name: 'Mirror', release: { status: 'current', tag: 'v1.0.0' } },
+      { name: 'Official', release: { status: 'update', tag: 'v1.1.0-rc.2', prerelease: true } },
+    ] } } : action === 'open' ? opened.promise : { report: checkout })
+  const { root } = await mountSurface(VersionCheckSettings, { globals: {
+    ssmt4Desktop: { versionCheck }, ssmt4Preferences: { set },
+  } })
+  const toggle = root.querySelector<HTMLInputElement>('#include-prereleases')!
+  await vi.waitFor(() => expect(button(root, '比较版本').disabled).toBe(false))
+  expect(toggle.checked).toBe(false)
+  // 切换通道授权下次检查，不等于授权现在立即联网。
+  toggle.click()
+  await vi.waitFor(() => expect(button(root, '检测正式版和开发版').disabled).toBe(false))
+  expect(set).toHaveBeenCalledWith('includePrereleases', true)
+  expect(versionCheck.mock.calls).toEqual([['read'], ['read']])
+  button(root, '检测正式版和开发版').click()
+  await vi.waitFor(() => expect(notice('有新的开发版：v1.1.0-rc.2')).toBeDefined())
+  expect(readText(root, '.stat-title')).toEqual(['工作树版本', '预发布版本'])
+  expect(readText(root, '.stat-value')).toEqual(['1.0.0', 'v1.1.0-rc.2'])
+  button(root, '前往发布页更新').click()
+  await vi.waitFor(() => expect(toggle.disabled).toBe(true))
+  opened.resolve({ opened: true })
+  // 打开发行页的回执已交付后才允许切换，旧来源的按钮不得留在新通道。
+  await vi.waitFor(() => expect(toggle.disabled).toBe(false))
+  toggle.click()
+  await vi.waitFor(() => expect(button(root, '比较版本').disabled).toBe(false))
+  expect(readText(root, 'button')).not.toContain('前往发布页更新')
+  expect(versionCheck.mock.calls).toEqual([['read'], ['read'], ['check-preview'], ['open', 1], ['read']])
 })
 
 test('网页无法检测远端版本，仍可离线阅读随应用提供的三类更新说明', async () => {

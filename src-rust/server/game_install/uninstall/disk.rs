@@ -1,16 +1,72 @@
 //! 删除的唯一入口是已隔离的本体 FD。
 //! 容器、日志、完整性索引和正式收据均不进递归清理。
 
-use super::{Installed, conflict, journal::Intent};
+use super::{Installed, VOLUME, conflict, evidence, evidence_error, journal::Intent};
 use crate::server::{
-    filesystem::remove_held_dir,
+    filesystem::{remove_held_dir, storage_volume},
     game_install::{layout, registry},
-    task_cache,
+    metadata, task_cache,
 };
 use rustix::fs::{AtFlags, RenameFlags, renameat_with, statat};
-use std::{fs::File, io, os::unix::fs::MetadataExt, path::Path, time::UNIX_EPOCH};
+use std::{collections::BTreeSet, fs::File, io, os::unix::fs::MetadataExt, path::Path, time::UNIX_EPOCH};
 
 pub(super) type Id = [u8; 32];
+
+pub(super) fn device(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes[..8].try_into().expect("fixed disk identity"))
+}
+
+// 基于固定数据根以 NO_XDEV 打开任务、正文、收据和缓存。
+pub(crate) struct Volume<'a> {
+    path: &'a Path,
+    data: &'a File,
+    live: u64,
+    devices: Option<BTreeSet<u64>>,
+}
+
+impl<'a> Volume<'a> {
+    pub(super) fn open(path: &'a Path, data: &'a File) -> io::Result<Self> {
+        let wrap = evidence_error(VOLUME);
+        // 实测设备号相同也不能推翻已登记的卷见证。
+        let devices = storage_volume::registered_devices(path, data).map_err(&wrap)?;
+        let live = data.metadata().map_err(wrap)?.dev();
+        Ok(Self { path, data, live, devices })
+    }
+
+    pub(crate) fn accepts(&self, saved: u64) -> io::Result<bool> {
+        if saved == self.live || self.devices.as_ref().is_some_and(|devices| devices.contains(&saved)) {
+            return Ok(true);
+        }
+        let fixed = metadata::registered_download_device(self.path, self.data).map_err(evidence_error(VOLUME))?;
+        Ok(fixed == Some(saved))
+    }
+
+    pub(crate) fn require(&self, saved: u64) -> io::Result<()> {
+        if !self.accepts(saved)? {
+            return Err(evidence(VOLUME));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn matches_packed(&self, file: &File, saved: [u8; 16]) -> io::Result<bool> {
+        let stat = file.metadata()?;
+        let (device, inode) = storage_volume::unpack(saved);
+        Ok(stat.dev() == self.live && stat.ino() == inode && self.accepts(device)?)
+    }
+
+    pub(super) fn rebase(&self, intent: &mut Intent) -> io::Result<()> {
+        let saved = device(&intent.parent);
+        if device(&intent.receipt) != saved || device(&intent.body) != saved {
+            return Err(conflict());
+        }
+        self.require(saved)?;
+        // 只改本次核对的内存副本，不改写已登记的卸载授权。
+        for id in [&mut intent.parent, &mut intent.receipt, &mut intent.body] {
+            id[..8].copy_from_slice(&self.live.to_le_bytes());
+        }
+        Ok(())
+    }
+}
 
 // 目录清空时 ctime 会正常变化。
 // 出生时间不变，可区分重启前已被回收再分配的 inode。

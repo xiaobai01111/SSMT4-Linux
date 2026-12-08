@@ -18,6 +18,9 @@ export type FeedbackHandle = { close(): void }
 export type NotificationOptions = {
   action?: { label: string, run: () => unknown, disabled?: () => boolean }
   persistent?: boolean
+  // 即使带有操作按钮或节点 ID，也允许用户手动关闭并走自动倒计时，不强制重挂。
+  dismissible?: boolean
+  onDismiss?: () => void
   id?: string
   // 带插值的通知可指定日志文案键；false 表示宿主已在终态记录同一故障。
   logKey?: string | false

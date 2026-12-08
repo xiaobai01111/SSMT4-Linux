@@ -8,7 +8,8 @@ use crate::server::{
     game_install::{
         deploy, manifest,
         registry::{self, Installed},
-        rules, uninstall,
+        rules,
+        uninstall::LegacySite,
         verification::INDEX,
     },
     task_cache,
@@ -46,9 +47,6 @@ pub(crate) fn migrate(db: &Database, id: i64, task: &File) -> io::Result<bool> {
     }
 }
 
-// 逐级持有活动根、任务和原收据，回收期间不以绝对路径重新选择对象。
-type ProofDirs<'a> = (&'a File, &'a File, &'a File, &'a File);
-
 fn migrate_at(db: &Connection, (dirs, task): (&UserDirs, &File), (row, digest): (&Installed, Option<&str>)) -> io::Result<bool> {
     // 只接受活动布局中的同一个任务目录，不从快照号推断其文件归属。
     manifest::validate_folder(&row.folder)?;
@@ -64,40 +62,41 @@ fn migrate_at(db: &Connection, (dirs, task): (&UserDirs, &File), (row, digest): 
     let receipt = registry::verified_receipt(&root, row).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     let sha = (row.plan_sha256.as_str(), digest);
     let job = Job { db, id: row.job_id, sha };
-    let proof = (&root, &receipt, task, &games);
+    let proof = LegacySite { root: &root, receipt: &receipt, task, games: &games };
+    let data_path = dirs.data_dir();
+    let origin = (data_path.as_path(), &data);
     let stored = match job.find()? {
         Some(saved) => saved,
-        None => import(job, row, proof)?,
+        None => import((job, row), origin, &proof)?,
     };
     // 未完成的大件改名仍会写正式目录；重放前确认原来的授权没有变化。
     if stored.stage.is_some() {
-        uninstall::migration_body(db, row, proof)?;
+        proof.migration_body((db, row), origin)?;
     }
     stored.publish(job, (task, &root))?;
-    retire_legacy_index(row, proof, digest)?;
+    retire_legacy_index(row, &proof, digest)?;
     Ok(true)
 }
 
-fn import(job: Job<'_>, row: &Installed, proof: ProofDirs<'_>) -> io::Result<super::storage::Stored> {
-    let (root, _, task, _) = proof;
-    let owner = uninstall::migration_body(job.db, row, proof)?;
-    let prepared = old_sources((task, root), job.sha)?;
+fn import((job, row): (Job<'_>, &Installed), origin: (&Path, &File), proof: &LegacySite<'_>) -> io::Result<super::storage::Stored> {
+    let owner = proof.migration_body((job.db, row), origin)?;
+    let prepared = old_sources((proof.task, proof.root), job.sha)?;
     // 先固化卸载身份与启动提示，再提交元数据；任一阶段中断都不回收旧证据。
     if let Some(tag) = owner {
         pin(job.db, row, tag)?;
     }
-    rules::migrate_requirement(root, row)?;
-    prepared.save(job, task)
+    rules::migrate_requirement(proof.root, row)?;
+    prepared.save(job, proof.task)
 }
 
 // 没有旧清单并非迁移失败；直装仍可用原冻结计划逐文件验证。
-fn retire_legacy_index(row: &Installed, proof: ProofDirs<'_>, digest: Option<&str>) -> io::Result<()> {
+fn retire_legacy_index(row: &Installed, proof: &LegacySite<'_>, digest: Option<&str>) -> io::Result<()> {
     let Some(digest) = digest else { return Ok(()) };
     // 只有拥有旧索引的原始发布凭据，才能回收其根目录里的那一份文件。
-    let Ok(Some(expected)) = uninstall::legacy_index(row, proof, digest) else {
+    let Ok(Some(expected)) = proof.legacy_index(row, digest) else {
         return Ok(());
     };
-    retire_index(proof.0, proof.1, expected)
+    retire_index(proof.root, proof.receipt, expected)
 }
 
 // 原计划及旧索引均通过登记摘要认证；不扫描或采样现在的游戏正文。

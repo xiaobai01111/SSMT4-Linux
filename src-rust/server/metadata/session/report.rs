@@ -4,6 +4,7 @@ pub(in crate::server::metadata) mod repair;
 use super::super::{
     Snapshot,
     fixed::{self, Store},
+    game_archive::BINDINGS,
     plan, resources, roots,
     scan::{self, Report, save, state},
     sql,
@@ -11,6 +12,8 @@ use super::super::{
 use crate::server::filesystem::locations;
 use serde_json::{Value, json};
 use std::{io, path::PathBuf};
+
+const OFFLINE_BROWSER: &str = "offlineBrowser";
 
 fn envelope(store: Option<&Store>, value: &mut Value) -> io::Result<()> {
     // 固定路径打不开时仅展示目录提示，不从该路径重新打开未验证的索引。
@@ -27,6 +30,10 @@ fn envelope(store: Option<&Store>, value: &mut Value) -> io::Result<()> {
 
 // 步骤与最终回执只在各自的事务里维护。不把逐项清单复制到可能长期过期的检查缓存。
 fn with_plan(store: Option<&Store>, mut value: Value) -> io::Result<Value> {
+    if let Some(fields) = value.as_object_mut() {
+        // 内部绑定已用于生成缓存，不能随展示回执返回给调用方。
+        let _removed_binding = fields.remove(BINDINGS);
+    }
     let progress = store.map(|s| plan::progress(&s.db)).transpose()?.flatten();
     value["pending"] = json!(progress.as_ref().is_some_and(plan::Progress::pending));
     value["planProgress"] = serde_json::to_value(progress)?;
@@ -64,6 +71,11 @@ pub(in crate::server::metadata) fn disabled(reason: &str) -> io::Result<Value> {
 fn display(store: &Store, report: &Report) -> io::Result<Value> {
     let mode = if report.recovery() { "recovery" } else { "normal" };
     let mut value = json!({"reportId": report.id, "items": report.rows, "mode": mode});
+    let bindings = report.rows.iter().filter_map(|row| row.game_evidence.as_ref().map(|binding| (&row.key, binding)));
+    let bindings = bindings.collect::<std::collections::BTreeMap<_, _>>();
+    if !bindings.is_empty() {
+        value[BINDINGS] = json!(bindings);
+    }
     if let Some(preview) = &report.rebuild {
         value["rebuild"] = json!(preview);
     }
@@ -80,6 +92,10 @@ pub(in crate::server::metadata) fn refresh_busy(
     cached: &Value,
     capture: impl FnOnce(bool) -> io::Result<Snapshot>,
 ) -> io::Result<Option<Value>> {
+    // 独占浏览器证据只能被下一次显式检查替换，资源状态轮询不能复用在线读数覆盖它。
+    if cached[OFFLINE_BROWSER] == true {
+        return Ok(None);
+    }
     let Some(program_only) = busy_scope(cached) else { return Ok(None) };
     locations::observe(|exclusive| {
         if roots().is_ok_and(|(data, _)| resources::lock_still_busy(&data, program_only)) {
@@ -100,7 +116,7 @@ fn busy_scope(cached: &Value) -> Option<bool> {
 }
 
 // 引导和计划错误属于本轮回执；只读观察不能代替这两项操作判定成功。
-fn carry_failures(snapshot: &mut Snapshot, cached: &Value) {
+pub(in crate::server::metadata) fn carry_failures(snapshot: &mut Snapshot, cached: &Value) {
     for row in cached["items"].as_array().into_iter().flatten() {
         if let (Some(kind @ ("bootstrap" | "recovery-plan")), Some(key), Some(reason)) =
             (row["kind"].as_str(), row["key"].as_str(), row["reason"].as_str())
@@ -129,6 +145,31 @@ pub(in crate::server::metadata) fn publish(store: &mut Store, report: &Report) -
     let committed = tx.commit();
     committed.map_err(sql)?;
     with_plan(Some(store), value)
+}
+
+pub(in crate::server::metadata) fn publish_browser_source(
+    store: &mut Store,
+    report: &Report,
+    commit: impl FnOnce(&mut Store, &Value) -> io::Result<()>,
+) -> io::Result<Value> {
+    let value = display(store, report)?;
+    let () = commit(store, &value)?;
+    with_plan(Some(store), value)
+}
+
+/// 保存可重新确认的检查结果，不碰可信头、回执或待办内容。
+pub(in crate::server::metadata) fn publish_browser_offline(store: &Store, report: &Report) -> io::Result<Value> {
+    let mut value = display(store, report)?;
+    value[OFFLINE_BROWSER] = json!(true);
+    save(&store.db, "report", &value)?;
+    with_plan(Some(store), value)
+}
+
+pub(in crate::server::metadata) fn browser_offline_report(store: &Store) -> io::Result<bool> {
+    // 只读标记，不为普通计划反序列化或复制完整报告。
+    let query = "SELECT EXISTS(SELECT 1 FROM state WHERE name='report' AND json_extract(value, '$.offlineBrowser')=1)";
+    let marked = store.db.query_row(query, [], |row| row.get(0)).map_err(sql)?;
+    Ok(marked)
 }
 
 fn stage_results<'a>(

@@ -24,7 +24,7 @@ test('慢速首屏 IPC 在阈值前不提前闪现骨架，超时后展示进度
   contentBefore.scrollTop = 180
 
   await router.push('/settings?section=system-info')
-  await vi.waitFor(() => expect(systemInfo).toHaveBeenCalledOnce())
+  await vi.waitFor(() => expect(systemInfo).toHaveBeenCalledOnce(), { interval: 1 })
   await nextTick()
 
   // 切换设置子菜单保留外层滚动容器，仅重置滚动条位置。

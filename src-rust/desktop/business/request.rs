@@ -1,13 +1,11 @@
 //! 窗口只提交参数和声明的字节数；允许的正文、上下文和运行能力由宿主推导。
 //! 不在此处解析安装路径或资源内容，业务助手仍执行各自的校验。
 
+mod metadata;
+
 use serde::{Deserialize, Serialize};
-use ssmt4_linux::{
-    logging::valid_operation,
-    metadata::{DIAGNOSTIC_EXPORT_INPUT_LIMIT, PORTABLE_SETTINGS_INPUT_LIMIT},
-};
+use ssmt4_linux::logging::valid_operation;
 use std::{env, ffi::OsString, io, path::Path};
-use uuid::Uuid;
 
 use super::{DISPLAY_SIZE, GAME_EVENTS, NATIVE_LOG, OPERATION_ID, RESOURCE_PROGRESS, invalid};
 
@@ -41,6 +39,10 @@ impl Display {
         let height = height.parse().ok()?;
         Some(Self { width, height })
     }
+
+    fn valid(&self) -> bool {
+        [self.width, self.height].into_iter().all(|value| (1..=99_999).contains(&value))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -69,7 +71,7 @@ impl Request {
         let operation_id = window_operation_id()?;
         let command = arguments.first().map(String::as_str);
         let action = arguments.get(1).map(String::as_str);
-        let launch = command == Some("ui-game-profile") && action == Some("launch");
+        let launch = command == Some("ui-game-profile") && matches!(action, Some("launch" | "launch-publisher"));
         let apply = command == Some("resource-update") && action == Some("apply");
         // 非启动操作不解释继承的显示尺寸，也不接受该通道的事件标志。
         let display = if launch {
@@ -89,13 +91,7 @@ impl Request {
 
     pub(super) fn validate(&self) -> io::Result<Operation> {
         // 先核对头部约束，后续才根据确切命令选择输入上限。
-        if self.arguments.len() > 7
-            || self.arguments.iter().any(|arg| arg.len() > 16 * 1024 || arg.contains('\0'))
-            || self.operation_id.as_deref().is_some_and(|id| !valid_operation(id))
-            || self.display.as_ref().is_some_and(|size| !(1..=99_999).contains(&size.width) || !(1..=99_999).contains(&size.height))
-        {
-            return Err(invalid());
-        }
+        self.validate_header()?;
         // 头部参数最多七个；使用有界借用，不复制可能很长的路径字符串。
         let mut args = [""; 7];
         for (slot, arg) in args.iter_mut().zip(&self.arguments) {
@@ -103,13 +99,19 @@ impl Request {
         }
         let operation = allowed(&args[..self.arguments.len()]).ok_or_else(invalid)?;
         // 即使参数合法，客户端也不能扩大此操作的事件、显示和进度能力。
-        if self.input > operation.max_input
-            || (!operation.game && (self.game_events || self.display.is_some()))
-            || (self.progress && !operation.progress)
-        {
+        let game_context = self.game_events || self.display.is_some();
+        if self.input > operation.max_input || (game_context && !operation.game) || (self.progress && !operation.progress) {
             return Err(invalid());
         }
         Ok(operation)
+    }
+
+    fn validate_header(&self) -> io::Result<()> {
+        // 未通过这一层的请求不会消耗读取正文的预算，也不能让非窗口操作进入白名单。
+        let oversized = self.arguments.len() > 7 || self.arguments.iter().any(|arg| arg.len() > 16 * 1024 || arg.contains('\0'));
+        let valid_id = self.operation_id.as_deref().is_none_or(valid_operation);
+        let valid_display = self.display.as_ref().is_none_or(Display::valid);
+        if oversized || !valid_id || !valid_display { Err(invalid()) } else { Ok(()) }
     }
 }
 
@@ -136,7 +138,7 @@ const WINDOW_COMMANDS: &[(&str, ArgumentRule)] = &[
     ("resource-update", resources),
     ("ui-game-profile", game_profile),
     ("ui-migoto", migoto),
-    ("ui-metadata", metadata),
+    ("ui-metadata", metadata::allowed),
     ("ui-preferences", preferences),
     ("ui-download-config", download_config),
     ("ui-storage", storage),
@@ -156,7 +158,7 @@ fn allowed(args: &[&str]) -> Option<Operation> {
 fn diagnostics(command: &str, args: &[&str]) -> Option<Operation> {
     // 独立探针不读业务正文；开发向导命令不能进入发行版桥接器。
     match (command, args) {
-        ("ui-system-dependencies" | "ui-system-info" | "ui-opengl", []) | ("ui-version", ["read" | "check" | "edit"]) => {
+        ("ui-system-dependencies" | "ui-system-info" | "ui-opengl", []) | ("ui-version", ["read" | "check" | "check-preview" | "edit"]) => {
             Some(Operation::input(0))
         }
         #[cfg(ssmt4_database_dev)]
@@ -222,7 +224,11 @@ fn resources(args: &[&str]) -> Option<Operation> {
 }
 
 fn game_profile(args: &[&str]) -> Option<Operation> {
-    // 所有启动配置操作都使用同一类稳定 ID，没有位置参数可以充当运行入口。
+    // 发行方启动另外绑定正整数安装代次，不能以第三项提交可执行路径。
+    if let ["launch-publisher", id, job] = args {
+        let valid_job = !job.starts_with('0') && job.bytes().all(|b| b.is_ascii_digit()) && job.parse::<i64>().is_ok();
+        return (game_id(id) && valid_job).then(launch_operation);
+    }
     let [action, id] = args else { return None };
     game_id(id).then(|| game_action(action)).flatten()
 }
@@ -230,7 +236,7 @@ fn game_profile(args: &[&str]) -> Option<Operation> {
 fn game_action(action: &str) -> Option<Operation> {
     // 游戏进程独立于窗口；预览和保存可使用运行时，但没有脱离权限或游戏事件。
     if action == "launch" {
-        return Some(Operation { game: true, runtime: true, ..Operation::input(0) });
+        return Some(launch_operation());
     }
     Some(match action {
         "read" | "session" => Operation::input(0),
@@ -239,6 +245,10 @@ fn game_action(action: &str) -> Option<Operation> {
         "stop" => Operation::input(32),
         _ => return None,
     })
+}
+
+fn launch_operation() -> Operation {
+    Operation { game: true, runtime: true, ..Operation::input(0) }
 }
 
 fn migoto(args: &[&str]) -> Option<Operation> {
@@ -251,36 +261,6 @@ fn migoto(args: &[&str]) -> Option<Operation> {
         "read" => 0,
         "undeploy" | "local" | "releases" | "remote-mods" => 4096,
         "save" | "mods" | "mod-folder" | "inspect-mod-assets" | "open-mod-assets" => 64 * 1024,
-        _ => return None,
-    }))
-}
-
-fn metadata(args: &[&str]) -> Option<Operation> {
-    // 便携设置和报告都不通过位置参数选择文件；窗口桥只给指定正文限额。
-    let bytes = match args {
-        ["status" | "check" | "safe-repair" | "cancel" | "history" | "diagnostic-report" | "portable-export"]
-        | ["check", "--browser-unavailable"] => 0,
-        ["check-interactive"] | ["check-interactive", "--browser-unavailable"] => {
-            return Some(Operation { check: true, ..Operation::input(0) });
-        }
-        ["export-report"] => DIAGNOSTIC_EXPORT_INPUT_LIMIT,
-        ["portable-inspect" | "portable-preview" | "portable-restore"] => PORTABLE_SETTINGS_INPUT_LIMIT,
-        _ => return metadata_recovery(args),
-    };
-    Some(Operation::input(bytes))
-}
-
-fn metadata_recovery(args: &[&str]) -> Option<Operation> {
-    // 命令只确认计划，发布由原生启动维护；浏览器帧另受当前会话地址校验。
-    Some(Operation::input(match args {
-        ["history", cursor] if cursor.parse::<i64>().is_ok_and(|n| n > 0) => 0,
-        ["plan" | "rebuild" | "rebuild-browser-profile"] | ["plan" | "rebuild", "--browser-unavailable"] => MIB,
-        ["browser-prepare" | "browser-finish", session, origin]
-        | ["browser-observe", session, origin, "start" | "check" | "sample" | "close"]
-            if Uuid::parse_str(session).is_ok() && browser_origin(origin) =>
-        {
-            16 * MIB
-        }
         _ => return None,
     }))
 }
@@ -299,16 +279,12 @@ fn release_id(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_alphanumeric() || b"._+-".contains(&b))
 }
 
-fn browser_origin(value: &str) -> bool {
-    value == "file://" || value.strip_prefix("http://127.0.0.1:").is_some_and(|port| port.parse::<u16>().is_ok_and(|port| port != 0))
-}
-
 fn preference(key: &str, value: &str) -> bool {
     match (key, value) {
         ("appearance", "default")
         | ("theme", "dark" | "light" | "system")
         | ("language", "zh-CN" | "en")
-        | ("closeToTray" | "confirmExit" | "checkUpdatesOnStart" | "showLinks", "true" | "false") => true,
+        | ("closeToTray" | "confirmExit" | "checkUpdatesOnStart" | "includePrereleases" | "showLinks", "true" | "false") => true,
         // 配置打开前，原生助手按与 Electron 共用的模式检查具体范围。
         ("contentOpacity" | "contentBlur" | "titlebarHeight", value) => value.parse::<u8>().is_ok(),
         _ => false,

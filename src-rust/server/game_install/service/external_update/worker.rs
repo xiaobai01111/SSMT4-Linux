@@ -1,6 +1,6 @@
 //! 检查冻结差异；发布时只读取这一代的目标和预像，不查询最新资源。
 
-use super::{Action, Service, Work, progress::Stage, stale, store, unsupported};
+use super::{Action, Pending, Service, Work, Worklist, progress::Stage, stale, store, unsupported};
 use crate::{
     logging::business,
     server::{
@@ -30,7 +30,10 @@ impl Service {
         self.queue_update_retirement(&mut *self.lock()?);
         let runner = Runner { service: self, manager, stopping };
         while let Some(work) = runner.next(&db)? {
-            runner.run_work(&mut db, &work)?;
+            match work {
+                Pending::Update(work) => runner.run_work(&mut db, &work)?,
+                Pending::Repair(work) => work.run((self, &mut db), (manager, stopping))?,
+            }
             // 终态提交后才释放工作锁和回收缓存，不能把收据先于最后一次验证展示。
             self.queue_update_retirement(&mut *self.lock()?);
         }
@@ -39,13 +42,14 @@ impl Service {
 }
 
 impl Runner<'_> {
-    fn next(&self, db: &Database) -> io::Result<Option<Work>> {
+    fn next(&self, db: &Database) -> io::Result<Option<Pending>> {
         let mut state = self.service.lock()?;
         // 上个工人已结算并释放游戏锁；空闲或新令牌不能继承此前的磁盘读数。
         state.external_updates.live = None;
+        state.external_updates.live_repair = None;
         loop {
             // 关闭仍消费已应答的意图，按失败或中断结算；停止检查后却不派发新写入。
-            if let Some(work) = state.external_updates.pending.pop_front() {
+            if let Some(work) = state.external_updates.take_pending() {
                 return Ok(Some(work));
             }
             if state.closed {
@@ -96,7 +100,7 @@ impl Runner<'_> {
         work.binding.update_root()?;
         // 全部一致时只提交目标摘要；不分配缓存编号、不序列化可能很大的 Sophon 计划。
         let conn = db.read_connection().map_err(io::Error::other)?;
-        let cache = (!delta.changes.is_empty()).then(|| freeze((&self.service.root, conn), &plan, &mut delta)).transpose()?;
+        let cache = freeze((&self.service.root, conn), &plan, &mut delta)?;
         store::checked(db, (&work.token, &plan), (&delta, cache.as_ref()))
     }
 
@@ -167,6 +171,17 @@ impl Runner<'_> {
     }
 }
 
+impl Worklist {
+    fn take_pending(&mut self) -> Option<Pending> {
+        let work = self.pending.pop_front()?;
+        if let Pending::Repair(repair) = &work {
+            // 取消请求在同一队列锁下看到工人领取后的令牌，不会落进移交空档。
+            self.live_repair = Some(repair.cancellation());
+        }
+        Some(work)
+    }
+}
+
 impl Work {
     fn validate_plan(&self, plan: &Plan) -> io::Result<()> {
         // 不运行安装向导，也不把某个新版程序自动改为已绑定游戏的启动入口。
@@ -194,7 +209,11 @@ impl Work {
     }
 }
 
-fn freeze((root, db): (&Path, &Connection), plan: &Plan, delta: &mut Delta) -> io::Result<store::Cache> {
+pub(super) fn freeze((root, db): (&Path, &Connection), plan: &Plan, delta: &mut Delta) -> io::Result<Option<store::Cache>> {
+    // 全部一致时不分配缓存编号，也不序列化可能很大的 Sophon 计划。
+    if delta.changes.is_empty() {
+        return Ok(None);
+    }
     // 独立缓存身份不借用导入任务号；普通清理不拥有此更新的专用过程记录。
     let id = layout::allocate(root, db)?;
     let (_, dir) = task_cache::open_task(root, id)?;
@@ -202,10 +221,10 @@ fn freeze((root, db): (&Path, &Connection), plan: &Plan, delta: &mut Delta) -> i
     let sha256 = plan.save(&dir)?;
     let first = (!delta.assets.is_empty()).then(|| task_cache::reserve_range(root, delta.assets.len(), db)).transpose()?;
     Media::freeze(root, (id, &dir), (&sha256, &delta.assets, first))?;
-    Ok(store::Cache { id, directory, sha256, assets: std::mem::take(&mut delta.assets) })
+    Ok(Some(store::Cache { id, directory, sha256, assets: std::mem::take(&mut delta.assets) }))
 }
 
-fn open_media(root: &Path, cache: &store::Cache) -> io::Result<Media> {
+pub(super) fn open_media(root: &Path, cache: &store::Cache) -> io::Result<Media> {
     let (_, dir): (_, File) = task_cache::open_task(root, cache.id)?;
     if object_identity(&dir)? != cache.directory {
         return Err(io::Error::other("更新缓存目录已变化，未操作替代目录"));

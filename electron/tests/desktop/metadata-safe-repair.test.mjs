@@ -21,6 +21,24 @@ test('安全修复仅授权主页面的零参数操作，只交付公开检查�
   assert.equal(result.value.report.items[0].state, 'changed')
   assert.equal(result.value.report.pending, false)
   // 只有最终的公开报告能回到页面，修复见证和私有载荷仍留在宿主。
-  assert.doesNotMatch(JSON.stringify(result), /private|payload|witness/)
-  assert.deepEqual((await readFile(calls, 'utf8')).trim().split('\n'), ['ui-preferences', 'ui-metadata safe-repair'])
+  const published = JSON.stringify(result)
+  assert.doesNotMatch(published, /private|payload|witness/)
+  const commands = await readFile(calls, 'utf8')
+  assert.deepEqual(commands.trim().split('\n'), ['ui-preferences', 'ui-metadata safe-repair'])
+
+  await t.test('安装副本修复不接受任意路径、任务代次或替代报告参数', async () => {
+    const report = 'a'.repeat(64)
+    const repair = (...args) => window.invoke('metadata', 'repair-game-evidence', ...args)
+    // 拒绝溢出、非规范十进制以及路径式标识；合法任务代次仍以文本交付。
+    for (const args of [['test/1', report, 'other'], ['../test/1', report], ['test/9223372036854775808', report],
+      ['test/0', report], ['test/01', report], ['test/1\n', report], ['test/1', '../bad']]) assert.equal(await repair(...args), null)
+    const receipt = await repair('test/9223372036854775807', report)
+    assert.equal(receipt.value.reportId, report)
+    const published = JSON.stringify(receipt)
+    assert.doesNotMatch(published, /payload|witness|private/)
+    const commands = await readFile(calls, 'utf8')
+    assert.deepEqual(commands.trim().split('\n'), [
+      'ui-preferences', 'ui-metadata safe-repair', `ui-metadata repair-game-evidence test/9223372036854775807 ${report}`,
+    ])
+  })
 })

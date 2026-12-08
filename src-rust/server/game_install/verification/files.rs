@@ -1,6 +1,7 @@
 //! 校验游戏树中的登记成员。Prefix 只可读取收据明确选中的单个入口，不得遍历。
 
 use super::{Member, Sum, cancelled, invalid};
+use crate::UiIssue;
 use crate::server::{
     download::hash_span,
     game_install::{deploy::regular, manifest, rules::Applied, transfer::Stamp},
@@ -23,6 +24,10 @@ fn matches(digest: &[u8], expected: &str) -> bool {
         })
 }
 
+fn mismatch(path: &str, reason: &str) -> UiIssue {
+    UiIssue::new("GAME_VERIFY_FILE_MISMATCH", format!("校验游戏文件 {path}：{reason}"))
+}
+
 // 一轮校验仅分配一份 MD5 读取缓冲；文件即使超过内存也不增加空间开销。
 pub(super) struct Verifier<'a> {
     game: &'a File,
@@ -40,7 +45,9 @@ impl<'a> Verifier<'a> {
     pub fn member(&mut self, row: Member<'_>) -> io::Result<()> {
         // 取消检查先于打开成员；若校验失败，进度不记为这个成员已完成。
         cancelled(self.stop)?;
-        self.check(row).map_err(|e| io::Error::new(e.kind(), format!("校验游戏文件 {}：{e}", row.0)))?;
+        self.check(row).map_err(|e| {
+            if UiIssue::from_io(&e).is_some() { e } else { io::Error::new(e.kind(), format!("校验游戏文件 {}：{e}", row.0)) }
+        })?;
         if let Some(notify) = &mut self.progress {
             notify()?;
         }
@@ -58,25 +65,26 @@ impl<'a> Verifier<'a> {
         pinned(dir, name)
     }
 
-    fn check(&mut self, Member(path, size, hash): Member<'_>) -> io::Result<()> {
+    fn open_member(&self, path: &str) -> io::Result<File> {
         manifest::validate_path(path.strip_prefix("C:/").unwrap_or(path))?;
-        let file = self.baseline(path)?;
+        // 同一条界面诊断既可代表缺件也可代表坏件；保留实际 I/O 类别供调用方区分。
+        self.baseline(path).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => io::Error::new(e.kind(), mismatch(path, "缺少安装时登记的文件")),
+            _ => e,
+        })
+    }
+
+    fn check(&mut self, Member(path, size, hash): Member<'_>) -> io::Result<()> {
+        let file = self.open_member(path)?;
         let before = Stamp::capture(&file)?;
-        let meta = file.metadata()?;
-        // 其他用户可写的文件无法从这一轮只读扫描得出稳定结论。
-        if meta.mode() & 0o022 != 0 {
-            return Err(invalid("游戏文件可被其他用户写入"));
-        }
-        if meta.len() != size {
-            return Err(invalid("长度与安装基线不符"));
-        }
+        check_metadata(&file, (path, size))?;
         // 读取范围固定为登记长度，两种算法的结果均与来源声明比较。
         let ok = match hash {
             Sum::Md5(expected) => matches(&self.md5(&file, size)?, expected),
             Sum::Sha256(expected) => matches(&hash_span(&file, 0..size, self.stop)?, expected),
         };
         if !ok {
-            return Err(invalid("内容摘要与安装基线不符"));
+            return Err(io::Error::new(io::ErrorKind::InvalidData, mismatch(path, "内容摘要与安装基线不符")));
         }
         // 防止扫描期间移走原 inode 后以同名新文件取得成功结果。
         if before != Stamp::capture(&self.baseline(path)?)? {
@@ -100,6 +108,19 @@ impl<'a> Verifier<'a> {
         }
         Ok(digest.finalize().into())
     }
+}
+
+fn check_metadata(file: &File, (path, size): (&str, u64)) -> io::Result<()> {
+    let meta = file.metadata()?;
+    // 其他用户可写的文件无法从这一轮只读扫描得出稳定结论。
+    if meta.mode() & 0o022 != 0 {
+        return Err(invalid("游戏文件可被其他用户写入"));
+    }
+    // 先核对长度再读摘要；不把截断或增长后恰好相同的前缀当作整件。
+    if meta.len() != size {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, mismatch(path, "长度与安装基线不符")));
+    }
+    Ok(())
 }
 
 fn pinned(game: &File, name: &str) -> io::Result<File> {

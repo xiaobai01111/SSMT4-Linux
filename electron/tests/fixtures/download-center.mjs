@@ -11,14 +11,15 @@ export function windowFor(client) {
   const page = new URL('file:///app/index.html')
   const contents = new EventEmitter()
   contents.mainFrame = { url: page.href + '#/downloads' }
-  // 同一窗口可同时注册两套白名单，调用测试显式选择进入哪个通道。
+  // 同一窗口可注册多套白名单，调用测试显式选择进入哪个通道。
   const handlers = new Map()
   contents.ipc = { handle(name, handler) { handlers.set(name, handler) } }
   client.bind(contents, page)
-  assert.deepEqual([...handlers.keys()].sort(), ['ssmt4:cache', 'ssmt4:downloads'])
+  assert.deepEqual([...handlers.keys()].sort(), ['ssmt4:cache', 'ssmt4:downloads', 'ssmt4:game-verification'])
   const event = { sender: contents, senderFrame: contents.mainFrame }
   const invoke = handlers.get('ssmt4:downloads'), cache = handlers.get('ssmt4:cache')
-  return { contents, event, invoke, cache, call: (...args) => invoke(event, ...args) }
+  const verify = handlers.get('ssmt4:game-verification')
+  return { contents, event, invoke, cache, verify, call: (...args) => invoke(event, ...args) }
 }
 
 function setEnv(key, value) {

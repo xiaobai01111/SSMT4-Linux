@@ -9,7 +9,7 @@ import { validGameId } from '../shared/ipc.mjs'
 import { cacheRequest, validCacheReply } from './cache-management.mjs'
 // 导入目录和外部更新共用任务、渠道选择键与正文路径的原生协议。
 import { applyDirectoryUpdate, bindDirectory, checkDirectoryUpdate, choice, maintenance, positiveId, readDirectoryUpdate,
-  validGameStatus, validUpdateFiles } from './game-directory.mjs'
+  validGameStatus, validRepairFiles, validUpdateFiles } from './game-directory.mjs'
 
 // Rust 把换行也计入上限；不接受截断的 JSON，即使截断处恰好可以解析。
 const requestLimit = 4096
@@ -75,6 +75,8 @@ const requestDecoders = new Map([
   ['bindGameDirectory', bindDirectory], ['forgetGameDirectory', maintenance],
   ['checkGameDirectoryUpdate', checkDirectoryUpdate], ['applyGameDirectoryUpdate', applyDirectoryUpdate],
   ['gameDirectoryUpdateFiles', readDirectoryUpdate],
+  ['repairPreview', maintenance], ['repairApply', applyDirectoryUpdate], ['repairCancel', applyDirectoryUpdate],
+  ['repairFiles', readDirectoryUpdate],
   ['previewRules', maintenance], ['applyRules', applyRules], ['restoreRules', maintenance],
   ['enqueueLauncherInstaller', maintenance],
   ['verifyGame', maintenance], ['uninstallGame', maintenance],
@@ -90,6 +92,14 @@ function requestFor(args) {
   if (decode) return decode(args)
   if (controls.has(op) && count === 2 && positiveId(first)) return { op, jobId: first }
   return op === 'list' ? listRequest(first, second, count) : null
+}
+
+// 恢复窗口只需发起只读文件校验或读取精确回执，不依赖通用的下载/卸载权限。
+function verificationRequest(args) {
+  const [op, gameId, jobId, runId] = args
+  if (op === 'verifyGame') return maintenance(args)
+  return op === 'gameVerificationStatus' && args.length === 4 && validGameId(gameId) && positiveId(jobId) && positiveId(runId)
+    ? { op, gameId, jobId, runId } : null
 }
 
 class DownloadServiceError extends Error {
@@ -156,6 +166,14 @@ function validTask(request, value) {
   return request.op === 'installerDetails' ? Array.isArray(value.runtimes) : job(value)
 }
 
+function validVerification({ jobId, runId }, value) {
+  if (value.jobId !== jobId || value.action !== 'verify' || !positiveId(value.runId)) return false
+  if (runId === undefined) return value.phase === 'running'
+  if (value.runId !== runId) return false
+  if (value.phase === 'complete') return Number.isSafeInteger(value.verifiedFiles) && value.verifiedFiles >= 0
+  return value.phase === 'running' || value.phase === 'failed' || value.phase === 'interrupted'
+}
+
 function validList(scope, value) {
   if (!Array.isArray(value.items) || !value.items.every(job) || (value.nextCursor !== null && !positiveId(value.nextCursor))) return false
   // 比较分页世代依赖规范十进制文本，不能把旧宿主缺失的字段当作世代零。
@@ -169,8 +187,11 @@ const objectReplies = new Map([
   ['gameStatus', validGameStatus], ['bindGameDirectory', directoryChanged], ['forgetGameDirectory', directoryChanged],
   ['checkGameDirectoryUpdate', directoryChanged], ['applyGameDirectoryUpdate', directoryChanged],
   ['gameDirectoryUpdateFiles', validUpdateFiles],
+  ['repairPreview', directoryChanged], ['repairApply', directoryChanged], ['repairCancel', directoryChanged],
+  ['repairFiles', validRepairFiles],
   ['previewRules', (_request, value) => typeof value.revision === 'string' && Array.isArray(value.rules)],
   ['list', ({ scope }, value) => validList(scope, value)],
+  ['verifyGame', validVerification], ['gameVerificationStatus', validVerification],
 ])
 
 function validValue(request, value) {
@@ -214,7 +235,8 @@ async function exchange(socket, request, operationId) {
 const polling = new Set([
   'list', 'get', 'gameStatus', 'installerDetails', 'cacheStatus', 'cacheSummary', 'cachePage', 'cachePolicy', 'cacheCleanStatus',
   'cacheAutoStatus', 'cacheCleanPage',
-  'cacheMembers', 'gameDirectoryUpdateFiles',
+  'cacheMembers', 'gameDirectoryUpdateFiles', 'repairFiles',
+  'gameVerificationStatus',
 ])
 
 function expiredCacheRead(op, code) {
@@ -287,13 +309,14 @@ export function downloadCenter(root, writer, available = true) {
   }
   return {
     bind(contents, page) {
-      // 两个通道共享当前窗口授权和同一个宿主，动作白名单各自验证。
+      // 独立白名单共享当前窗口授权和同一个宿主。
       const bind = (channel, decode) => bindOperation(contents, { page, channel }, (_event, ...args) => {
         const request = decode(args)
         return request ? requestOperation(request, dispatchRequest) : null
       })
       bind('ssmt4:downloads', requestFor)
       bind('ssmt4:cache', cacheRequest)
+      bind('ssmt4:game-verification', verificationRequest)
     },
     async shutdown() {
       // 仅自建宿主由本应用送 EOF；Rust 外层宿主自行排空工作线程。

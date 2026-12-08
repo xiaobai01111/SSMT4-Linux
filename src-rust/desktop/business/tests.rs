@@ -19,8 +19,12 @@ fn only_electron_operations_and_flags_are_allowed() {
     // 同一测试同时覆盖可用参数和明确不应由窗口启动的宿主操作。
     assert!(draft(&["ui-download-config", "set", "2", "20", "3", "0", "30"]).validate().is_ok());
     assert!(draft(&["ui-game-profile", "preview", "game-id"]).validate().unwrap().runtime);
+    let publisher = draft(&["ui-game-profile", "launch-publisher", "game-id", "9007199254740993"]).validate().unwrap();
+    assert!(publisher.game && publisher.runtime && publisher.max_input == 0);
     assert!(draft(&["ui-storage", "set", "data", "/media/games dir"]).validate().is_ok());
     assert_eq!(draft(&["ui-preferences", "github-token", "save"]).validate().unwrap().max_input, 256);
+    assert!(draft(&["ui-preferences", "includePrereleases", "false"]).validate().is_ok());
+    assert!(draft(&["ui-version", "check-preview"]).validate().is_ok());
     for args in [
         &["desktop"][..],
         &["download-center-host"],
@@ -31,6 +35,11 @@ fn only_electron_operations_and_flags_are_allowed() {
         &["ui-metadata", "apply"],
         &["ui-metadata", "migrate-volume", "x"],
         &["ui-game-profile", "launch", "game", "/not/a/client-program"],
+        &["ui-game-profile", "launch-publisher", "game", "/not/a/client-program"],
+        &["ui-game-profile", "launch-publisher", "game", "01"],
+        &["ui-game-profile", "launch-publisher", "game"],
+        &["ui-preferences", "includePrereleases", "yes"],
+        &["ui-version", "check-preview", "https://example.org/"],
     ] {
         assert!(draft(args).validate().is_err(), "{args:?}");
     }
@@ -61,13 +70,50 @@ fn diagnostic_report_allows_only_the_exact_window_operations() {
 }
 
 #[test]
-fn safe_repair_accepts_neither_arguments_nor_input() {
-    // 校验和修补不能共享可扩大参数范围的浏览器状态标记。
-    let mut repair = draft(&["ui-metadata", "safe-repair"]);
-    assert_eq!(repair.validate().unwrap().max_input, 0);
-    repair.input = 1;
-    assert!(repair.validate().is_err());
-    assert!(draft(&["ui-metadata", "safe-repair", "--browser-unavailable"]).validate().is_err());
+fn maintenance_commands_accept_neither_arguments_nor_input() {
+    // 校验和修补不能接收浏览器位置、原值或替代的选项。
+    for action in ["safe-repair", "check-browser-offline"] {
+        let mut request = draft(&["ui-metadata", action]);
+        assert_eq!(request.validate().unwrap().max_input, 0);
+        request.input = 1;
+        assert!(request.validate().is_err());
+        assert!(draft(&["ui-metadata", action, "--browser-unavailable"]).validate().is_err());
+    }
+}
+
+#[test]
+fn browser_source_check_is_only_for_the_window_owning_the_archive() {
+    let session = Uuid::new_v4().to_string();
+    // 报告和摘要保持不变，只改变窗口凭据，单独验证归属约束。
+    let digest = "1".repeat(64);
+    let report = "2".repeat(64);
+    let mut target = draft(&["ui-metadata", "browser-source-target", &session, &digest, &report]);
+    assert!(target.validate().is_ok());
+    assert!(verify_browser_request(&target, Some(1777), Some(&session)).is_ok());
+    assert!(verify_browser_request(&target, Some(1777), None).is_err());
+    assert!(verify_browser_request(&target, Some(1777), Some("previous-session")).is_err());
+    target.input = 1;
+    assert!(target.validate().is_err());
+    let mut result = draft(&["ui-metadata", "browser-source-result", &session, &digest, &report]);
+    result.input = 16 * 1024 * 1024;
+    assert!(result.validate().is_ok());
+    result.input += 1;
+    assert!(result.validate().is_err());
+    assert!(draft(&["ui-metadata", "browser-source-result", &session, "http://127.0.0.1:1777", &report]).validate().is_err());
+}
+
+#[test]
+fn game_evidence_repair_requires_one_game_job_and_report() {
+    let report = "a".repeat(64);
+    let request = |key: &str| draft(&["ui-metadata", "repair-game-evidence", key, &report]);
+    // SQLite 正整数上限仍应能从业务参数无损传入；溢出或非规范十进制则拒绝。
+    let max_job = request("fixture-game/9223372036854775807").validate().unwrap();
+    assert_eq!(max_job.max_input, 0);
+    for key in ["../fixture/2", "fixture/-1", "fixture/01", "fixture/9223372036854775808"] {
+        let rejected = request(key).validate();
+        assert!(rejected.is_err());
+    }
+    assert!(draft(&["ui-metadata", "repair-game-evidence", "fixture/2", "old"]).validate().is_err());
 }
 
 #[test]
@@ -106,13 +152,16 @@ fn portable_settings_bridge_accepts_only_pathless_bounded_requests() {
 fn stale_capability_and_invalid_inputs_fail_closed() -> io::Result<()> {
     assert!(connect_window(Path::new("")).is_err());
     // 故意不用生产运行时：被拒绝的请求不能触发任何程序。
-    let endpoint = with_service(OsStr::new("/bin/false"), (None, true), |endpoint| {
+    let access = WindowAccess { port: None, database_ready: true, browser_session: None };
+    let endpoint = with_service(OsStr::new("/bin/false"), access, |endpoint| {
         // 路径正确不足以通过认证，同一套接字也拒绝不同会话的凭据。
         let wrong = endpoint.with_file_name(Uuid::new_v4().simple().to_string());
         assert!(connect_window(&wrong).is_err());
+        // 认证成功不表示正文也获准；过大的声明在读取正文前被拒绝。
         let mut save = draft(&["ui-preferences", "github-token", "save"]);
         save.input = 257;
         rejected_request(endpoint, &save)?;
+        // 无开发端口的服务不能接受回环页面冒作当前来源。
         let session = Uuid::new_v4().to_string();
         let observation = draft(&["ui-metadata", "browser-observe", &session, "http://127.0.0.1:1777", "start"]);
         rejected_request(endpoint, &observation)?;
@@ -155,6 +204,7 @@ fn relays_input_distinct_outputs_game_events_and_status() -> io::Result<()> {
 
 fn collect_frames(client: &mut UnixStream) -> io::Result<[Vec<u8>; 4]> {
     let mut channels: [Vec<u8>; 4] = Default::default();
+    // 标签来自主机中继；把每个通道的所有分片按到达顺序拼回。
     loop {
         let (tag, data) = frame(client)?;
         channels[usize::from(tag)].extend_from_slice(&data);

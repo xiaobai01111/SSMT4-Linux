@@ -17,6 +17,7 @@ use std::{
 
 // 来源目录与观测索引分开：已登记但无法读取的来源仍需报告。
 const ORIGINS: &str = "browserOrigins";
+const SOURCE_RECHECKS: &str = "browserSourceRechecks";
 
 pub(super) fn origins(db: &Connection) -> io::Result<BTreeSet<String>> {
     scan::state(db, ORIGINS).map(Option::unwrap_or_default)
@@ -24,6 +25,20 @@ pub(super) fn origins(db: &Connection) -> io::Result<BTreeSet<String>> {
 
 pub(super) fn save_origins(db: &Connection, origins: BTreeSet<String>) -> io::Result<()> {
     scan::save(db, ORIGINS, origins)
+}
+
+pub(super) fn rechecks(db: &Connection) -> io::Result<BTreeSet<String>> {
+    scan::state(db, SOURCE_RECHECKS).map(Option::unwrap_or_default)
+}
+
+// 标记要求下一轮重新读取，而不是授予使用上一轮读数的权限。
+pub(super) fn recheck(db: &Connection, address: &str, required: bool) -> io::Result<()> {
+    let mut sources = rechecks(db)?;
+    let changed = if required { sources.insert(address.into()) } else { sources.remove(address) };
+    if changed {
+        scan::save(db, SOURCE_RECHECKS, sources)?;
+    }
+    Ok(())
 }
 
 // 使用既有序列化字段，恢复库升级时不能把未识别的状态解释为有效观测。
@@ -88,6 +103,20 @@ impl Observation {
     }
 }
 
+pub(super) enum SourceStatus {
+    Unobserved,
+    Partial,
+    Ineligible,
+}
+
+pub(super) fn source_status(db: &Connection, live: Live<'_>) -> io::Result<SourceStatus> {
+    let seen = scan::state::<Observation>(db, &observation_key(live.endpoint.origin))?;
+    let Some(seen) = seen.filter(|seen| seen.matches(live.endpoint, Some(live.id), None)) else {
+        return Ok(SourceStatus::Unobserved);
+    };
+    Ok(if !seen.closed && !seen.unreadable.is_empty() { SourceStatus::Partial } else { SourceStatus::Ineligible })
+}
+
 /// 可写性是观测的属性，不等价于档案路径存在或角色名合法。
 pub(super) fn can_write(db: &Connection, live: Live<'_>, role: &str) -> io::Result<bool> {
     let observation = scan::state::<Observation>(db, &observation_key(live.endpoint.origin))?;
@@ -125,6 +154,25 @@ pub(super) struct Current<'a> {
 
 pub(super) fn save(store: &mut Store, current: Current<'_>) -> io::Result<()> {
     update(store, current.live, |rows| rows.replace_all(current))
+}
+
+/// 重置时不替换已有观测，但仍须按同一来源写入诊断与重查标记。
+pub(super) struct SourceUpdate<'a> {
+    pub live: Live<'a>,
+    pub records: Option<Records>,
+}
+
+// 现场读数与展示报告一起发布。使用同一事务再次校验会话和旧报告。
+pub(super) fn save_source(
+    store: &mut Store,
+    source: SourceUpdate<'_>,
+    stage: impl FnOnce(&Connection, &ObjectDirectory) -> io::Result<()>,
+) -> io::Result<()> {
+    let SourceUpdate { live, records } = source;
+    update(store, live, |rows| {
+        stage(rows.db, rows.objects)?;
+        records.map_or_else(|| Ok(BTreeSet::new()), |records| rows.replace_all(Current { live, closed: false, records }))
+    })
 }
 
 /// 单角色更新只能随其已确认业务回执发布；缺值代表已确认删除。

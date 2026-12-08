@@ -206,7 +206,10 @@ fn inspect_profile(store: &Store, root: &Root, old: &str) -> io::Result<Option<I
         return Err(stale());
     }
     match (assessment, original) {
-        (reset::Assessment::ProbedEmpty(origins), Some(original)) => reset::remember(store, (root, original), origins)?,
+        // 显式检查只持久化展示报告；队列确认会重新读取，不需要在这里写入空档案见证。
+        (reset::Assessment::ProbedEmpty(origins), Some(original)) if !offline::checking_archive() => {
+            reset::remember(store, (root, original), origins)?;
+        }
         (reset::Assessment::Unverified, _) => inventory.preview.blocker = Some(RESET_UNVERIFIED.into()),
         _ => (),
     }

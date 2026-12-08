@@ -12,7 +12,9 @@ from game.network import cancel_network_pause, network_recovery
 from game.patcher_pak import refuses_bad_member, resumes_mixed_tree
 from game.recovery_during_install import run as recovery_during_install
 from game.recovery_during_uninstall import run as recovery_during_uninstall
+from game.recovery_verification import verify_receipts
 from game.relocation import relocation
+from game import repair
 from game.rules import rules
 from game.shipped_updates import rejects_ignored_range, run as shipped_updates
 from game.uninstall_partial import run as uninstall_partial
@@ -52,6 +54,14 @@ CASES = {
     'update-shipped-games': shipped_updates,
     'update-patcher-pak-ignores-range': rejects_ignored_range,
     'maintenance': maintenance,
+    'recovery-verification': verify_receipts,
+    'repair-sophon': repair.sophon,
+    'repair-packed': repair.packed,
+    'repair-overlays': repair.overlays,
+    'repair-conflicts': repair.conflicts,
+    'repair-retired': repair.retired,
+    'repair-restart': repair.restart,
+    'repair-publisher': repair.publisher,
     'rules': rules,
     'legacy-verify': legacy_verification,
     'relocate': relocation,

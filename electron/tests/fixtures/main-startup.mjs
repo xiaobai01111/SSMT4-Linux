@@ -12,6 +12,7 @@ const inheritedFiles = 'data:text/javascript,export { accessSync, constants } fr
 const signals = ['SIGHUP', 'SIGINT', 'SIGTERM', 'uncaughtException', 'unhandledRejection']
 const prefs = {
   theme: 'system', language: 'en', closeToTray: false, confirmExit: false, checkUpdatesOnStart: false,
+  includePrereleases: false,
   appearance: { showLinks: true, contentOpacity: 10, contentBlur: 4, titlebarHeight: 51 },
 }
 const sessionId = 'bf5275a0-0346-4d5b-8ee2-59f56434f880'
@@ -97,6 +98,7 @@ async function nativeHelper(root, hello, metadataItems) {
     outcome: 'repaired', reportRebuilt: true, headResults: 2, unverifiedHeadResults: 1,
     report: status, witness: '/private/index',
   })
+  const browserOffline = JSON.stringify({ outcome: 'partial', report: { ...status, reportId: '2'.repeat(64) }, witness: '/private/archive' })
   // 完成口由测试切换回执，以区分读取成功和提交成功。
   const program = `#!/bin/sh
 printf '%s\\n' "$*" >> "$SSMT4_TEST_CALLS"
@@ -130,10 +132,11 @@ case "$1" in
         if [ "$2" = plan ]; then printf '%s\\n' '${newPlan}'; exit 0; fi
         printf '%s\\n' '${metadata}' ;;
       safe-repair) printf '%s\\n' '${repaired}' ;;
+      check-browser-offline) printf '%s\\n' '${browserOffline}' ;;
       check-interactive)
         printf '?'
         if [ "$(cat)" = 1 ]; then printf '%s\\n' '${metadata}'; else printf '%s\\n' '{"cancelled":true}'; fi ;;
-      status|check|cancel) printf '%s\\n' '${metadata}' ;;
+      status|check|cancel|repair-game-evidence) printf '%s\\n' '${metadata}' ;;
       *) exit 65 ;;
     esac ;;
   *) exit 65 ;;

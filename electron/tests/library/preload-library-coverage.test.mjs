@@ -18,6 +18,7 @@ test('游戏配置的预览和写入不会进入启动通道', async () => {
     [p.migotoCheck(game, draft), ['migoto-check', game, draft]],
     [p.paths(game, draft), ['paths', game, draft]],
     [p.launch(game, draft), ['launch', game]],
+    [p.launchPublisher(game, '9007199254740993'), ['launch-publisher', game, '9007199254740993']],
     [p.session(game), ['session', game]],
     [p.stop(game, 'session-2'), ['stop', game, 'session-2']],
     [p.prefix('open-prefix', game, '/tmp/prefix'), ['open-prefix', game, '/tmp/prefix']],

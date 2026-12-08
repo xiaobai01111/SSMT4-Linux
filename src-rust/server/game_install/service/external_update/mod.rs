@@ -1,6 +1,7 @@
 //! 接单只改变持久状态；游戏锁从确认一直交给共享宿主工人，关窗不取消操作。
 
 mod progress;
+pub(super) mod repair;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -59,7 +60,7 @@ impl From<Change> for FileItem {
 // 已应答的操作直到持久结算都持有游戏锁；从客户端移动到工人不会留下空档。
 struct Work {
     game: String,
-    binding: imports::Binding,
+    binding: Box<imports::Binding>,
     token: String,
     action: Action,
     _lease: File,
@@ -74,10 +75,16 @@ enum Action {
 // 工人只自动回收原有私有介质，不根据数据库找出外部路径再写一次。
 #[derive(Default)]
 pub(super) struct Worklist {
-    pending: VecDeque<Work>,
+    pending: VecDeque<Pending>,
     cleanup: bool,
     // 全部更新共用一个执行工人，队列里尚未开始的游戏没有进度样本。
     live: Option<(String, progress::Progress)>,
+    live_repair: Option<(String, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+}
+
+enum Pending {
+    Update(Work),
+    Repair(repair::Work),
 }
 
 fn stale() -> io::Error {
@@ -172,7 +179,8 @@ impl Service {
         }
         let (token, action) = record(&mut state.receipts)?;
         // 状态与队列在同一把锁下交接；任何读者都不会错过已持久化的工作。
-        state.external_updates.pending.push_back(Work { game: game.into(), binding, token, action, _lease: lease });
+        let work = Work { game: game.into(), binding: Box::new(binding), token, action, _lease: lease };
+        state.external_updates.pending.push_back(Pending::Update(work));
         self.wake.notify_all();
         Ok(())
     }

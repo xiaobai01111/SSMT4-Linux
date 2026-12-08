@@ -28,22 +28,25 @@ async function installedLauncher(path, filename, game) {
   if (resolved && resolved !== game && basename(resolved).toLowerCase() === filename && await isFile(resolved)) return resolved
 }
 
-async function findLauncher(prefix, path, game) {
+async function findLauncher(prefix, { prefixLauncher: { path }, publisherExact: exact }, game) {
   const root = await existingPath(prefix)
   if (!root) return
   const filename = basename(path).toLowerCase()
   // UMU 的 Wine 根和 Steam 的 pfx 布局均可用，但链接不能把自动查找引出本次 Prefix。
   for (const layout of ['drive_c', 'pfx/drive_c']) {
-    const drive = await existingPath(join(root, layout))
-    if (!inside(root, drive)) continue
-    const entry = await installedLauncher(join(drive, path), filename, game)
-    if (entry && inside(drive, entry)) return entry
+    const declaredDrive = join(root, layout)
+    const drive = await existingPath(declaredDrive)
+    if (!inside(root, drive) || (exact && drive !== declaredDrive)) continue
+    const declared = join(drive, path)
+    const entry = await installedLauncher(declared, filename, game)
+    if (entry && inside(drive, entry) && (!exact || entry === declared)) return entry
   }
 }
 
-async function automaticLauncher({ prefixLauncher: { name, path }, imported }, prefix, game) {
+async function automaticLauncher(target, prefix, game) {
+  const { prefixLauncher: { name }, imported } = target
   if (!prefix || !isAbsolute(prefix)) throw new LaunchError('游戏的 Wine Prefix 不可用。')
-  const found = await findLauncher(prefix, path, game)
+  const found = await findLauncher(prefix, target, game)
   if (found) return found
   // 独立导入没有下载收据，不能把用户引向受管安装的下载动作。
   const instructions = imported ? '请按发行方说明将启动器安装到此游戏的 Proton Prefix'

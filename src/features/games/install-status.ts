@@ -30,6 +30,14 @@ export interface GameDirectoryUpdate {
 }
 export interface GameDirectoryUpdatePage { items: { path: string, kind: 'add' | 'replace' }[], total: number }
 
+// 非空结果属于同一登记代次；计数是已冻结的补件范围，不是下载完成回执。
+export interface GameManagedRepair {
+  jobId: string, token: string,
+  phase: 'checking' | 'ready' | 'healthy' | 'publisherOnly' | 'insufficientEvidence' | 'applying' | 'interrupted' | 'failed' | 'complete' | 'cancelled',
+  version?: string, missingFiles?: number, downloadBytes?: number, error?: string,
+  progress?: GameDirectoryUpdate['progress']
+}
+
 export interface GameInstallStatus {
   gameId: string
   options: {
@@ -46,6 +54,7 @@ export interface GameInstallStatus {
   // C: 关联可同时有启动器收据和外部正文，正文离线不改写启动器状态。
   imported: GameDirectoryImport | null
   externalUpdate: GameDirectoryUpdate | null
+  repair?: GameManagedRepair | null
   importChannels: string[]
   job: GameDownloadJob | null
   pendingLocation: { gameDir: string, prefix: string } | null

@@ -8,7 +8,8 @@ import 'daisyui/components/table.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import type { MetadataAction, MetadataItem, MetadataStatus } from '@/desktop/bridge'
 import { isResourceBusy } from '@/shared/metadata-status'
-import { itemNeedsAttention, type RecoveryGroup, type RecoveryHealthSummary } from '../recoveryGroups'
+import { browserSourceCheckReason, browserSourceDigest, isBrowserSourceWaiting } from '../recoveryBrowserSource'
+import { itemNeedsAttention, needsOriginalGameSite, type RecoveryGroup, type RecoveryHealthSummary } from '../recoveryGroups'
 
 const props = defineProps<{
   report: MetadataStatus
@@ -23,6 +24,8 @@ const props = defineProps<{
   actionableCount: number
   canChoose: boolean
   canPlan: boolean
+  showBrowserSourceCheck: boolean
+  canCheckBrowserSource: boolean
   canRestoreFullBackup: boolean
   occupied: boolean
   mixedLayout: boolean
@@ -51,6 +54,8 @@ const emit = defineEmits<{
   choose: [item: MetadataItem, action?: MetadataAction]
   openConfirm: [mode: 'plan' | 'fullBackup']
   recheck: []
+  repairGameEvidence: [item: MetadataItem]
+  checkBrowserSource: [digest: string]
 }>()
 
 const t = useUiText()
@@ -66,7 +71,7 @@ function matchesFilter(item: MetadataItem) {
   if (filter.value === 'all') return true
   if (filter.value === 'attention') return itemNeedsAttention(item)
   if (filter.value === 'consistent') return item.state === 'consistent' && !item.receiptState
-  return item.state === 'excluded' || item.state === 'archived' || isResourceBusy(item)
+  return item.state === 'excluded' || item.state === 'archived' || isResourceBusy(item) || isBrowserSourceWaiting(item)
 }
 
 const visibleGroups = computed(() => {
@@ -261,12 +266,21 @@ function filterOptions() {
                             <strong>{{ t(item.source === 'previous' && item.kind === 'game_launch_profiles'
                               ? 'dataRecovery.previousGameProfilePrivate' : 'dataRecovery.needsConfiguration') }}</strong> <bdi>{{ item.needsConfiguration.join(' · ') }}</bdi>
                           </p>
-                          <p v-if="item.reason" class="detail-line detail-line--note">
-                            <bdi>{{ reasonText(item.reason) }}</bdi>
+                          <p v-if="item.repairableGameEvidence" class="detail-line">{{ t('dataRecovery.gameEvidence.scope') }}</p>
+                          <p v-else-if="item.reason" class="detail-line detail-line--note">
+                            <bdi>{{ reasonText(browserSourceCheckReason(item) ?? item.reason) }}</bdi>
                           </p>
                           <p v-else-if="!item.receiptState && !passiveStates.includes(item.state) && !item.actions.includes('restore')"
                             class="detail-line detail-line--muted">
                             {{ t('dataRecovery.noRestore') }}
+                          </p>
+                          <button v-if="showBrowserSourceCheck && browserSourceDigest(item)" :data-browser-source-check="browserSourceDigest(item)"
+                            :disabled="!canCheckBrowserSource" type="button" class="btn btn-xs"
+                            @click="emit('checkBrowserSource', browserSourceDigest(item)!)">
+                            {{ t(item.state === 'unavailable' ? 'dataRecovery.browserSource.retry' : 'dataRecovery.browserSource.action') }}
+                          </button>
+                          <p v-else-if="browserSourceDigest(item)" class="detail-line detail-line--note">
+                            {{ t('dataRecovery.browserSource.normalWindow') }}
                           </p>
                         </div>
                         <span v-else class="muted-dash" aria-hidden="true">—</span>
@@ -277,6 +291,8 @@ function filterOptions() {
                           @click="emit('openConfirm', 'fullBackup')">
                           {{ t('dataRecovery.fullBackup.review') }}
                         </button>
+                        <button v-else-if="item.repairableGameEvidence" type="button" class="btn btn-xs btn-primary"
+                          :disabled="!canChoose" @click="emit('repairGameEvidence', item)">{{ t('dataRecovery.gameEvidence.action') }}</button>
                         <fieldset v-else-if="available(item).length" class="direction-group" :disabled="!canChoose"
                           :aria-describedby="item.receiptState === 'conflict' ? 'metadata-receipt-conflict-help' : undefined">
                           <legend class="sr-only">{{ t('dataRecovery.itemDirections', { kind: label('kind', item.kind), key: item.key }) }}</legend>
@@ -311,6 +327,11 @@ function filterOptions() {
                             {{ t(`settings.navigation.${componentSection(item)}`) }}
                           </button>
                         </div>
+                        <button v-else-if="needsOriginalGameSite(item)" class="btn btn-xs" type="button" :disabled="occupied"
+                          @click="emit('recheck')">{{ t('dataRecovery.gameEvidence.recheck') }}</button>
+                        <span v-else-if="browserSourceDigest(item)" class="detail-line detail-line--note">
+                          {{ t('dataRecovery.browserSource.noDirection') }}
+                        </span>
                         <span v-else class="muted-dash" aria-hidden="true">—</span>
                       </td>
                     </tr>

@@ -9,7 +9,7 @@ export function useFeedbackNotice(read: () => FeedbackNotice | undefined) {
   let revision = 0
   watch(() => {
     const notice = read()
-    return notice && JSON.stringify([notice.type, notice.title, notice.text, notice.action?.label, notice.id, notice.persistent])
+    return notice && JSON.stringify([notice.type, notice.title, notice.text, notice.action?.label, notice.id, notice.persistent, notice.dismissible])
   }, async () => {
     const current = ++revision
     // 子组件先挂载，等待父级原生对话框进入顶层后再决定通知挂载点。

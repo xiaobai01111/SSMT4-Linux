@@ -57,8 +57,11 @@ function integrationTests() {
   const logs = check('桌面集成与渲染性能', node, ['scripts/checks/desktop/test-live-logs.mjs'], {
     env: { ...process.env, SSMT4_TEST_LOG_SETTINGS_ONLY: '0' },
   })
-  const passed = Number(startup) + Number(logs)
-  return { passed, failed: 2 - passed, skipped: 0 }
+  const recovery = check('托管游戏补件与安装登记恢复', node, ['scripts/checks/desktop/test-metadata-recovery.mjs', '--exception-actions'])
+  const browser = check('普通窗口核对历史浏览器来源', node, ['scripts/checks/desktop/test-metadata-recovery.mjs', '--browser-source-check'])
+  const results = [startup, logs, recovery, browser]
+  const passed = results.filter(Boolean).length
+  return { passed, failed: results.length - passed, skipped: 0 }
 }
 
 function testReport(file) {

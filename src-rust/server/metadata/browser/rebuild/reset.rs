@@ -111,16 +111,16 @@ enum Sample {
     Unverified,
 }
 
-// 进程失败与空快照必须区分；日志只包含操作系统类别，不带路径或记录值。
+// 进程失败与空快照必须区分，并复用已读取的同一档案和来源。
 fn probe_source(endpoint: Endpoint<'_>) -> Sample {
-    let sampled = probe::snapshot(endpoint);
-    match sampled {
-        Ok(records) if !records.records.is_empty() => Sample::ExistingValues,
-        Ok(records) if empty_records(&records) => Sample::Empty,
-        Ok(_) => Sample::Unverified,
-        Err(error) => {
-            log::debug!("无法离线核对 Chromium 档案：{}", error.kind());
+    offline::probe_records(endpoint, |records| {
+        if !records.records.is_empty() {
+            Sample::ExistingValues
+        } else if empty_records(records) {
+            Sample::Empty
+        } else {
             Sample::Unverified
         }
-    }
+    })
+    .unwrap_or(Sample::Unverified)
 }

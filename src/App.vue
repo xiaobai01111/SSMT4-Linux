@@ -26,12 +26,19 @@ const startupVersionFailure = shallowRef<{ text: string, retry: () => Promise<vo
 const desktop = import.meta.client ? window.ssmt4Desktop : undefined
 const startupAnomaly = { key: desktop?.recovery ? 'dataRecovery.temporaryProfile' : 'dataRecovery.startupNotice' }
 const startupIssue = shallowRef<{ key: string, operationId?: string } | undefined>(desktop?.startupIssue || desktop?.recovery ? startupAnomaly : undefined)
+const startupNoticeDismissed = ref(false)
 const startupResourcePending = ref(false)
 const startingBrowser = ref(!!desktop && !desktop.recovery)
 const router = useRouter()
 attachRouterProgress(router)
 const main = useTemplateRef<HTMLElement>('main')
 const inRecoveryCenter = computed(() => router.currentRoute.value.name === 'settings' && router.currentRoute.value.query.section === 'data-recovery')
+
+// 异常解除后重置标记；已在异常处理页查看过当前异常时不再重复弹窗提醒。
+watch([inRecoveryCenter, startupIssue], ([open, issue]) => {
+  if (!issue) startupNoticeDismissed.value = false
+  else if (open) startupNoticeDismissed.value = true
+}, { immediate: true })
 
 // 顶层内容区跨路由复用；切换页面路径时归零滚动位置，同页查询参数变更保持当前位置。
 watch(() => router.currentRoute.value.path, () => {
@@ -61,12 +68,19 @@ if (startingBrowser.value) {
   }, () => { startupIssue.value = startupAnomaly }).finally(() => { startingBrowser.value = false })
 }
 
-// 已进入处理页时让出校验按钮；离开后仍按最近一次真实回执提醒。
-useFeedbackNotice(() => startupIssue.value && !inRecoveryCenter.value ? {
-  type: 'warning', title: t('dataRecovery.startupTitle'), id: 'data-recovery-startup', windowScope: true, persistent: true,
+// 存在启动异常时仅通知一次，支持自动关闭与手动关闭；进入或离开处理页后不再反复弹出。
+useFeedbackNotice(() => startupIssue.value && !inRecoveryCenter.value && !startupNoticeDismissed.value ? {
+  type: 'warning', title: t('dataRecovery.startupTitle'), id: 'data-recovery-startup', windowScope: true, dismissible: true,
   text: t(startupIssue.value.key)
     + (startupIssue.value.operationId ? ` ${t('dataRecovery.diagnostic', { id: startupIssue.value.operationId })}` : ''),
-  action: { label: t('dataRecovery.startupOpen'), run: () => router.push({ name: 'settings', query: { section: 'data-recovery' } }) },
+  action: {
+    label: t('dataRecovery.startupOpen'),
+    run: () => {
+      startupNoticeDismissed.value = true
+      return router.push({ name: 'settings', query: { section: 'data-recovery' } })
+    },
+  },
+  onDismiss: () => { startupNoticeDismissed.value = true },
 } : undefined)
 
 useFeedbackNotice(() => preferences.unconfirmed ? {
@@ -78,19 +92,22 @@ async function checkStartupVersion(check: NonNullable<Window['ssmt4Desktop']>['v
   const title = t('resource.versions.title')
   const fallback = 'resource.versions.operationFailed'
   try {
-    const result = await check('check')
+    const result = await check(preferences.values.includePrereleases ? 'check-preview' : 'check')
     if (!result?.report || result.error) throw result
-    // 启动时仍通知任一来源的正式更新；只有没有更新时才显示选中的预发布或空列表。
-    const { sources, worktree } = result.report
-    const { release } = selectVersionRelease(sources)
+    const { sources, worktree, includePrereleases } = result.report
+    const { release } = selectVersionRelease(sources, true)
     if (!release?.status) throw new Error(release?.error ?? '没有版本比较结果')
     startupVersionFailure.value = undefined
-    if (sources.some(source => source.release?.status === 'update')) {
-      showNotification('info', title, t(worktree ? 'resource.versions.worktree.update' : 'resource.versions.update'))
+    if (release.status === 'update') {
+      const key = release.prerelease ? 'resource.versions.previewUpdate'
+        : worktree && !includePrereleases ? 'resource.versions.worktree.update' : 'resource.versions.update'
+      showNotification('info', title, t(key, { tag: release.tag }))
     } else if (release.status === 'prerelease_only') {
       showNotification('info', title, t('resource.versions.prereleaseOnly', { tag: release.tag }))
     } else if (release.status === 'unavailable') {
       showNotification('info', title, t('resource.versions.unavailable'))
+    } else if (release.status === 'preview_unsupported') {
+      showNotification('warning', title, t('resource.versions.previewUnsupported'))
     }
   } catch (cause) {
     startupVersionFailure.value = {

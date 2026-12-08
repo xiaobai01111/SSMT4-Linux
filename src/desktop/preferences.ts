@@ -9,7 +9,7 @@ export type SwitchKey = keyof typeof schema.switches
 type Appearance = Record<RangeKey, number> & Record<SwitchKey, boolean>
 export type Theme = 'dark' | 'light' | 'system'
 export type Language = 'zh-CN' | 'en'
-type DesktopFlag = 'closeToTray' | 'confirmExit' | 'checkUpdatesOnStart'
+type DesktopFlag = 'closeToTray' | 'confirmExit' | 'checkUpdatesOnStart' | 'includePrereleases'
 export interface Preferences extends Record<DesktopFlag, boolean> { theme: Theme, language: Language, appearance: Appearance }
 export type Change = [DesktopFlag, boolean] | ['theme', Theme] | ['language', Language] | [RangeKey, number] | [SwitchKey, boolean] | ['appearance', 'default']
 
@@ -31,6 +31,7 @@ const appearanceKey = 'ssmt4.appearance'
 // 旧版仅保存主题与语言，其余字段从跨进程共用的默认配置补齐。
 export const defaults: Preferences = {
   theme: 'dark', language: 'zh-CN', closeToTray: false, confirmExit: false, checkUpdatesOnStart: false,
+  includePrereleases: false,
   appearance: appearanceSnapshot(null) as Appearance,
 }
 
@@ -39,7 +40,7 @@ export function applyChange(values: Preferences, change?: Change): Preferences {
   if (!change) return values
   const [key, value] = change
   if (key === 'appearance') return { ...values, appearance: defaults.appearance }
-  if (key === 'theme' || key === 'language' || key === 'closeToTray' || key === 'confirmExit' || key === 'checkUpdatesOnStart') {
+  if (key === 'theme' || key === 'language' || key === 'closeToTray' || key === 'confirmExit' || key === 'checkUpdatesOnStart' || key === 'includePrereleases') {
     return { ...values, [key]: value }
   }
   return { ...values, appearance: { ...values.appearance, [key]: value } }
@@ -60,11 +61,11 @@ function readAppearance(storage: Storage): Appearance {
 }
 
 function browserPreferences(change?: Change): Preferences | null {
-  if (change?.[0] === 'closeToTray' || change?.[0] === 'confirmExit' || change?.[0] === 'checkUpdatesOnStart') return null
+  if (change?.[0] === 'closeToTray' || change?.[0] === 'confirmExit' || change?.[0] === 'checkUpdatesOnStart' || change?.[0] === 'includePrereleases') return null
   const storage = window.localStorage
   const theme = storage.getItem('ssmt4.theme')
   const values = applyChange({
-    closeToTray: false, confirmExit: false, checkUpdatesOnStart: false,
+    closeToTray: false, confirmExit: false, checkUpdatesOnStart: false, includePrereleases: false,
     theme: theme === 'light' || theme === 'system' ? theme : 'dark',
     language: storage.getItem('ssmt4.language') === 'en' ? 'en' : 'zh-CN',
     appearance: readAppearance(storage),

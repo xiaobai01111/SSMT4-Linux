@@ -12,8 +12,8 @@ export function useGameInstallStatus(gameId: () => string | undefined) {
   function apply(result: GameInstallStatusRead) {
     // 外部更新期间暂时读不到宿主，仍继续查询；通信中断不是工作终止。
     if (result.status) {
-      const phase = result.status.externalUpdate?.phase
-      observingUpdate = phase === 'checking' || phase === 'applying'
+      observingUpdate = [result.status.externalUpdate?.phase, result.status.repair?.phase]
+        .some(phase => phase === 'checking' || phase === 'applying')
     }
     status.value = result.status
     readError.value = result.error

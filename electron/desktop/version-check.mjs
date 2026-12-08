@@ -2,8 +2,8 @@ import { executeNative as execute, parseNativeReply } from '../shared/helper-err
 import { helperPath } from '../shared/helper.mjs'
 import { bindOperation, observeOperation } from '../shared/business-ipc.mjs'
 
-async function reportCheck(contents, { sources, worktree }, log) {
-  if (worktree) {
+async function reportCheck(contents, { sources, worktree, includePrereleases }, log) {
+  if (worktree && !includePrereleases) {
     void log('INFO', 'check_finished', '已比较工作树程序版本')
     return
   }
@@ -30,7 +30,7 @@ async function openCachedRelease(release, openRelease) {
 
 function allowedAction(action, args) {
   if (action === 'open') return args.length === 1 && Number.isSafeInteger(args[0])
-  return args.length === 0 && ['read', 'check', 'edit'].includes(action)
+  return args.length === 0 && ['read', 'check', 'check-preview', 'edit'].includes(action)
 }
 
 export function bindVersionCheck(contents, page, { root, openConfig, openRelease, log }) {
@@ -50,9 +50,9 @@ export function bindVersionCheck(contents, page, { root, openConfig, openRelease
     }
     // 缺少来源数组是协议错误，不等价于没有配置发布来源。
     if (!Array.isArray(result?.sources)) throw new Error('程序版本回执缺少发布来源')
-    // 工作树的比较结果不是发布页授权。
-    if (!result.worktree) sources = result.sources
-    if (action === 'check') await reportCheck(contents, result, log)
+    // 只有在线检测能授权发布页。本地工作树比较和读取配置都不是授权。
+    if ((action === 'check' && !result.worktree) || (action === 'check-preview' && result.includePrereleases === true)) sources = result.sources
+    if (action === 'check' || action === 'check-preview') await reportCheck(contents, result, log)
     return { report: result }
   }
 
@@ -62,7 +62,7 @@ export function bindVersionCheck(contents, page, { root, openConfig, openRelease
     return {
       module: 'version_check', event: action, code: 'VERSION_CHECK', polling: action === 'read',
       // 检测结果会记录来源数或工作树比较，不再重复写一条通用完成记录。
-      quiet: action === 'check', skip: result => result.errorCode === 'VERSION_CHECK_REQUIRED',
+      quiet: action === 'check' || action === 'check-preview', skip: result => result.errorCode === 'VERSION_CHECK_REQUIRED',
       failure: error => ({
         message: error.native ? error.message.slice(0, 2048) : '程序版本操作失败。',
         errorCode: error.native ? undefined : 'VERSION_OPERATION_FAILED',

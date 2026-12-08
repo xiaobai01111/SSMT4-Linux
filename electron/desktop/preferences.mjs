@@ -7,7 +7,7 @@ import { bindGithubToken } from './github-token.mjs'
 
 const choices = new Map([
   ['closeToTray', [true, false]], ['confirmExit', [true, false]],
-  ['checkUpdatesOnStart', [true, false]],
+  ['checkUpdatesOnStart', [true, false]], ['includePrereleases', [true, false]],
   ['theme', ['dark', 'light', 'system']],
   ['language', ['zh-CN', 'en']],
 ])
@@ -21,13 +21,13 @@ function allowed(key, value) {
 export async function accessPreferences(root, args, id) {
   const { stdout } = await execute(helperPath(root), ['ui-preferences', ...args.map(String)], { timeout: 5000, maxBuffer: 4096 }, id)
   // 助手版本不匹配时终止本次操作，防止把损坏的回执当成已保存的选择。
-  const { theme, language, appearance, closeToTray, confirmExit, checkUpdatesOnStart } = parseNativeReply(stdout)
+  const { theme, language, appearance, closeToTray, confirmExit, checkUpdatesOnStart, includePrereleases } = parseNativeReply(stdout)
   const complete = appearanceKeys.every(key => validAppearanceValue(key, appearance?.[key]))
-  const flags = [closeToTray, confirmExit, checkUpdatesOnStart].every(flag => typeof flag === 'boolean')
+  const flags = [closeToTray, confirmExit, checkUpdatesOnStart, includePrereleases].every(flag => typeof flag === 'boolean')
   if (!flags || !allowed('theme', theme) || !allowed('language', language) || !complete) {
     throw new Error('配置助手返回了无法显示的界面偏好')
   }
-  return { theme, language, closeToTray, confirmExit, checkUpdatesOnStart, appearance: appearanceSnapshot(appearance) }
+  return { theme, language, closeToTray, confirmExit, checkUpdatesOnStart, includePrereleases, appearance: appearanceSnapshot(appearance) }
 }
 
 export function bindPreferences(contents, page, { root, initial, access, previewTitlebarHeight }) {

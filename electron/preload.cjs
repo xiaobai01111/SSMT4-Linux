@@ -5,6 +5,7 @@ const key = '--ssmt4-log-session='
 const value = process.argv.find(arg => arg.startsWith(key))?.slice(key.length)
 const sessionId = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(value ?? '') ? value : undefined
 const recovery = process.argv.includes('--ssmt4-metadata-recovery')
+const observeBrowser = !recovery && process.argv.includes('--ssmt4-observe-browser')
 const develop = process.argv.includes('--ssmt4-desktop-dev')
 const databaseReady = !process.argv.includes('--ssmt4-database-unavailable')
 
@@ -75,8 +76,13 @@ function versions(kind) {
 const metadata = {
   status: () => ipcRenderer.invoke('ssmt4:metadata', 'status'),
   check: (...args) => ipcRenderer.invoke('ssmt4:metadata', 'check', ...args),
+  checkBrowserOffline: (...args) => ipcRenderer.invoke('ssmt4:metadata', 'check-browser-offline', ...args),
+  ...(observeBrowser ? {
+    checkBrowserSource: (...args) => ipcRenderer.invoke('ssmt4:metadata', 'check-browser-source', ...args),
+  } : {}),
   cancelCheck: (...args) => ipcRenderer.invoke('ssmt4:metadata:cancel-check', ...args),
   safeRepair: (...args) => ipcRenderer.invoke('ssmt4:metadata', 'safe-repair', ...args),
+  repairGameEvidence: (...args) => ipcRenderer.invoke('ssmt4:metadata', 'repair-game-evidence', ...args),
   plan: selection => ipcRenderer.invoke('ssmt4:metadata', 'plan', selection),
   // 将多余参数保留给主进程的精确校验，不能丢弃后误执行恢复写入。
   rebuild: (...args) => ipcRenderer.invoke('ssmt4:metadata', 'rebuild', ...args),
@@ -94,7 +100,7 @@ const metadata = {
 }
 const quit = () => ipcRenderer.send('ssmt4:quit')
 // 无原档案观测授权时不调用 IPC；应用仍可使用现有的本地存储路径。
-if (process.argv.includes('--ssmt4-observe-browser')) contextBridge.exposeInMainWorld('ssmt4BrowserStorage', {
+if (observeBrowser) contextBridge.exposeInMainWorld('ssmt4BrowserStorage', {
   request: (action, payload) => ipcRenderer.invoke('ssmt4:browser-storage', action, payload),
   onClose: handler => {
     const listener = (_event, phase) => handler(phase)
@@ -128,6 +134,7 @@ contextBridge.exposeInMainWorld('ssmt4Desktop', {
     migotoCheck: (id, json) => ipcRenderer.invoke('ssmt4:game-profile', 'migoto-check', id, json),
     paths: (id, json) => ipcRenderer.invoke('ssmt4:game-profile', 'paths', id, json),
     launch: id => ipcRenderer.invoke('ssmt4:game-profile', 'launch', id),
+    launchPublisher: (...args) => ipcRenderer.invoke('ssmt4:game-profile', 'launch-publisher', ...args),
     session: (...args) => ipcRenderer.invoke('ssmt4:game-profile', 'session', ...args),
     stop: (...args) => ipcRenderer.invoke('ssmt4:game-profile', 'stop', ...args),
     prefix: (action, id, path) => ipcRenderer.invoke('ssmt4:game-profile', action, id, path),
@@ -192,6 +199,10 @@ contextBridge.exposeInMainWorld('ssmt4Desktop', {
     cleanConfirm: (...args) => ipcRenderer.invoke('ssmt4:cache', 'cacheCleanConfirm', ...args),
     autoStatus: (...args) => ipcRenderer.invoke('ssmt4:cache', 'cacheAutoStatus', ...args),
   },
+  gameVerification: {
+    start: (...args) => ipcRenderer.invoke('ssmt4:game-verification', 'verifyGame', ...args),
+    status: (...args) => ipcRenderer.invoke('ssmt4:game-verification', 'gameVerificationStatus', ...args),
+  },
   downloads: {
     enqueue: (kind, releaseId) => ipcRenderer.invoke('ssmt4:downloads', 'enqueue', kind, releaseId),
     enqueueMigoto: (...args) => ipcRenderer.invoke('ssmt4:downloads', 'enqueueMigoto', ...args),
@@ -205,6 +216,10 @@ contextBridge.exposeInMainWorld('ssmt4Desktop', {
     checkGameDirectoryUpdate: (...args) => ipcRenderer.invoke('ssmt4:downloads', 'checkGameDirectoryUpdate', ...args),
     applyGameDirectoryUpdate: (...args) => ipcRenderer.invoke('ssmt4:downloads', 'applyGameDirectoryUpdate', ...args),
     gameDirectoryUpdateFiles: (...args) => ipcRenderer.invoke('ssmt4:downloads', 'gameDirectoryUpdateFiles', ...args),
+    repairPreview: (...args) => ipcRenderer.invoke('ssmt4:downloads', 'repairPreview', ...args),
+    repairApply: (...args) => ipcRenderer.invoke('ssmt4:downloads', 'repairApply', ...args),
+    repairCancel: (...args) => ipcRenderer.invoke('ssmt4:downloads', 'repairCancel', ...args),
+    repairFiles: (...args) => ipcRenderer.invoke('ssmt4:downloads', 'repairFiles', ...args),
     enqueueLauncherInstaller: (...args) => ipcRenderer.invoke('ssmt4:downloads', 'enqueueLauncherInstaller', ...args),
     previewRules: (gameId, jobId) => ipcRenderer.invoke('ssmt4:downloads', 'previewRules', gameId, jobId),
     applyRules: (gameId, jobId, revision) => ipcRenderer.invoke('ssmt4:downloads', 'applyRules', gameId, jobId, revision),

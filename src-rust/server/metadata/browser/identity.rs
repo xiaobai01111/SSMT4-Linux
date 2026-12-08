@@ -80,7 +80,11 @@ impl<'a> Origin<'a> {
 fn validate_loopback(address: &str) -> io::Result<()> {
     let bad = || invalid("Chromium 来源无效");
     let url = Url::parse(address).map_err(|_| bad())?;
-    if url.scheme() != "http" || url.host_str() != Some("127.0.0.1") || url.origin().ascii_serialization() != address {
+    if url.scheme() != "http"
+        || url.host_str() != Some("127.0.0.1")
+        || url.port() == Some(0)
+        || url.origin().ascii_serialization() != address
+    {
         return Err(bad());
     }
     Ok(())
@@ -150,11 +154,16 @@ impl Profile {
     }
 
     pub(super) fn require_binding(&self, store: &Store) -> io::Result<()> {
-        let binding = self.binding(store)?;
-        if binding.expected.as_deref() != Some(self.identity.as_str()) {
-            return Err(invalid("会话的 Chromium 档案绑定无法核对"));
+        self.require_binding_in(&store.db, &store.objects)
+    }
+
+    pub(super) fn require_binding_in(&self, db: &rusqlite::Connection, objects: &ObjectDirectory) -> io::Result<()> {
+        let root = self.root.as_ref().ok_or_else(unavailable)?;
+        let binding = ProfileBinding::load(root, db, objects)?;
+        if binding.expected.as_deref() == Some(self.identity.as_str()) {
+            return Ok(());
         }
-        Ok(())
+        Err(invalid("会话的 Chromium 档案绑定无法核对"))
     }
 
     fn binding(&self, store: &Store) -> io::Result<ProfileBinding> {
@@ -396,61 +405,4 @@ pub(super) fn store() -> io::Result<Store> {
 }
 
 #[cfg(test)]
-mod handoff_tests {
-    use super::*;
-    use std::fs;
-
-    // 重命名保留 inode，才能独立构造「同档案、不同活动根」的现场。
-    fn move_fixture(from: &Path, to: &Path) -> io::Result<()> {
-        let moved = fs::rename(from, to);
-        moved.map_err(|error| io::Error::new(error.kind(), format!("无法移动 Chromium 测试目录 {}：{error}", from.display())))
-    }
-
-    #[test]
-    fn active_handoff_rejects_profile_and_data_root_substitutions() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let data = temp.path().join("data");
-        let path = data.join(PROFILE_DIR);
-        fs::create_dir_all(&path)?;
-        let profile = Profile::locate(&data)?;
-        profile.verify_active(&data, &open_existing(&data)?)?;
-
-        let held = temp.path().join("held");
-        move_fixture(&path, &held)?;
-        fs::create_dir(&path)?;
-        assert!(profile.verify_active(&data, &open_existing(&data)?).is_err());
-
-        // 同一个档案移到取代活动根的目录中，也不继承本轮根授权。
-        move_fixture(&data, &temp.path().join("old-data"))?;
-        fs::create_dir(&data)?;
-        move_fixture(&held, &path)?;
-        let named = open_existing(&path)?;
-        assert!(profile.matches_directory(&named)?);
-        assert!(profile.verify_active(&data, &open_existing(&data)?).is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn staged_handoff_uses_its_own_directory_and_rejects_a_late_replacement() -> io::Result<()> {
-        let temp = tempfile::tempdir()?;
-        let path = temp.path().join("copy");
-        fs::create_dir(&path)?;
-        // 给旧句柄与同名新目录写入不同值，才能核对交接读数来自哪一侧。
-        let write_value = |bytes: &[u8]| fs::write(path.join("value"), bytes);
-        write_value(b"authorized copy")?;
-        let profile = Profile::staged(path.clone(), "original-volume:7".into(), open_existing(&path)?);
-        let handed_off = profile.open_handoff()?;
-
-        move_fixture(&path, &temp.path().join("held"))?;
-        fs::create_dir(&path)?;
-        write_value(b"replacement")?;
-
-        assert!(profile.verify_handoff().is_err());
-        assert!(profile.open_handoff().is_err());
-        let held = fs::read(descriptor(&handed_off).join("value"))?;
-        let replacement = fs::read(path.join("value"))?;
-        assert_eq!(held, b"authorized copy");
-        assert_eq!(replacement, b"replacement");
-        Ok(())
-    }
-}
+mod handoff_tests;

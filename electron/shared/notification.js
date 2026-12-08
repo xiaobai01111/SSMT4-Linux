@@ -20,11 +20,12 @@
 
   function show(notify, vue, { type, title, body }) {
     const message = typeof body === 'string' ? { text: body } : body
-    const { text, action, id, persistent, windowScope } = message
-    // 有业务操作或供表单引用的 ID 时，仅业务方可以永久关闭通知。
-    const required = Boolean(action || id)
+    const { text, action, id, persistent, windowScope, dismissible, onDismiss } = message
+    const customBody = Boolean(action || id)
+    // 有业务操作或供表单引用的 ID 时，默认仅业务方可以永久关闭；显式允许关闭的通知走正常倒计时与关闭按钮。
+    const required = customBody && !dismissible
     const props = { ...cardOptions(), type, title,
-      message: required ? content(vue, message) : text,
+      message: customBody ? content(vue, message) : text,
       ...(required || persistent ? { duration: 0, progress: false } : {}),
       showClose: !required,
     }
@@ -57,8 +58,13 @@
           // 退场动画尚未移除旧节点；表单引用的 ID 不能同时出现在两个卡片里。
           if (id) vnode.el?.querySelector('p[id]')?.removeAttribute('id')
           // Element Plus 会响应全局 Escape；等它更新堆叠偏移后再恢复操作入口。
-          if (required && !closed) setTimeout(remount, 0)
-          else modal?.removeEventListener('close', dialogClosed)
+          if (required && !closed) return setTimeout(remount, 0)
+          modal?.removeEventListener('close', dialogClosed)
+          // 非业务主动 dispose（用户点击关闭、按 Escape 或倒计时结束）时记录已阅。
+          if (!closed) {
+            closed = true
+            onDismiss?.()
+          }
         },
       })
       dismiss = hide

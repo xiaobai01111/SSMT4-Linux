@@ -13,7 +13,9 @@ use std::{
 };
 
 pub(super) use report::repair;
-pub(super) use report::{current, disabled, publish, refresh_busy};
+pub(super) use report::{
+    browser_offline_report, carry_failures, current, disabled, publish, publish_browser_offline, publish_browser_source, refresh_busy,
+};
 pub(super) use startup::initialized_session;
 
 // 展示时间来自系统时钟；不可用时传播错误而不是写入伪造的关闭时间。

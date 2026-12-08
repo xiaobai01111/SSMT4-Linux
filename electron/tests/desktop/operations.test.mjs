@@ -97,6 +97,28 @@ echo '${reply}'`)
   })
 }
 
+test('显式在线检测可授权开发版页面；仅重新读取配置就会撤销旧授权', async t => {
+  const page = 'https://releases.example/ssmt4'
+  const report = { worktree: true, includePrereleases: true, sources: [
+    { release: { status: 'update', prerelease: true, tag: '1.1.0-beta.1', page } },
+  ] }
+  // 工作树读取不自动授权发布，只有显式在线检测产生临时授权。
+  const preview = JSON.stringify(report)
+  const { call, opened } = await setup(t, `#!/bin/sh
+case "$1:$2" in
+  ui-version:check-preview) echo '${preview}';;
+  ui-version:read) echo '{"worktree":true,"sources":[]}';;
+  *) exit 1;;
+esac`)
+  // 额外 URL 不能改写检测供应方，页面打开依赖宿主刚交付的回执。
+  assert.equal(await call('version-check', 'check-preview', page), null)
+  assert.deepEqual((await call('version-check', 'check-preview')).report, report)
+  assert.deepEqual(await call('version-check', 'open', 0), { opened: true })
+  await call('version-check', 'read')
+  assert.equal((await call('version-check', 'open', 0)).errorCode, 'VERSION_CHECK_REQUIRED')
+  assert.deepEqual(opened, [page])
+})
+
 test('资源助手退出前交付进度，检测和更新回执保留两种版本', async t => {
   // 助手必须在流式模式启动，否则夹具无法等待页面确认已接到进度。
   const program = `#!/bin/sh

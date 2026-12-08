@@ -1,4 +1,4 @@
-//! 仅持有布局独占租约的一轮维护可以访问原 Chromium 档案。
+//! 离线读数要求独占布局租约，或在共享布局下独占锁定原 Chromium 档案。
 //! 正常模式仍以在线页面为权威；此处缓存不与在线索引互相回退。
 //! 每次观测缓存包含失败或完整快照，失败不能被解释为不存在。
 use super::{
@@ -22,17 +22,51 @@ struct Probe {
 
 type Probes = BTreeMap<String, Probe>;
 
+#[derive(Default)]
+struct Maintenance {
+    probes: Probes,
+    archive: Option<File>,
+}
+
 thread_local! {
-    static OFFLINE: RefCell<Option<Probes>> = const { RefCell::new(None) };
+    static OFFLINE: RefCell<Option<Maintenance>> = const { RefCell::new(None) };
     static CLOSING: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 /// 缓存只活到独占段结束，防止下一轮比较沿用旧布局的读数。
 pub(in crate::server::metadata) fn maintenance<T>(f: impl FnOnce() -> T) -> T {
-    let outer = OFFLINE.with(|slot| slot.replace(Some(BTreeMap::new())));
+    with_maintenance(Maintenance::default(), f)
+}
+
+fn with_maintenance<T>(scope: Maintenance, f: impl FnOnce() -> T) -> T {
+    let outer = OFFLINE.with(|slot| slot.replace(Some(scope)));
     let result = f();
     OFFLINE.with(|slot| slot.replace(outer));
     result
+}
+
+/// 临时窗口可以继续持有共享布局租约；只有未交给原 Chromium 窗口的档案才可离线读。
+pub(in crate::server::metadata) fn archive_check<T>(
+    store: &mut Store,
+    read: impl FnOnce(&mut Store, &Profile) -> io::Result<T>,
+) -> io::Result<T> {
+    let (data, _) = roots()?;
+    let profile = Profile::locate(&data)?;
+    profile.require_binding(store)?;
+    let archive = profile.open_handoff()?;
+    // 与桌面宿主使用同一目录锁，不关闭窗口或放弃活动业务的布局租约。
+    archive.try_lock().map_err(io::Error::from)?;
+    profile.verify_handoff()?;
+    let inspect = || read(store, &profile);
+    with_maintenance(Maintenance { archive: Some(archive), ..Maintenance::default() }, inspect)
+}
+
+pub(super) fn checking_archive() -> bool {
+    OFFLINE.with(|slot| slot.borrow().as_ref().is_some_and(|scope| scope.archive.is_some()))
+}
+
+pub(in crate::server::metadata) fn attempted() -> bool {
+    OFFLINE.with(|slot| slot.borrow().as_ref().is_some_and(|scope| !scope.probes.is_empty()))
 }
 
 /// 真正关窗时只使用本轮明确封存的观测，而不是页面运行中的读数。
@@ -53,27 +87,30 @@ pub(in crate::server::metadata) fn active() -> bool {
 }
 
 /// 同一轮按来源读取一次，避免每次比较都重新启动专用档案进程。
-pub(super) fn probe_records(endpoint: Endpoint<'_>) -> Result<Records, String> {
-    OFFLINE.with(|slot| {
-        let mut slot = slot.borrow_mut();
-        let cache = slot.as_mut().expect("独占 Chromium 维护范围");
-        read_probe(cache, endpoint)
+pub(super) fn probe_records<T>(endpoint: Endpoint<'_>, read: impl FnOnce(&Records) -> T) -> Result<T, String> {
+    OFFLINE.with_borrow_mut(|slot| {
+        let scope = slot.as_mut().expect("独占 Chromium 维护范围");
+        scope.read_probe(endpoint)?.result.as_ref().map(read).map_err(Clone::clone)
     })
 }
 
-fn read_probe(cache: &mut Probes, endpoint: Endpoint<'_>) -> Result<Records, String> {
-    let source = endpoint.origin.address;
-    if let Some(probe) = cache.get(source) {
-        endpoint.profile.verify_handoff().map_err(|_| UNAVAILABLE.to_owned())?;
-        if !probe.matches(endpoint.profile) {
+impl Maintenance {
+    fn read_probe(&mut self, endpoint: Endpoint<'_>) -> Result<&Probe, String> {
+        // 档案复核固定的是已锁定目录，不能因同名路径换件而访问另一个目录。
+        if self.archive.as_ref().is_some_and(|held| !endpoint.profile.matches_directory(held).unwrap_or(false)) {
             return Err(UNAVAILABLE.into());
         }
-        return probe.result.clone();
+        let source = endpoint.origin.address;
+        if let Some(probe) = self.probes.get(source) {
+            endpoint.profile.verify_handoff().map_err(|_| UNAVAILABLE.to_owned())?;
+            if !probe.matches(endpoint.profile) {
+                return Err(UNAVAILABLE.into());
+            }
+        } else {
+            self.probes.insert(source.into(), Probe::from_worker(endpoint)?);
+        }
+        Ok(&self.probes[source])
     }
-    let probe = Probe::from_worker(endpoint)?;
-    let result = probe.result.clone();
-    cache.insert(source.into(), probe);
-    result
 }
 
 impl Probe {
@@ -93,7 +130,7 @@ impl Probe {
 pub(super) fn confirmed(endpoint: Endpoint<'_>, role: &str) -> Option<Option<Value>> {
     OFFLINE.with(|slot| {
         let slot = slot.borrow();
-        let probed = slot.as_ref()?.get(endpoint.origin.address)?;
+        let probed = slot.as_ref()?.probes.get(endpoint.origin.address)?;
         let records = probed.result.as_ref().ok()?;
         probed.matches(endpoint.profile).then_some(records)?.visible_value(role)
     })
@@ -115,24 +152,23 @@ pub(super) fn replace(endpoint: Endpoint<'_>, records: Records) -> io::Result<()
     let probe = Probe { identity: endpoint.profile.identity.clone(), directory, result: Ok(records) };
     OFFLINE.with(|slot| {
         let mut slot = slot.borrow_mut();
-        let cache = slot.as_mut().expect("独占 Chromium 维护范围");
-        cache.insert(endpoint.origin.address.into(), probe);
+        let scope = slot.as_mut().expect("独占 Chromium 维护范围");
+        scope.probes.insert(endpoint.origin.address.into(), probe);
     });
     Ok(())
 }
 
 // 成功重建是唯一允许本轮离线缓存换代的路径。
 pub(super) fn keep_profile(identity: &str) {
-    OFFLINE.with(|slot| {
-        if let Some(cache) = slot.borrow_mut().as_mut() {
-            cache.retain(|_, probe| probe.identity == identity);
-        }
+    OFFLINE.with_borrow_mut(|slot| {
+        let Some(scope) = slot else { return };
+        scope.probes.retain(|_, probe| probe.identity == identity);
     });
 }
 
 /// 正式开启本轮会话后，保留启动前的成功读数。原档案不可达或已换卷时不登记观测。
 pub(in crate::server::metadata) fn remember_offline(store: &mut Store, id: &str, verified: bool) -> io::Result<()> {
-    let Some(probes) = OFFLINE.with(|slot| slot.borrow_mut().as_mut().map(std::mem::take)) else {
+    let Some(probes) = OFFLINE.with(|slot| slot.borrow_mut().as_mut().map(|scope| std::mem::take(&mut scope.probes))) else {
         return Ok(());
     };
     if !verified || probes.values().all(|probe| probe.result.is_err()) {
@@ -180,8 +216,12 @@ impl Remembered<'_> {
         }
         let origin = Origin::new(source)?;
         let live = Live { endpoint: Endpoint { origin: &origin, profile: self.profile }, id: self.id };
+        let complete = records.unreadable.is_empty();
         self.profile.bind(store)?;
         observation::save(store, observation::Current { live, closed: false, records })?;
+        if complete {
+            observation::recheck(&store.db, source, false)?;
+        }
         // 只解除已从同一档案独占复核通过的来源；失联或换盘仍保留恢复请求。
         if self.resolved == Some(source) {
             self.profile.verify_handoff()?;

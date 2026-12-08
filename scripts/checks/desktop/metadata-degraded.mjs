@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { capture, until } from './desktop-probe-cdp.mjs'
 import { seedGame } from './game-log-probe.mjs'
 
-export async function proveDegradedDesktop({ home, env, start, pageAt, enterNormal, quit, previewImage }) {
+export async function proveDegradedDesktop({ home, env, start, pageAt, enterNormal, maintenance, quit, previewImage }) {
   const metadata = join(home, '.SSMT4-Linux', 'Metadata')
   await seedGame(env, '#!/bin/sh\nprintf "started\\n" > "$HOME/recovery-game-ran"\n')
   // 只移走隔离 HOME 的恢复库；保留已有 SQLite、启动配置和 Chromium 档案。
@@ -31,7 +31,9 @@ export async function proveDegradedDesktop({ home, env, start, pageAt, enterNorm
   await until(() => existsSync(ran), '健康游戏成功启动')
   const mark = await readFile(ran, 'utf8')
   assert.equal(mark, 'started\n')
-  await page.click('#data-recovery-startup + button')
+  // 启动提示为单次自动关闭通知；若已收起则沿设置入口进入异常处理页。
+  if (await page.run('Boolean(document.querySelector("#data-recovery-startup + button")?.checkVisibility())')) await page.click('#data-recovery-startup + button')
+  else await maintenance(page)
   await until(() => page.run('Boolean(document.querySelector("[data-kind=metadata][data-source=trusted]"))'), '可浏览的恢复库诊断')
   // 到达诊断页后才截图；截图不代替对恢复库状态的检查。
   await capture(page, previewImage)

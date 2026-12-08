@@ -142,6 +142,19 @@ test('默认 Wine 路径中的链接不能跳出当前 C 盘或 Prefix', async t
   await assert.rejects(gameFiles(target, config), /未找到“星港中心”/)
 })
 
+test('官方修复入口拒绝同一 Prefix 内的同名替代程序', async t => {
+  const { target } = workspace(t)
+  const exact = { ...target, publisherExact: true }, config = readLaunchRequest()
+  const declared = join(target.prefix, relative)
+  const other = file(join(target.prefix, 'drive_c/Other/StudioPortal.exe'))
+  mkdirSync(dirname(declared), { recursive: true })
+  symlinkSync(other, declared)
+  await assert.rejects(gameFiles(exact, config), /未找到“星港中心”/)
+  rmSync(declared)
+  file(declared)
+  assert.equal((await gameFiles(exact, config)).executable, declared)
+})
+
 test('C: 回执的路径查询、预览和 Proton 启动都使用受管前缀', t => {
   const { root, target: original, run } = workspace(t)
   const target = { ...original, entry: 'C:/Program Files/Example/Game.exe' }

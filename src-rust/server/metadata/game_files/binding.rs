@@ -8,7 +8,7 @@ use crate::server::{
     resource_updater::game::{InstallSource, RecoveryScope},
     task_cache::local_child,
 };
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use std::{fs::File, io, path::Path};
 
 #[derive(Clone, Copy)]
@@ -46,18 +46,12 @@ impl Registry<'_> {
 
     pub fn task(self, row: &Installed) -> io::Result<File> {
         // 同一读事务承认原本体或已完成迁移的副本，不追随外部导入绑定。
-        let statement = "SELECT body_id,migrated_body_id,EXISTS(SELECT 1 FROM game_removals WHERE job_id=?2)
-            FROM game_installations WHERE game_id=?1 AND job_id=?2";
-        let (original, moved, removing): (Option<[u8; 64]>, Option<[u8; 64]>, bool) =
-            self.1.query_row(statement, params![row.game_id, row.job_id], |r| r.try_into()).map_err(sql)?;
+        let statement = "SELECT EXISTS(SELECT 1 FROM game_removals WHERE job_id=?1)";
+        let removing = self.1.query_row(statement, [row.job_id], crate::server::database::first_column).map_err(sql)?;
         if removing {
             return Err(invalid("游戏有尚未完成的卸载，暂不能恢复设置"));
         }
-        let (task, identity, _) = uninstall::recovery_binding(self.0, row)?;
-        if ![original, moved].contains(&Some(identity)) {
-            return Err(invalid("游戏本体或任务目录与已登记的原安装不符"));
-        }
-        Ok(task)
+        uninstall::registered_recovery_root(self.0, self.1, row)
     }
 }
 

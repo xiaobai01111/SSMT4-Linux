@@ -76,8 +76,9 @@ test('Dock 和游戏资料区分普通导入离线与官方启动器就绪', asy
   let status = installStatus({ imported: importedDirectory })
   const desktop = host({ gameStatus: vi.fn(async () => ({ value: status })) })
   const launch = vi.fn().mockResolvedValue({ value: { completed: true } })
+  const launchPublisher = vi.fn().mockResolvedValue({ value: { completed: true } })
   const { root } = await mountSurface(HomeView, { globals: { ssmt4Desktop: { ...desktop, gameProfiles: {
-    read: async () => ({ value: { launch: { executable: '/old/custom' } } }), session: async () => ({ value: { phase: 'idle' } }), launch,
+    read: async () => ({ value: { launch: { executable: '/old/custom' } } }), session: async () => ({ value: { phase: 'idle' } }), launch, launchPublisher,
   } } } })
   // 启动只发送游戏标识；已配置的自定义路径不能绕过后续的导入状态检查。
   const play = await vi.waitFor(() => button(root, 'game.launch.start'))
@@ -97,14 +98,14 @@ test('Dock 和游戏资料区分普通导入离线与官方启动器就绪', asy
   status = installStatus({ installed: { ...installed, entryInPrefix: true },
     imported: { ...importedDirectory, state: 'accessDenied', associated: true, jobId: installed.jobId } })
   window.dispatchEvent(new Event('focus'))
-  await vi.waitFor(() => expect(button(root, 'game.import.startLauncher').disabled).toBe(false))
+  await vi.waitFor(() => expect(button(root, 'game.launch.start').disabled).toBe(false))
   button(root, 'game.settings.title').click()
   await vi.waitFor(() => {
     expect(root.querySelector('.editor-content')?.textContent).toContain(t('game.import.launcherReady'))
     expect(root.querySelector('.editor-rail')?.textContent).toContain(t('game.import.accessDenied'))
   })
   expect(root.textContent).not.toContain(installed.version)
-  // 安装页应通过站内保存的启动路由，不能点击按钮后绕过配置或偷偷下载。
+  // 安装页的发行方按钮不能退回到含自定义主程序与脚本的普通启动。
   button(root, 'game.common.close').click()
   await vi.waitFor(() => expect(root.querySelector('dialog')).toBeNull())
   // 正文不可访问时仍走启动器自己的工作区，不把原目录当启动参数或建议更新。
@@ -117,7 +118,8 @@ test('Dock 和游戏资料区分普通导入离线与官方启动器就绪', asy
   expect(root.textContent).not.toContain(t('game.update.check'))
   expect(root.textContent).not.toContain(t('game.update.publisherHint'))
   update.click()
-  expect(launch).toHaveBeenNthCalledWith(2, 'atlas')
+  expect(launchPublisher).toHaveBeenCalledExactlyOnceWith('atlas', installed.jobId)
+  expect(launch).toHaveBeenCalledExactlyOnceWith('atlas')
 
   // 没有 C: 安装收据时，独立导入冻结的启动器也不能退到本体更新。
   status = installStatus({ imported: { ...importedDirectory, prefixLauncher: true } })

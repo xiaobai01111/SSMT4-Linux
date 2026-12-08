@@ -291,6 +291,26 @@ fn verify_merge(config: &Path, root: &File, main: MainFile) -> io::Result<()> {
     main.verify(root)
 }
 
+/// 仅以当前结构的原业务库取证；回调完成前保留同一个只读事务。
+pub(super) fn with_game_archive<T>(
+    (data, config, root): (&Path, &Path, &File),
+    target: (&str, i64),
+    publish: impl FnOnce(Snapshot) -> io::Result<T>,
+) -> io::Result<T> {
+    let files = group(root)?;
+    let main = MainFile::inspect(root, files[0].ok_or(io::ErrorKind::NotFound)?)?;
+    let db = readonly(root, DATABASE_FILE.as_ref())?;
+    if version(&db)? != database::current_version() {
+        return Err(invalid("无法从非当前版业务库维修游戏恢复副本"));
+    }
+    let mut snapshot = Snapshot { database_file: Some(main.identity()), database_birth: main.birth, ..Snapshot::default() };
+    crate::server::game_install::installed_metadata::recovery::capture_archive((data, &db), target, &mut snapshot)?;
+    verify_merge(config, root, main)?;
+    let result = publish(snapshot)?;
+    verify_merge(config, root, main)?;
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

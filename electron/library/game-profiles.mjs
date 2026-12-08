@@ -6,6 +6,7 @@ import { helperPath } from '../shared/helper.mjs'
 import { bindGamePathPicker } from './game-path-picker.mjs'
 import { drainGameLog } from '../shared/native-log.mjs'
 import { externalBatch } from '../shared/log-wire.mjs'
+import { positiveId } from '../downloads/game-directory.mjs'
 
 const failure = '无法访问桌面游戏配置服务。'
 const unavailable = { error: failure }
@@ -17,6 +18,7 @@ const inspectionActions = new Set(['preview', 'paths', 'migoto-check'])
 // 跨窗口保留已经发出的写入，后来的读取或启动必须等同一游戏的保存完成。
 const writes = new Map()
 const sessionPhases = new Set(['starting', 'running', 'stopping', 'finishing'])
+const isLaunch = action => action === 'launch' || action === 'launch-publisher'
 const validToken = token => typeof token === 'string' && token.length === 32 && /^[0-9a-f]{32}$/.test(token)
 const helperCaptureFlags = new Set(['collectorIncomplete', 'relayUnavailable', 'relayTimeout', 'outputIncomplete',
   'rawOutputTruncated', 'rawOutputIncomplete'])
@@ -44,6 +46,7 @@ function mergeCaptureWarnings(native, desktop) {
 function validRequest([action, id, payload], count) {
   if (!validGameId(id)) return false
   if (action === 'read' || action === 'launch' || action === 'session') return count === 2
+  if (action === 'launch-publisher') return count === 3 && positiveId(payload)
   if (count !== 3 || typeof payload !== 'string') return false
   if (action === 'stop') return validToken(payload)
   if (prefixActions.has(action)) return Buffer.byteLength(payload) < 16 * 1024 && !payload.includes('\0')
@@ -73,7 +76,7 @@ function finishHelper(output, stderr, { code, signal, operationId, desktopWarnin
 
 function runHelper(root, [action, id, payload], operationId, { writer, screen }) {
   return new Promise((resolve, reject) => {
-    const launch = action === 'launch'
+    const launch = isLaunch(action)
     const env = { ...(operationId ? helperEnv(operationId) : process.env), SSMT4_RUNTIME_NODE: process.execPath }
     // 保留标志只属于这次桌面启动的私有连接，不能继承自桌面环境。
     delete env.SSMT4_GAME_LOG_FD
@@ -91,6 +94,8 @@ function runHelper(root, [action, id, payload], operationId, { writer, screen })
     }
     // 不经过 shell。游戏助手独立于桌面进程组，关窗不会截断正在运行的游戏和后置脚本。
     const args = ['ui-game-profile', action, id]
+    // 发行方入口额外绑定已审阅的安装代次，不接受位置或启动草稿。
+    if (action === 'launch-publisher') args.push(payload)
     const child = spawn(helperPath(root), args, {
       cwd: root, detached: launch, env, stdio,
     })
@@ -109,7 +114,7 @@ function runHelper(root, [action, id, payload], operationId, { writer, screen })
     })
     // 助手早于请求结束时可能关闭读端，实际失败由退出回执报告。
     child.stdin?.on('error', () => {})
-    child.stdin?.end(payload)
+    child.stdin?.end(action === 'launch-publisher' ? undefined : payload)
   })
 }
 
@@ -134,7 +139,7 @@ export function bindGameProfiles(contents, page, { root, openPath, run = runHelp
       polling: action === 'read' || inspecting,
       skip: reply => reply === unavailable,
       failure: cause => ({ message: message ?? (cause instanceof Error ? cause.message : failure) }),
-      onFailure: (reply, cause) => action === 'launch' && cause?.captureWarnings
+      onFailure: (reply, cause) => isLaunch(action) && cause?.captureWarnings
         ? { ...reply, captureWarnings: cause.captureWarnings } : reply,
       run: async operationId => {
         const execute = () => run(root, [action, id, payload], operationId, host)

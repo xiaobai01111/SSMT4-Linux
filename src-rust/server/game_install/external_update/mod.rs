@@ -3,6 +3,7 @@
 mod disk;
 mod media;
 mod publish;
+mod repair;
 mod slots;
 mod sources;
 #[cfg(test)]
@@ -10,12 +11,19 @@ mod tests;
 
 use super::manifest::{Install, Plan};
 use disk::{Anchor, Location, Preimage, Table, Target};
+pub(super) use media::StagedMedia;
 pub(crate) use media::{Media, media_high_water};
 pub(crate) use publish::publish;
+pub(super) use repair::{
+    RepairScan, check_missing, contains_repair_target, publish_missing, repair_scan, same_repair_targets, verify_repaired,
+};
 use serde::{Deserialize, Serialize};
 pub(crate) use slots::finish;
 use sources::Sources;
 use std::{fs::File, io};
+
+// 进度同时包含清单文件计数与当前文件读量，不能把两种单位混用。
+pub(super) type FileProgress<'a> = &'a mut dyn FnMut(usize, usize, &str, u64, u64);
 
 // 仅保存改动及所需的原始传输序号；未改动文件仍由完整冻结计划约束。
 #[derive(Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -47,6 +55,7 @@ fn invalid(reason: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
 }
 
+// 同名文件可能在散列后被换走；保留系统错误类型，让工人仍能区分变化与中断。
 fn at(path: &str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{path}：{error}"))
 }
@@ -68,7 +77,7 @@ fn mark(plan: &Plan, index: usize, needed: &mut [bool]) -> io::Result<()> {
 // 每项只在定位、散列和授权证据都处理成功后推进文件计数。
 fn visit<T>(
     (done, total, path): (usize, usize, &str),
-    report: &mut dyn FnMut(usize, usize, &str, u64, u64),
+    report: FileProgress<'_>,
     inspect: impl FnOnce(&mut dyn FnMut(u64, u64)) -> io::Result<T>,
 ) -> io::Result<T> {
     let mut last = (0, 0);

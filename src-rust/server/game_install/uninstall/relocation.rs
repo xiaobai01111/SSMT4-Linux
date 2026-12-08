@@ -3,6 +3,7 @@
 
 use super::{
     Installed, Site, body_id, conflict,
+    disk::Volume,
     ownership::{Owner, Tag},
 };
 use crate::server::{config::database_file_exists, database, game_install::layout, task_cache};
@@ -17,6 +18,7 @@ use std::{
 struct Copy {
     row: Installed,
     from: Tag,
+    live_from: Tag,
     to: Option<Tag>,
 }
 
@@ -71,17 +73,13 @@ impl Rebind {
         let data = self.data.as_ref().ok_or_else(conflict)?;
         let site = Site::locate_in(data.try_clone()?, &row)?;
         let body = site.source()?;
-        // 无法辨认的旧版本仍可作为普通用户文件迁移，但不签发任何新卷删除授权。
-        let from = match owner.check(&site, &body) {
-            Ok(tag) => tag,
-            Err(_) if owner.unbound() => return Ok(None),
-            Err(error) => return Err(error),
+        let Some((from, live_from)) = source_binding((&site, &self.origin), &owner, &body)? else {
+            return Ok(None);
         };
         // 截获这一对目录时目的端仍是新建的空目录，复制器将直接遍历返回的源句柄。
-        site.receipt()?;
         let target = task_cache::local_child(destination_parent, row.folder.as_ref())?;
         let to = body_id(destination_parent, &target)?;
-        self.moved.push(Copy { row, from, to });
+        self.moved.push(Copy { row, from, live_from, to });
         Ok(Some(body))
     }
 
@@ -105,6 +103,20 @@ impl Rebind {
     }
 }
 
+fn source_binding((site, origin): (&Site<'_>, &Path), owner: &Owner, body: &File) -> io::Result<Option<(Tag, Tag)>> {
+    // 无法辨认的旧版本仍可作为普通用户文件迁移，但不签发任何新卷删除授权。
+    let volume = Volume::open(origin, &site.data)?;
+    let receipt = site.receipt();
+    let Some(live) = body_id(&site.root, body)? else {
+        return if owner.unbound() { Ok(None) } else { Err(conflict()) };
+    };
+    match receipt.and_then(|receipt| owner.check(site, (body, &receipt), (&volume, live))) {
+        Ok((saved, _)) => Ok(Some((saved, live))),
+        Err(_) if owner.unbound() => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 impl Copy {
     fn observed(&self, data: &File) -> io::Result<Option<Tag>> {
         let site = Site::locate_in(data.try_clone()?, &self.row)?;
@@ -113,7 +125,7 @@ impl Copy {
     }
 
     fn persist(&self, db: &Connection, (source, stage): (&File, &File)) -> io::Result<()> {
-        if self.observed(source)? != Some(self.from) || self.observed(stage)? != self.to {
+        if self.observed(source)? != Some(self.live_from) || self.observed(stage)? != self.to {
             return Err(conflict());
         }
         // 就算配置树单独暂存，行也须匹配复制时的登记，

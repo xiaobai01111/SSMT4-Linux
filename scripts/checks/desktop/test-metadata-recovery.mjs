@@ -164,8 +164,8 @@ async function proveStartup(origin) {
   console.log(`通过：静态桌面从宿主启动到首页游戏设置弹窗可见 ${ms} ms（上限 ${limit} ms）。`)
 }
 
-async function maintenance(page) {
-  await enterNormal(page)
+async function maintenance(page, alreadyNormal = false) {
+  if (!alreadyNormal) await enterNormal(page)
   await page.click('.titlebar__actions a[href$="/settings"]')
   await page.click('#settings-menu-maintenance a[href*="section=data-recovery"]')
 }
@@ -211,6 +211,11 @@ async function exercise() {
     // 救援分支需要自行统计所有宿主尝试，不能让入口预先派生普通窗口。
     const { proveStartupRescue } = await import('./metadata-startup-rescue.mjs')
     return proveStartupRescue(context)
+  }
+  if (scenario === '--exception-actions') {
+    // 游戏安装夹具先使用私有下载宿主，释放锁后才打开真实窗口。
+    const { proveExceptionActions } = await import('./metadata-exception-actions.mjs')
+    return proveExceptionActions(context)
   }
   start()
   const first = await pageAt(0)

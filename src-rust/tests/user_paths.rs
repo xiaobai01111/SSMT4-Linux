@@ -107,6 +107,7 @@ fn desktop_preferences_preserve_unedited_fields() -> TestResult {
     });
     assert_eq!(loaded["appearance"], defaults);
     assert_eq!(loaded["checkUpdatesOnStart"], false);
+    assert_eq!(loaded["includePrereleases"], false);
     // 缺少翻译的历史语言标记只影响界面回退，主题保存仍需保留该标记。
     assert_file(&file, &original)?;
     assert!(invoke(&["theme", "light"])?.status.success());
@@ -116,13 +117,16 @@ fn desktop_preferences_preserve_unedited_fields() -> TestResult {
     assert_eq!(fs::read_to_string(&file)?, changed);
     // 语言写入后再读快照，证明两次独立调用没有用旧值相互覆盖。
     assert!(invoke(&["language", "en"])?.status.success());
-    // 只有显式选择才开启启动检测，外观恢复默认不重置这项授权。
-    assert_eq!(snapshot(&["checkUpdatesOnStart", "true"])?["checkUpdatesOnStart"], true);
-    assert!(!invoke(&["checkUpdatesOnStart", "yes"])?.status.success());
+    // 更新开关必须显式选择，外观恢复默认不重置更新设置。
+    for key in ["checkUpdatesOnStart", "includePrereleases"] {
+        assert_eq!(snapshot(&[key, "true"])?[key], true);
+        assert!(!invoke(&[key, "yes"])?.status.success());
+    }
     let saved = snapshot(&[])?;
     assert_eq!(saved["theme"], "light");
     assert_eq!(saved["language"], "en");
     assert_eq!(saved["checkUpdatesOnStart"], true);
+    assert_eq!(saved["includePrereleases"], true);
     // 越界值须在写盘前拒绝。重置清除本页字段，保留已选语言、主题与第三方字段。
     for (key, value, invalid, expected) in
         [("contentBlur", "12", "33", serde_json::json!(12)), ("showLinks", "false", "no", serde_json::json!(false))]
@@ -132,6 +136,8 @@ fn desktop_preferences_preserve_unedited_fields() -> TestResult {
         assert_eq!(snapshot(&[])?["appearance"][key], expected);
     }
     assert_eq!(snapshot(&["appearance", "default"])?, saved);
+    assert_eq!(snapshot(&["includePrereleases", "false"])?["includePrereleases"], false);
+    assert_eq!(snapshot(&[])?["includePrereleases"], false);
     assert!(fs::read_to_string(&file)?.contains("custom= a=b \n"));
     Ok(())
 }

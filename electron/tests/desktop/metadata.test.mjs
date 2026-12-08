@@ -28,6 +28,8 @@ test('隔离档案窗口保留正常能力，仅授权主文档恢复并在重�
   const fullBackup = { ...latest, id: '3'.repeat(64), state: 'corrupted', source: 'fullBackup', actions: ['restore'] }
   const previousProfile = { ...previous, id: '6'.repeat(64), kind: 'game_launch_profiles', key: 'demo',
     fields: ['profile.info'], needsConfiguration: ['environment'] }
+  const offline = { id: '2'.repeat(64), kind: 'browser-bookmarks', key: '1'.repeat(64), state: 'unavailable',
+    fields: [], actions: [], generation: 1, source: 'trusted', reason: 'Chromium 档案须离线核对' }
   const { run, hello, closed, restart, calls, plan } = await startMain(t, { recovery: true, pending: true, metadataItems: [
     { ...first, payload: { private: 42 }, receiptId: 'private', before: 'private', after: 'private' }, kept, awaiting, unavailable,
     latest, backup, { ...previous, trusted: 'b'.repeat(64), payload: { home_game_selected: 'private' }, writtenAt: 1712345000456 },
@@ -35,6 +37,7 @@ test('隔离档案窗口保留正常能力，仅授权主文档恢复并在重�
     { ...malformed, payload: { provider_token: 'private-game-token' } },
     { ...previousProfile, trusted: '2'.repeat(64), databaseCommit: 'private-commit', witness: 'private-db-file',
       payload: { launch: { args: 'private-args', env: [{ value: 'private-token' }], executable: '/private/path' } } },
+    { ...offline, payload: { url: 'https://example.org/private' } },
   ] })
   // 在 Electron ready 之前就应选好私有隔离档案，坏库不会影响窗口建立。
   assert.equal(run.paths.get('sessionData'), hello.profile)
@@ -56,15 +59,18 @@ test('隔离档案窗口保留正常能力，仅授权主文档恢复并在重�
   // 同地址的伪子帧以及已导航的主帧都不能调用恢复。
   const invoke = window.handlers.get('ssmt4:metadata')
   assert.equal(invoke({ sender: contents, senderFrame: { url: contents.mainFrame.url } }, 'status'), null)
+  assert.equal(invoke({ sender: contents, senderFrame: { url: contents.mainFrame.url } }, 'check-browser-offline'), null)
   for (const [action, selection] of rebuildActions) {
     assert.equal(invoke({ sender: contents, senderFrame: { url: contents.mainFrame.url } }, action, selection), null)
   }
   const page = contents.mainFrame.url
   contents.mainFrame.url = 'https://example.org/'
   assert.equal(await window.invoke('metadata', 'status'), null)
+  assert.equal(await window.invoke('metadata', 'check-browser-offline'), null)
   for (const [action, selection] of rebuildActions) assert.equal(await window.invoke('metadata', action, selection), null)
   contents.mainFrame.url = page
   assert.equal(await window.invoke('metadata', 'apply'), null)
+  assert.equal(await window.invoke('metadata', 'check-browser-offline', '/tmp/other-profile'), null)
   assert.equal(await window.invoke('metadata', 'history', '/etc/passwd'), null)
   assert.equal(await window.invoke('metadata', 'plan', { reportId, items: [{ id, action: 'restore', path: '/tmp/x' }] }), null)
   assert.equal(await window.invoke('metadata', 'plan', { reportId, items: [{ id, action: 'restore' }, { id, action: 'accept' }] }), null)
@@ -95,7 +101,12 @@ test('隔离档案窗口保留正常能力，仅授权主文档恢复并在重�
   // 原生报告含私有载荷；IPC 只保留字段和可显示的历史摘要。
   const status = await window.invoke('metadata', 'check')
   assert.equal(status.value.mode, 'recovery')
-  assert.deepEqual(status.value.items, [first, kept, awaiting, unavailable, latest, backup, previous, fullBackup, malformed, previousProfile])
+  assert.deepEqual(status.value.items, [first, kept, awaiting, unavailable, latest, backup, previous, fullBackup, malformed,
+    previousProfile, { ...offline, reason: 'dataRecovery.reason.browserOfflineRequired' }])
+  // 离线读数单独返回，保持待办和当前窗口，并仍经过报告的隐私投影。
+  const checked = await window.invoke('metadata', 'check-browser-offline')
+  assert.deepEqual(checked.value, { outcome: 'partial', report: { ...status.value, reportId: '2'.repeat(64) } })
+  await assert.rejects(readFile(restart), { code: 'ENOENT' })
   // 发布进度只说明所选目标及复核状态，不等同于任何一项已写入。
   assert.deepEqual(status.value.planProgress, { scope: 'items', phase: 'publishing', blocker: 'dataRecovery.reason.targetSpaceInsufficient', items: [
     { kind: 'config-game', key: 'demo', verified: true, privateFieldsUnverified: true },
@@ -179,7 +190,8 @@ test('隔离档案窗口保留正常能力，仅授权主文档恢复并在重�
   assert.ok(run.logged.some(entry => entry.event === 'window_loaded'))
   assert.deepEqual((await readFile(calls, 'utf8')).trim().split('\n'), [
     'ui-preferences',
-    'ui-metadata check', 'ui-metadata history 9223372036854775807', 'ui-metadata plan', 'ui-metadata plan', 'ui-metadata plan',
+    'ui-metadata check', 'ui-metadata check-browser-offline', 'ui-metadata history 9223372036854775807',
+    'ui-metadata plan', 'ui-metadata plan', 'ui-metadata plan',
     'ui-metadata rebuild', 'ui-metadata rebuild', 'ui-metadata rebuild',
     'ui-metadata rebuild-browser-profile', 'ui-metadata rebuild-browser-profile', 'ui-metadata rebuild-browser-profile',
     'ui-metadata status',

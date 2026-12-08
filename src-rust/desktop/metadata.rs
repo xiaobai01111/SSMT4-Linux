@@ -22,7 +22,7 @@ pub(super) struct Handshake {
     needs_attention: bool,
     resource_missing: bool,
     pub(super) database_ready: bool,
-    observe_browser: bool,
+    pub(super) observe_browser: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     profile_issue: Option<&'static str>,
     // 已写入报告的异常由下一次校验更新；仅独立的桌面引导失败留在 reason。

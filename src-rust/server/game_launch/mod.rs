@@ -94,19 +94,22 @@ fn migoto_check(id: &str, input: impl Read) -> io::Result<Value> {
     let database = database::Database::open_read_only_in(&config).map_err(io::Error::other)?;
     let db = database.read_connection().map_err(io::Error::other)?;
     registered(db, id)?;
-    runtime::migoto_check((db, id), profile)
+    runtime::mod_bridge::check((db, id), profile)
 }
 
 /// 查询与保存共用入口，前缀路径从 stdin 读取。
 pub fn ui_game_profile(args: &[OsString], input: impl Read, out: impl Write) -> io::Result<()> {
-    let (action, id) = arguments(args)?;
-    if action == "migoto-check" {
-        return serde_json::to_writer(out, &migoto_check(id, input)?).map_err(io::Error::from);
+    let (action, id, publisher_job) = arguments(args)?;
+    match action {
+        "migoto-check" => serde_json::to_writer(out, &migoto_check(id, input)?).map_err(io::Error::from),
+        "session" | "stop" => serde_json::to_writer(out, &session_request(action, id, input)?).map_err(io::Error::from),
+        _ => registered_request((action, id, publisher_job), input, out),
     }
-    if matches!(action, "session" | "stop") {
-        return serde_json::to_writer(out, &session_request(action, id, input)?).map_err(io::Error::from);
-    }
-    let _layout = if matches!(action, "launch" | "backup-prefix" | "rebuild-prefix") {
+}
+
+fn registered_request((action, id, publisher_job): (&str, &str, Option<&str>), input: impl Read, out: impl Write) -> io::Result<()> {
+    // 启动与 Prefix 写操作持有布局租约，防止执行期间切换数据根。
+    let _layout = if matches!(action, "launch" | "launch-publisher" | "backup-prefix" | "rebuild-prefix") {
         let lease = crate::server::filesystem::locations::writer_session()?;
         UserDirs::current()?.open_data_dir()?;
         Some(lease)
@@ -117,21 +120,29 @@ pub fn ui_game_profile(args: &[OsString], input: impl Read, out: impl Write) -> 
     let db = database::for_user()?;
     let conn = db.read_connection().map_err(io::Error::other)?;
     registered(conn, id)?;
-    if action == "launch" {
-        return runtime::operate((conn, id), || profile::load_for_launch(conn, id), out);
+    if matches!(action, "launch" | "launch-publisher") {
+        return runtime::operate((conn, id), publisher_job, out);
     }
     serde_json::to_writer(out, &operate((conn, id), action, input)?)?;
     Ok(())
 }
 
 // 检查平台字符串和游戏编号后才打开数据库，避免非法调用触发存储初始化。
-fn arguments(args: &[OsString]) -> io::Result<(&str, &str)> {
-    let [action, game] = args else {
-        return Err(invalid_request());
+fn arguments(args: &[OsString]) -> io::Result<(&str, &str, Option<&str>)> {
+    let (action, game, publisher_job) = match args {
+        [action, game] if action != "launch-publisher" => (action, game, None),
+        [action, game, job] if action == "launch-publisher" => {
+            (action, game, Some(job.to_str().filter(|job| publisher_generation(job)).ok_or_else(invalid_request)?))
+        }
+        _ => return Err(invalid_request()),
     };
     let id = game.to_str().filter(|id| manifest::valid_id(id)).ok_or_else(invalid_request)?;
-    let action = action.to_str().ok_or_else(invalid_request)?;
-    Ok((action, id))
+    Ok((action.to_str().ok_or_else(invalid_request)?, id, publisher_job))
+}
+
+fn publisher_generation(job: &str) -> bool {
+    // 代次按规范十进制解析；不接受符号、前导零或 SQLite 主键范围以外的输入。
+    !job.starts_with('0') && job.bytes().all(|b| b.is_ascii_digit()) && job.parse::<i64>().is_ok()
 }
 
 fn invalid_request() -> io::Error {

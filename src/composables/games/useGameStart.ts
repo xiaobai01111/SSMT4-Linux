@@ -2,7 +2,7 @@ import { handledFailure, pollRecovered } from '@/diagnostics/operations'
 import type { GameResource, GameSession } from '@/desktop/bridge'
 import { showNotification } from '@/features/feedback/notifications'
 import { gameErrorKey } from '@/features/games/error'
-import { formatGameCaptureWarning } from '@/shared/diagnostics/game-capture-warning'
+import { formatGameCaptureWarning, type GameCaptureWarning } from '@/shared/diagnostics/game-capture-warning'
 const unavailable = 'game.launch.startFailed'
 type LaunchTarget = Pick<GameResource, 'id' | 'name'>
 
@@ -96,17 +96,22 @@ export function useGameStart(game: () => LaunchTarget | undefined, editing: () =
     showNotification('error', target.name, t(message))
   }
 
-  async function start() {
+  function notifyCaptureWarning(name: string, warnings: GameCaptureWarning[] | undefined) {
+    // 日志是否完整不取决于退出状态；采集告警不能覆盖业务错误。
+    const text = formatGameCaptureWarning(warnings, t)
+    if (text) showNotification('warning', name, { text, logKey: 'game.capture.warning' })
+  }
+
+  async function start(jobId?: string) {
     const target = game()
     if (!desktop || !target || phase.value !== 'idle') return
+    if (jobId !== undefined && !desktop.launchPublisher) return
     const { id, name } = target
     launches.value.push(id)
     try {
-      const reply = await desktop.launch(id)
+      const reply = jobId === undefined ? await desktop.launch(id) : await desktop.launchPublisher(id, jobId)
       if ('error' in reply) notifyFailure('game_launch', target, { cause: reply, notice: reply.error })
-      // 日志是否完整不取决于退出状态；失败也只弹一次独立告警，不覆盖业务错误。
-      const warning = formatGameCaptureWarning(('error' in reply ? reply : reply.value).captureWarnings, t)
-      if (warning) showNotification('warning', name, { text: warning, logKey: 'game.capture.warning' })
+      notifyCaptureWarning(name, ('error' in reply ? reply : reply.value).captureWarnings)
     } catch (cause) {
       notifyFailure('game_launch', target, { cause, notice: unavailable })
     } finally {
@@ -131,5 +136,6 @@ export function useGameStart(game: () => LaunchTarget | undefined, editing: () =
     }
   }
 
-  return { available: Boolean(desktop), configured, phase, start, stop }
+  return { available: Boolean(desktop), publisherAvailable: Boolean(desktop?.launchPublisher),
+    configured, phase, start: () => start(), startPublisher: (jobId: string) => start(jobId), stop }
 }

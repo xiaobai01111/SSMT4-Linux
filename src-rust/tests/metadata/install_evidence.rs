@@ -1,9 +1,15 @@
 //! 在临时 HOME 用真实 inode、发布收据与 SQLite 原件验证恢复权限。
 //! 不模拟目录身份：复制同一收据与正文仍须被认作另一代次。
+#[path = "component_evidence.rs"]
+mod component_evidence;
 #[path = "component_renumber.rs"]
 mod component_renumber;
+#[path = "game_archive_evidence.rs"]
+mod game_archive_evidence;
 #[path = "game_files.rs"]
 mod game_files;
+#[path = "game_renumber.rs"]
+mod game_renumber;
 
 use super::{
     Home, Result,
@@ -11,13 +17,14 @@ use super::{
     legacy_object, move_fixture, read_fixture, write_fixture,
 };
 use anyhow::Context;
+use component_evidence::{component_tree, publish_component};
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -68,6 +75,7 @@ fn hash(bytes: &[u8]) -> String {
 }
 
 fn damage_object(h: &Home, digest: &str, bytes: &[u8]) -> Result<PathBuf> {
+    // 选择摘要路径而非活动安装中的缓存，后者才是读取维修材料的源。
     // 必须破坏索引仍引用的原 inode，不靠另放一个未被引用的坏对象模拟。
     let object = h.metadata().join("objects").join(digest);
     write_fixture(&object, bytes)?;
@@ -76,6 +84,13 @@ fn damage_object(h: &Home, digest: &str, bytes: &[u8]) -> Result<PathBuf> {
 
 // 仅引导库结构；不能在伪造发布证据前就初始化恢复基线。
 fn game(h: &Home, associated: bool) -> Result<GameEvidence> {
+    let evidence = game_before_baseline(h, associated)?;
+    // 第一次启动只读采集已经正式发布且结算的数据。
+    h.ok(&[], None)?;
+    Ok(evidence)
+}
+
+fn game_before_baseline(h: &Home, associated: bool) -> Result<GameEvidence> {
     h.ok(&["storage-bootstrap"], None)?;
     let root = h.root().join("Game").join(JOB.to_string());
     let body = root.join("Body");
@@ -129,8 +144,6 @@ fn game(h: &Home, associated: bool) -> Result<GameEvidence> {
     let committed = tx.commit();
     committed.context("提交游戏安装、证据与完成历史")?;
     drop(conn);
-    // 第一次启动只读采集已经正式发布且结算的数据。
-    h.ok(&[], None)?;
     Ok(GameEvidence { root, integrity: index })
 }
 
@@ -208,6 +221,7 @@ fn interrupted_legacy_install_recovers_registration_without_touching_its_history
     let key = format!("{GAME}/{JOB}");
     let history_key = JOB.to_string();
     let kind = "installed-game";
+    // 历史键与安装键不相同，但旧格式曾把它们放进同一个发布组。
     let (installation, history) = prepare_legacy_install(&h, (kind, &key), &history_key)?;
     // 退休成员的坏对象不能阻止仍有物理证据的原安装被确认为已结算。
     let old = damage_object(&h, &history, b"broken archive")?;
@@ -260,6 +274,7 @@ fn installs_recover_exact_missing_index_and_only_verified_registration() -> Resu
     .context("移除现场游戏登记及其历史和原件记录")?;
     drop(live);
     let missing = h.check()?;
+    assert!(row(&missing, kind, &key)["repairableGameEvidence"].is_null());
     h.choose_item(&missing, row(&missing, kind, &key), "restore")?;
     h.ok(&["ui-metadata", "apply"], None)?;
     let live = Connection::open(db(&h)).context("打开恢复后的游戏登记库")?;
@@ -270,6 +285,7 @@ fn installs_recover_exact_missing_index_and_only_verified_registration() -> Resu
         |r| r.try_into(),
     )?;
     assert_eq!(association, (JOB, 0, 0));
+    // 证明表允许独立恢复已核验登记，不应重造曾安装过的历史或任务。
     drop(live);
     // 留着旧本体，防止文件系统重用其 inode；新目录正文和相对路径完全相同。
     move_fixture(root.join("Body"), root.join("original-body"))?;
@@ -280,24 +296,6 @@ fn installs_recover_exact_missing_index_and_only_verified_registration() -> Resu
     assert_eq!(row(&replaced, kind, &key)["actions"], json!([]));
     Ok(())
 }
-
-#[test]
-fn damaged_integrity_blob_disables_only_its_installation() -> Result {
-    let h = Home::new()?;
-    let GameEvidence { root, integrity } = game(&h, false)?;
-    // 活动安装的原件仍在；损坏其备份的子件不能据此授权用户还原或重新认领。
-    let object = damage_object(&h, &hash(&integrity), b"broken")?;
-    let report = h.check()?;
-    let item = row(&report, "installed-game", &format!("{GAME}/{JOB}"));
-    assert_eq!(item["state"], "unavailable");
-    assert_eq!(item["actions"], json!([]));
-    // 损坏只影响使用该原件的项目，并且校验过程不改写现场与备份。
-    assert_eq!(row(&report, "database", "schema")["state"], "consistent");
-    assert_eq!(read_fixture(root.join("cache/integrity.jsonl"))?, integrity);
-    assert_eq!(read_fixture(object)?, b"broken");
-    Ok(())
-}
-
 #[test]
 fn rebuild_requires_same_task_for_associated_import_without_requiring_components() -> Result {
     let h = Home::new()?;
@@ -331,53 +329,5 @@ fn rebuild_requires_same_task_for_associated_import_without_requiring_components
         [], |r| r.try_into(),
     )?;
     assert_eq!(observed, (JOB, JOB, 0));
-    Ok(())
-}
-
-fn component_tree(path: &Path) -> Result {
-    fs::create_dir_all(path)?;
-    let marker = "id='fixture'\nfamily='Fixture'\nversion='v1'\n";
-    write_fixture(path.join(".ssmt4-proton.toml"), marker)?;
-    let entry = path.join("proton");
-    write_fixture(&entry, b"fixture")?;
-    fs::set_permissions(entry, fs::Permissions::from_mode(0o700))?;
-    Ok(())
-}
-
-// 组件恢复用例共用真实发布路径，不直接向 SQLite 插入受管登记。
-fn publish_component(h: &Home) -> Result<PathBuf> {
-    h.ok(&[], None)?;
-    component_tree(&h.root().join("proton/fixture"))?;
-    h.json(&["ui-proton", "local"])?;
-    Ok(h.root().join("Proton/Fixture/v1"))
-}
-
-#[test]
-fn installs_component_writer_leaves_tombstone_and_rejects_replacement() -> Result {
-    let h = Home::new()?;
-    let active = publish_component(&h)?;
-    let key = "proton/fixture";
-    let kind = "installed-component";
-    let first = h.check()?;
-    assert_eq!(row(&first, kind, key)["state"], "consistent");
-    // 小写来源树与正式安装路径不同；只替换已发布的那棵树。
-    let original = active.with_file_name(".original");
-    move_fixture(&active, &original)?;
-    // 用同一夹具生成逐字节相同的树，只改变磁盘对象的身份。
-    component_tree(&active)?;
-    let replaced = h.check()?;
-    assert_eq!(row(&replaced, kind, key)["actions"], json!([]));
-    // 将原树放回才能完成真实卸载；删除提交会留下上一代而非忘记该键。
-    move_fixture(&active, active.with_file_name(".replacement"))?;
-    move_fixture(original, &active)?;
-    h.ok(&["ui-proton", "remove", "fixture"], None)?;
-    assert!(!active.exists());
-    // 磁盘消失之外还要看恢复头：明确删除保留上一代，和丢失不等价。
-    let tombstone: (Option<String>, Option<String>) = h
-        .index()?
-        .query_row("SELECT current, previous FROM heads WHERE kind=?1 AND key=?2", [kind, key], |r| r.try_into())
-        .context("回读组件删除后的可信代次")?;
-    assert!(tombstone.0.is_none() && tombstone.1.is_some(), "{tombstone:?}");
-    assert_eq!(row(&h.check()?, kind, key)["state"], "consistent");
     Ok(())
 }

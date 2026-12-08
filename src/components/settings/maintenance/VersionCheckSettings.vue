@@ -30,6 +30,7 @@ const labels: Record<ReleaseStatus, [string, FeedbackType, string?]> = {
   local_newer: ['resource.versions.localNewer', 'info', 'resource.versions.worktree.localNewer'],
   unknown: ['resource.versions.unknown', 'warning'],
   prerelease_only: ['resource.versions.prereleaseOnly', 'info'],
+  preview_unsupported: ['resource.versions.previewUnsupported', 'warning'],
   unavailable: ['resource.versions.unavailable', 'info'],
 }
 useFeedbackNotice(() => failure.value ? {
@@ -37,19 +38,21 @@ useFeedbackNotice(() => failure.value ? {
   action: { label: t('resource.retry'), run: () => failure.value && run(failure.value.action), disabled: () => busy.value },
 } : undefined)
 
-const pick = computed(() => selectVersionRelease(report.value?.sources ?? []))
+const pick = computed(() => selectVersionRelease(report.value?.sources ?? [], report.value?.includePrereleases))
+const offlineWorktree = computed(() => report.value?.worktree && !report.value.includePrereleases)
 const candidateLabel = computed(() => {
-  if (report.value?.worktree) return 'resource.versions.worktree.latest'
-  return pick.value.release?.status === 'prerelease_only' ? 'resource.versions.prerelease' : 'resource.versions.latest'
+  if (offlineWorktree.value && !preferences.values.includePrereleases) return 'resource.versions.worktree.latest'
+  return pick.value.release?.prerelease || pick.value.release?.status === 'prerelease_only'
+    ? 'resource.versions.prerelease' : 'resource.versions.latest'
 })
 function publishReport(action: CheckAction, result: ProgramVersions) {
   report.value = result
   const release = pick.value.release
   if (release?.status) {
     const [label, type, worktreeLabel] = labels[release.status]
-    // 预发布通知带上原标签，不把预发布当成可更新的候选版本。
-    const params = release.status === 'prerelease_only' ? { tag: release.tag } : undefined
-    showNotification(type, t('resource.versions.title'), t(result.worktree && worktreeLabel ? worktreeLabel : label, params))
+    const key = release.prerelease && release.status === 'update' ? 'resource.versions.previewUpdate'
+      : offlineWorktree.value && worktreeLabel ? worktreeLabel : label
+    showNotification(type, t('resource.versions.title'), t(key, release.tag ? { tag: release.tag } : undefined))
   } else if (release?.error) {
     failure.value = { text: release.error, action }
   } else if (!result.sources.length) {
@@ -67,7 +70,8 @@ async function run(action: CheckAction | 'open', index?: number) {
     else failure.value = { text: notice, action }
   }
   try {
-    const reply = index === undefined ? await bridge(action) : await bridge(action, index)
+    const command = action === 'check' && preferences.values.includePrereleases ? 'check-preview' : action
+    const reply = index === undefined ? await bridge(command) : await bridge(command, index)
     if (!reply) return failed(fallback)
     if (reply.error) {
       const notice = reply.errorCode === 'VERSION_CHECK_REQUIRED' ? t('resource.versions.recheck')
@@ -88,6 +92,14 @@ async function run(action: CheckAction | 'open', index?: number) {
     busy.value = false
   }
 }
+async function changeChannel(include: boolean) {
+  await preferences.update(['includePrereleases', include])
+  if (preferences.values.includePrereleases !== include) return
+  // 撤销上一渠道的发布页授权；切换设置本身不联网。
+  report.value = undefined
+  await run('read')
+}
+
 useInitialPageLoad(() => busy.value)
 onMounted(() => {
   if (bridge) void run('read')
@@ -98,8 +110,9 @@ onMounted(() => {
 <template>
   <SettingsForm class="maintenance-settings" :title="t('resource.versions.title')">
     <template v-if="bridge" #action>
-      <button type="button" class="btn btn-sm" :disabled="busy" @click="run('check')">
-        <AppIcon name="refresh" />{{ t(busy ? 'resource.loading' : report?.worktree ? 'resource.versions.worktree.check' : 'resource.versions.check') }}
+      <button type="button" class="btn btn-sm" :disabled="busy || preferences.busy" @click="run('check')">
+        <AppIcon name="refresh" />{{ t(busy ? 'resource.loading' : preferences.values.includePrereleases ? 'resource.versions.checkPreview'
+          : report?.worktree ? 'resource.versions.worktree.check' : 'resource.versions.check') }}
       </button>
     </template>
     <label v-if="bridge" class="maintenance-row">
@@ -107,11 +120,16 @@ onMounted(() => {
       <input type="checkbox" class="toggle toggle-primary" :checked="preferences.values.checkUpdatesOnStart" :disabled="preferences.busy"
         @change="preferences.update(['checkUpdatesOnStart', ($event.target as HTMLInputElement).checked])" />
     </label>
+    <label v-if="bridge" class="maintenance-row">
+      <span>{{ t('resource.versions.includePrereleases') }}</span>
+      <input id="include-prereleases" type="checkbox" class="toggle toggle-primary" :checked="preferences.values.includePrereleases"
+        :disabled="busy || preferences.busy" @change="changeChannel(($event.target as HTMLInputElement).checked)" />
+    </label>
     <section v-if="bridge" class="card card-border version" :aria-label="t('resource.versions.title')">
       <div class="card-body">
         <div class="stats">
           <div class="stat">
-            <div class="stat-title">{{ t(report?.worktree ? 'resource.versions.worktree.local' : 'resource.versions.local') }}</div>
+            <div class="stat-title">{{ t(report?.worktree ? (report.includePrereleases ? 'resource.versions.worktree.latest' : 'resource.versions.worktree.local') : 'resource.versions.local') }}</div>
             <div class="stat-value"><bdi>{{ report?.local ?? '—' }}</bdi></div>
             <div v-if="report" class="stat-desc">{{ t('resource.versions.build', { id: report.build }) }}</div>
           </div>
@@ -120,8 +138,8 @@ onMounted(() => {
             <div class="stat-value"><bdi>{{ pick.release?.tag ?? '—' }}</bdi></div>
           </div>
         </div>
-        <div v-if="!report?.worktree && !failure && pick.release?.status === 'update'" class="card-actions">
-          <button type="button" class="btn btn-sm btn-primary" :disabled="busy" @click="run('open', pick.index)">
+        <div v-if="!offlineWorktree && !failure && pick.release?.status === 'update'" class="card-actions">
+          <button type="button" class="btn btn-sm btn-primary" :disabled="busy || preferences.busy" @click="run('open', pick.index)">
             <AppIcon name="external" />{{ t('resource.versions.openRelease') }}
           </button>
         </div>

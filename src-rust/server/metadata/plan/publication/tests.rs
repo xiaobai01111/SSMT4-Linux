@@ -30,6 +30,7 @@ fn report_for_profile(snapshot: Snapshot, trusted: Option<String>) -> io::Result
         latest_fault: None,
         // 本例制造的是现场并发变更，而不是可信备份文件损坏。
         damaged: false,
+        game_evidence: None,
     };
     Ok(Report { id: String::new(), rows: vec![row], snapshot, rebuild: None, browser_profile_rebuild: None })
 }

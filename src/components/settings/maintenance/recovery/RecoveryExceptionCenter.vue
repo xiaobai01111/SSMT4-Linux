@@ -4,8 +4,10 @@ import 'daisyui/components/badge.css'
 import 'daisyui/components/button.css'
 import 'daisyui/components/status.css'
 import type { MetadataAction, MetadataItem, MetadataStatus } from '@/desktop/bridge'
+import RecoveryGameVerify from './RecoveryGameVerify.vue'
 import RecoveryPlanProgress from '../RecoveryPlanProgress.vue'
-import type { RecoveryAttentionEntry } from '../recoveryGroups'
+import { browserSourceCheckReason } from '../recoveryBrowserSource'
+import { needsOriginalGameSite, type BrowserCheckReceipt, type RecoveryAttentionEntry } from '../recoveryGroups'
 
 interface RebuildReceiptView {
   id: string
@@ -17,6 +19,9 @@ interface RebuildReceiptView {
 const props = defineProps<{
   report: MetadataStatus
   entries: RecoveryAttentionEntry[]
+  offlineCount: number
+  offlineReceipt?: BrowserCheckReceipt
+  checkingOffline: boolean
   receipts: {
     conflicts: Map<string, { number: number, items: MetadataItem[] }>
     awaitingCheck: boolean
@@ -55,6 +60,8 @@ const emit = defineEmits<{
   openConfirm: [mode: 'plan' | 'fullBackup' | 'restart']
   cancelPlan: []
   recheck: []
+  checkBrowserOffline: []
+  repairGameEvidence: [item: MetadataItem]
   locate: [item: MetadataItem]
 }>()
 
@@ -62,8 +69,10 @@ const t = useUiText()
 const receiptTones = { awaitingCheck: 'badge-info', conflict: 'badge-warning', unavailable: 'badge-error' } as const
 const passiveStates = ['consistent', 'archived', 'runtime-pending', 'excluded']
 
+const issueCount = computed(() => props.entries.length + Number(props.offlineCount > 0))
+
 const hasActiveContent = computed(() => Boolean(
-  props.entries.length
+  issueCount.value || props.offlineReceipt
   || props.report.pending
   || props.report.planProgress?.phase === 'settled'
   || props.rebuildReceipts.length
@@ -85,7 +94,7 @@ function showSpecialSource(item: MetadataItem) {
 </script>
 
 <template>
-  <section class="exception-panel" :class="{ 'exception-panel--active': entries.length > 0 }" aria-labelledby="recovery-exceptions-heading">
+  <section class="exception-panel" :class="{ 'exception-panel--active': issueCount > 0 }" aria-labelledby="recovery-exceptions-heading">
     <div v-if="!hasActiveContent" class="exception-calm" role="status">
       <span class="status status-sm" :class="waitingCount ? 'status-info' : 'status-success'" aria-hidden="true" />
       <h3 id="recovery-exceptions-heading" class="exception-calm__title">{{ t('dataRecovery.center.exceptions.title') }}</h3>
@@ -99,7 +108,7 @@ function showSpecialSource(item: MetadataItem) {
       <header class="exception-head">
         <div class="exception-head__left">
           <h3 id="recovery-exceptions-heading" class="exception-title">{{ t('dataRecovery.center.exceptions.title') }}</h3>
-          <span v-if="entries.length" class="badge badge-sm badge-soft badge-warning tabular-nums">{{ entries.length }}</span>
+          <span v-if="issueCount" class="badge badge-sm badge-soft badge-warning tabular-nums">{{ issueCount }}</span>
         </div>
         <p class="exception-subtitle">{{ t('dataRecovery.center.exceptions.subtitle') }}</p>
       </header>
@@ -153,9 +162,29 @@ function showSpecialSource(item: MetadataItem) {
         </div>
       </div>
 
-      <ul v-if="entries.length" class="issue-list">
-        <li v-for="entry in entries" :key="entry.item.id" class="issue-item"
-          :class="{ 'issue-item--selected': selected.has(entry.item.id) }">
+      <div v-if="offlineReceipt" id="metadata-browser-offline-result" :data-outcome="offlineReceipt.outcome"
+        class="alert alert-soft" :class="offlineReceipt.outcome === 'checked' ? 'alert-info' : 'alert-warning'" role="status">
+        <div>
+          <p>{{ t(`dataRecovery.browserOffline.${offlineReceipt.outcome}`) }}</p>
+          <p v-if="offlineReceipt.counts">{{ t('dataRecovery.browserOffline.counts', offlineReceipt.counts) }}</p>
+        </div>
+        <button v-if="!offlineCount && offlineReceipt.outcome !== 'checked'" type="button" class="btn btn-sm issue-browser-offline"
+          :disabled="occupied" @click="emit('checkBrowserOffline')">{{ t('dataRecovery.browserOffline.action') }}</button>
+      </div>
+      <ul v-if="issueCount" class="issue-list">
+        <li v-if="offlineCount" class="issue-item">
+          <div class="issue-main">
+            <strong class="issue-name">{{ t('dataRecovery.browserOffline.title', { n: offlineCount }) }}</strong>
+            <p class="issue-text">{{ t('dataRecovery.browserOffline.scope') }}</p>
+          </div>
+          <div class="issue-actions">
+            <button type="button" class="btn btn-sm issue-browser-offline" :disabled="occupied" @click="emit('checkBrowserOffline')">
+              {{ t(checkingOffline ? 'dataRecovery.browserOffline.checking' : 'dataRecovery.browserOffline.action') }}
+            </button>
+          </div>
+        </li>
+        <li v-for="entry in entries" :key="entry.item.id" class="issue-item" :data-issue-kind="entry.item.kind"
+          :data-key="entry.item.key" :class="{ 'issue-item--selected': selected.has(entry.item.id) }">
           <div class="issue-main">
             <div class="issue-header">
               <span class="issue-name">
@@ -184,8 +213,9 @@ function showSpecialSource(item: MetadataItem) {
               <p v-if="publicOnlyRestore(entry.item)" class="issue-text issue-text--warn">
                 {{ t('dataRecovery.publicOnly.impact') }}
               </p>
-              <p v-if="entry.item.reason" class="issue-text">
-                <bdi>{{ reasonText(entry.item.reason) }}</bdi>
+              <p v-if="entry.item.repairableGameEvidence" class="issue-text">{{ t('dataRecovery.gameEvidence.scope') }}</p>
+              <p v-else-if="entry.item.reason" class="issue-text">
+                <bdi>{{ reasonText(browserSourceCheckReason(entry.item) ?? entry.item.reason) }}</bdi>
               </p>
               <p v-else-if="stateHint(entry.item)" class="issue-text issue-text--muted">
                 {{ stateHint(entry.item) }}
@@ -201,7 +231,7 @@ function showSpecialSource(item: MetadataItem) {
                   <bdi>{{ entry.item.needsConfiguration.join(' · ') }}</bdi>
                 </span>
               </div>
-              <p v-else-if="!entry.item.reason && !entry.item.receiptState && !passiveStates.includes(entry.item.state) && !entry.item.actions.includes('restore')"
+              <p v-else-if="!entry.item.repairableGameEvidence && !entry.item.reason && !entry.item.receiptState && !passiveStates.includes(entry.item.state) && !entry.item.actions.includes('restore')"
                 class="issue-text issue-text--muted">
                 {{ t('dataRecovery.noRestore') }}
               </p>
@@ -215,6 +245,10 @@ function showSpecialSource(item: MetadataItem) {
                 {{ t('dataRecovery.fullBackup.review') }}
               </button>
             </template>
+            <button v-else-if="entry.item.repairableGameEvidence" type="button" class="btn btn-xs btn-primary issue-game-evidence"
+              :disabled="!canChoose" @click="emit('repairGameEvidence', entry.item)">
+              {{ t('dataRecovery.gameEvidence.action') }}
+            </button>
             <template v-else-if="available(entry.item).length">
               <button v-for="action in available(entry.item)" :key="action" type="button" class="btn btn-xs"
                 :class="selected.get(entry.item.id) === action
@@ -238,6 +272,10 @@ function showSpecialSource(item: MetadataItem) {
                 {{ t(`settings.navigation.${componentSection(entry.item)}`) }}
               </button>
             </template>
+            <button v-else-if="needsOriginalGameSite(entry.item)" class="btn btn-xs issue-game-recheck" type="button"
+              :disabled="occupied" @click="emit('recheck')">{{ t('dataRecovery.gameEvidence.recheck') }}</button>
+            <RecoveryGameVerify v-else-if="entry.item.kind === 'installed-game' && !entry.item.receiptState"
+              :item="entry.item" :disabled="!canChoose" />
             <button type="button" class="btn btn-xs btn-ghost issue-locate" @click="emit('locate', entry.item)">
               {{ t('dataRecovery.center.exceptions.locate') }}
             </button>
@@ -469,6 +507,8 @@ function showSpecialSource(item: MetadataItem) {
   justify-content: flex-end;
   gap: 0.375rem;
   flex: none;
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
 }
 
 .issue-link-btn {

@@ -14,6 +14,7 @@ import { bindDiagnosticReport } from './diagnostic-report.mjs'
 import { bindPortableSettings } from './portable-settings.mjs'
 import { bindOnboarding } from './onboarding.mjs'
 import { bindBrowserStorage } from './browser-storage.mjs'
+import { readBrowserSource } from './browser-source.mjs'
 import { bindDownloadConfig } from '../downloads/download-config.mjs'
 import { bindVersionCheck } from './version-check.mjs'
 import { bindSystemInfo } from './system-info.mjs'
@@ -122,6 +123,9 @@ export function createMainWindow({ session, initial, logger, downloads, restart,
   // 临时档案没有观测句柄，也不能把空的页面值交给恢复命令。
   bindMetadata(contents, page, {
     root, session, restart: confirmRestart, checkBrowser: sample => browserStorage?.check(sample),
+    readBrowserSource: source => !diagnostics.quitting() && readBrowserSource({
+      owner: contents, source, createWindow: options => new BrowserWindow(options),
+    }),
   })
   bindDiagnosticReport(window, page, { root, dialog })
   bindPortableSettings(window, page, { root, dialog })

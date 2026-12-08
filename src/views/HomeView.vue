@@ -22,7 +22,7 @@ const { status, reading, readError, refresh: loadStatus } = useGameInstallStatus
 const installed = computed(() => status.value?.installed), imported = computed(() => status.value?.imported)
 const label = computed(() => imported.value ? `game.import.${imported.value.state}`
   : installed.value ? 'game.home.manageInstall' : 'game.settings.installTab')
-const { available, configured, phase, start, stop } = useGameStart(
+const { available, publisherAvailable, configured, phase, start, startPublisher, stop } = useGameStart(
   () => current.value, () => settingsSection.value !== null,
 )
 const launchable = computed(() => {
@@ -35,7 +35,7 @@ const launchable = computed(() => {
 })
 const showGameAction = computed(() => available && current.value && (phase.value !== 'idle' || launchable.value))
 const launchLocked = computed(() => reading.value || status.value?.maintenance?.phase === 'running' ||
-  ['checking', 'applying'].includes(status.value?.externalUpdate?.phase ?? ''))
+  [status.value?.externalUpdate?.phase, status.value?.repair?.phase].some(phase => phase === 'checking' || phase === 'applying'))
 const gameActionEnabled = computed(() => !busy.value && (phase.value === 'running' || (phase.value === 'idle' && !launchLocked.value)))
 const gameActionLabels: Record<typeof phase.value, string> = {
   checking: 'game.launch.checking',
@@ -146,7 +146,7 @@ useHead(() => ({ title: t('game.home.title') }))
       <div class="launch-bar__actions">
         <button v-if="showGameAction" class="launch-bar__download" type="button" aria-live="polite"
           :disabled="!gameActionEnabled" @click="phase === 'running' ? stop() : launchable && start()">
-          {{ t(phase === 'idle' && (installed?.entryInPrefix || imported?.prefixLauncher) ? 'game.import.startLauncher' : gameActionLabels[phase]) }}
+          {{ t(gameActionLabels[phase]) }}
         </button>
         <button
           type="button"
@@ -173,7 +173,7 @@ useHead(() => ({ title: t('game.home.title') }))
 
     <GameSettingsDialog v-if="settingsSection" :key="current?.id" :initial-section="settingsSection" :game="current"
       :status="status" :read-error="readError" :reading="reading" :refresh="loadStatus"
-      :start-launcher="available && phase === 'idle' ? start : undefined" @closed="closeSettings" />
+      :start-launcher="publisherAvailable ? startPublisher : undefined" :launcher-busy="phase !== 'idle'" @closed="closeSettings" />
     <div id="game-menu" ref="menu" class="app-popover app-popover--menu home__popover--menu" popover="auto">
       <button v-if="current" type="button" :disabled="busy" @click="removeCurrent">{{ t('game.home.remove') }}</button>
       <NuxtLink :to="{ name: 'about' }">{{ t('game.home.about') }}</NuxtLink>

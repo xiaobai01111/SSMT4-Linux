@@ -13,6 +13,7 @@ fn scenario(name: &str) {
     } else {
         Command::new("python3")
     };
+    // 禁止 Python 在共用夹具目录写字节码；用例文件和本次 Cargo 构建的宿主均走同一入口。
     let status =
         runner.arg("-B").arg(FIXTURES).args(["game.cases", name, env!("CARGO_BIN_EXE_ssmt4-linux")]).status().expect("启动游戏安装场景");
     assert!(status.success(), "游戏安装场景 {name}：{status}");
@@ -164,6 +165,7 @@ fn recovery_contention_blocks_installer_until_backup_writer_exits() {
     scenario("install-during-recovery");
 }
 
+// 递归清空中断后换入同名目录；重试的删除权只能属于原安装。
 #[test]
 fn interrupted_recursive_uninstall_never_deletes_a_replacement() {
     scenario("uninstall-partial");
@@ -194,6 +196,47 @@ fn read_only_publish_parent_preserves_other_installations() {
 #[test]
 fn maintains_installed_files_across_reinstall() {
     scenario("maintenance");
+}
+
+// 验证回执按游戏、安装代次和本轮运行查询，不推进可信恢复头。
+#[test]
+fn recovery_verification_reports_only_its_current_installation_and_run() {
+    scenario("recovery-verification");
+}
+
+#[test]
+fn managed_repair_sophon_only_downloads_missing_members() {
+    scenario("repair-sophon");
+}
+
+#[test]
+fn managed_repair_patcher_pak_downloads_only_the_selected_range() {
+    scenario("repair-packed");
+}
+
+#[test]
+fn managed_repair_preserves_verified_rules_without_reviving_disabled_files() {
+    scenario("repair-overlays");
+}
+
+#[test]
+fn managed_repair_rejects_changed_file_identity_and_missing_evidence() {
+    scenario("repair-conflicts");
+}
+
+#[test]
+fn managed_repair_recognizes_a_confirmed_updated_release_without_reviving_retired_files() {
+    scenario("repair-retired");
+}
+
+#[test]
+fn managed_repair_cancels_and_explicitly_resumes_after_restart() {
+    scenario("repair-restart");
+}
+
+#[test]
+fn managed_repair_does_not_treat_official_installer_as_body_evidence() {
+    scenario("repair-publisher");
 }
 
 // 同一台宿主执行规则、独立校验和离线还原，不能以预览成功代替正文验收。

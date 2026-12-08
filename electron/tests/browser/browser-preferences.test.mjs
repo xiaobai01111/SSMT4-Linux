@@ -25,6 +25,7 @@ function browserStorage(t, values = {}, locks) {
 test('重置外观不覆盖旧版主题与语言；无法执行桌面动作时不写浏览器设置', async t => {
   const entries = browserStorage(t, { 'ssmt4.theme': 'system', 'ssmt4.language': 'en' })
   assert.equal(await accessPreferences(['closeToTray', true]), null)
+  assert.equal(await accessPreferences(['includePrereleases', true]), null)
   // 老版主题与语言保留各自的键；外观只能写入单独的完整快照。
   assert.equal((await accessPreferences(['contentBlur', 15])).appearance.contentBlur, 15)
   const persisted = JSON.parse(entries.get('ssmt4.appearance'))
@@ -33,6 +34,7 @@ test('重置外观不覆盖旧版主题与语言；无法执行桌面动作时�
   // 只有外观键应删除；主题和语言必须仍可供旧版本读取。
   const reset = await accessPreferences(['appearance', 'default'])
   assert.deepEqual(reset, { ...defaults, theme: 'light', language: 'en' })
+  assert.equal(reset.includePrereleases, false)
   assert.deepEqual([...entries], [['ssmt4.theme', 'light'], ['ssmt4.language', 'en']])
 })
 

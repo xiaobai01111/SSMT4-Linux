@@ -51,7 +51,7 @@ pub(in crate::server::metadata) fn command(args: &[OsString], input: impl Read, 
     let root = dirs.open_data_dir()?;
     let profile = Profile::active(&data, &root)?;
     // 在读取请求正文前拒绝过期会话，避免旧页面提交观测或写入。
-    check_session(&store, id)?;
+    check_session(&store.db, id)?;
     profile.require_binding(&store)?;
     let live = Live { endpoint: Endpoint { origin: &origin, profile: &profile }, id };
     let mut command = Command { live, store };
@@ -61,9 +61,9 @@ pub(in crate::server::metadata) fn command(args: &[OsString], input: impl Read, 
 }
 
 // 布局会话一旦结束或被另一轮替换，旧页面的回执不能重新打开它。
-fn check_session(store: &Store, id: &str) -> io::Result<()> {
-    let active = scan::state::<String>(&store.db, "sessionId")?;
-    if active.as_deref() != Some(id) || !scan::state::<bool>(&store.db, "dirty")?.unwrap_or(false) {
+pub(super) fn check_session(db: &rusqlite::Connection, id: &str) -> io::Result<()> {
+    let active = scan::state::<String>(db, "sessionId")?;
+    if active.as_deref() != Some(id) || !scan::state::<bool>(db, "dirty")?.unwrap_or(false) {
         return Err(invalid("Chromium 会话已改变"));
     }
     Ok(())
@@ -125,7 +125,7 @@ impl Command<'_> {
     fn receive<T: DeserializeOwned>(&self, input: impl Read) -> io::Result<T> {
         let request = read_json(input)?;
         // 等待读数时，档案位置或会话都可能已经改变。
-        check_session(&self.store, self.live.id)?;
+        check_session(&self.store.db, self.live.id)?;
         self.live.endpoint.profile.require_binding(&self.store)?;
         self.live.endpoint.profile.verify_handoff()?;
         Ok(request)

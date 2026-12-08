@@ -129,6 +129,56 @@ fn worktree_version_is_local_and_missing_files_do_not_fall_back() -> io::Result<
 }
 
 #[test]
+fn worktree_explicit_preview_reads_catalog_and_reports_project_version() -> io::Result<()> {
+    let (project, app) = worktree()?;
+    app.status()?;
+    let version_file = project.path().join(".version");
+    save(&version_file, r#"{"version":"7.1.0-rc.3"}"#)?;
+    let relative = "SSMT4-Linux/sources.toml";
+    let working = app.repo.path().join(relative);
+    let bundled = app.home.path().join("resource").join(relative);
+    // 三棵资源树有不同名称；比较结果必须能识别误读生产目录的情况。
+    for (file, name) in [(&working, "Worktree mirror"), (&app.active(relative), "Installed mirror"), (&bundled, "Bundled mirror")] {
+        fs::create_dir_all(file.parent().unwrap())?;
+        save(
+            file,
+            format!(
+                r#"version = 1
+[[sources]]
+name = "{name}"
+release_url = "https://mirror.invalid/releases/latest"
+tag_pointer = "/tag_name"
+page_url = "https://mirror.invalid/releases"
+"#
+            ),
+        )?;
+    }
+
+    let offline = receipt(helper(&app).args(["ui-version", "check"]).output())?;
+    assert!(!offline.as_object().unwrap().contains_key("includePrereleases"));
+    assert_eq!(offline["sources"][0]["release"], json!({"tag": "7.1.0-rc.3", "status": "update"}));
+    let check_preview = || receipt(helper(&app).args(["ui-version", "check-preview"]).output());
+    let preview = check_preview()?;
+    assert_eq!(
+        preview,
+        json!({
+            "local": "7.1.0-rc.3", "build": ssmt4_linux::BUILD_ID, "configuration": version_file,
+            "worktree": true, "includePrereleases": true,
+            "sources": [{"name": "Worktree mirror", "release": {"status": "preview_unsupported"}}]
+        })
+    );
+    // 用同一个测试账户启动普通助手，确认开发版选项没有改变生产存储的选择。
+    let installed = receipt(app.command().args(["ui-version", "check-preview"]).output())?;
+    assert!(!installed.as_object().unwrap().contains_key("worktree"));
+    assert_eq!(installed["includePrereleases"], true);
+    assert_eq!(installed["sources"][0]["name"], "Installed mirror");
+    fs::remove_file(&working)?;
+    assert_eq!(check_preview()?["sources"], json!([]));
+    assert!(!project.path().join(".SSMT4-Linux/config/ssmt4.sqlite3").try_exists()?);
+    Ok(())
+}
+
+#[test]
 fn development_and_production_persist_independent_storage() -> io::Result<()> {
     let (project, app) = worktree()?;
     let dev = |args: &[&str]| receipt(helper(&app).args(args).output());

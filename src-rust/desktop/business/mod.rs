@@ -43,7 +43,14 @@ const STALL: Duration = Duration::from_secs(1);
 // 套接字每次读写有短时限，完整上传另有总时限，不能靠分片维持占用。
 const UPLOAD: Duration = Duration::from_secs(10);
 
-pub(super) fn with_service<T>(runtime: &OsStr, access: (Option<u16>, bool), run: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
+// 来源匹配和助手环境都使用同一窗口握手，不接受单次请求改写。
+pub(super) struct WindowAccess<'a> {
+    pub(super) port: Option<u16>,
+    pub(super) database_ready: bool,
+    pub(super) browser_session: Option<&'a str>,
+}
+
+pub(super) fn with_service<T>(runtime: &OsStr, access: WindowAccess<'_>, run: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
     let runtime = resolve_runtime(runtime)?;
     // 限制套接字父目录权限，资格凭据不通过一次性的普通文件发布。
     let dir = tempfile::Builder::new().permissions(Permissions::from_mode(0o700)).tempdir()?;
@@ -97,7 +104,7 @@ struct Service<'a> {
     stopped: AtomicBool,
     key: Uuid,
     runtime: &'a OsStr,
-    access: (Option<u16>, bool),
+    access: WindowAccess<'a>,
 }
 
 impl Service<'_> {
@@ -140,7 +147,7 @@ impl Service<'_> {
         let mut incoming = Upload { stream, stopped: &self.stopped, deadline: Instant::now() + UPLOAD };
         incoming.authenticate(self.key)?;
         let (request, operation) = incoming.read_header()?;
-        verify_browser_origin(&request, self.access.0)?;
+        verify_browser_request(&request, self.access.port, self.access.browser_session)?;
         // 仅在头部和来源有效后读取正文，长度必须和本轮声明一致。
         let mut input = Vec::new();
         incoming.take(request.input as u64).read_to_end(&mut input)?;
@@ -179,12 +186,11 @@ impl Service<'_> {
     }
 
     fn apply_access(&self, command: &mut Command) {
-        let (port, ready) = self.access;
         // 与窗口的原生握手保持一致：恢复 UI 可用不意味着业务库已就绪。
-        if !ready {
+        if !self.access.database_ready {
             command.env(ssmt4_linux::DESKTOP_DATABASE_UNAVAILABLE, "1");
         }
-        if let Some(port) = port {
+        if let Some(port) = self.access.port {
             command.env(DESKTOP_PORT, port.to_string());
             if let Some(root) = ssmt4_linux::development_resources() {
                 command.env(ssmt4_linux::RESOURCE_ENV, root);
@@ -232,9 +238,15 @@ fn apply_window_flags(command: &mut Command, request: &Request) {
     }
 }
 
-fn verify_browser_origin(request: &Request, port: Option<u16>) -> io::Result<()> {
-    let [command, action, ..] = request.arguments.as_slice() else { return Ok(()) };
+fn verify_browser_request(request: &Request, port: Option<u16>, browser_session: Option<&str>) -> io::Result<()> {
+    let [command, action, rest @ ..] = request.arguments.as_slice() else { return Ok(()) };
     if command != "ui-metadata" || !action.starts_with("browser-") {
+        return Ok(());
+    }
+    if matches!(action.as_str(), "browser-source-target" | "browser-source-result") {
+        if rest.first().map(String::as_str) != browser_session {
+            return Err(invalid());
+        }
         return Ok(());
     }
     // 该命令的参数形状已经校验；开发工作树只接受这一轮实际端口。

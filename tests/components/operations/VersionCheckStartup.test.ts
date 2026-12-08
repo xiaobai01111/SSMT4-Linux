@@ -19,7 +19,7 @@ function reply(sources: Source[]) {
   return { report: { local: '1.0.0', build: '1.0.0-bace014', configuration: '/data/version.toml', sources } }
 }
 
-function mountStartup(versionCheck: VersionBridge, enabled = true) {
+function mountStartup(versionCheck: VersionBridge, enabled = true, includePrereleases = false) {
   return mountSurface({ setup() {
     const ready = ref(false)
     // 和生产启动一样，先恢复宿主偏好再挂载主窗口。
@@ -27,7 +27,7 @@ function mountStartup(versionCheck: VersionBridge, enabled = true) {
     return () => ready.value ? h(App) : null
   } }, { path: '/about', globals: {
     ssmt4Desktop: { versionCheck },
-    ssmt4Preferences: { read: async () => ({ ...defaults, checkUpdatesOnStart: enabled }), previewTitlebarHeight: vi.fn() },
+    ssmt4Preferences: { read: async () => ({ ...defaults, checkUpdatesOnStart: enabled, includePrereleases }), previewTitlebarHeight: vi.fn() },
   } })
 }
 
@@ -41,6 +41,15 @@ test.each([
   await vi.waitFor(() => expect(notice(text)).toBeDefined())
   expect(notice(suppressed)).toBeUndefined()
   expect(versionCheck.mock.calls).toEqual([['check']])
+})
+
+test('启动检测使用保存的开发版选项，通知标明预发布标签', async () => {
+  // 即使首个镜像已经是当前版本，也要提示另一来源中用户明确订阅的更新。
+  const versionCheck = vi.fn<VersionBridge>().mockResolvedValue(reply([current,
+    { name: 'Official', release: { status: 'update', tag: 'v1.1.0-beta.2', prerelease: true } }]))
+  await mountStartup(versionCheck, true, true)
+  await vi.waitFor(() => expect(notice('有新的开发版：v1.1.0-beta.2')).toBeDefined())
+  expect(versionCheck.mock.calls).toEqual([['check-preview']])
 })
 
 test('启动检查遇到当前正式版时不通知，即使前面的镜像无发布或只有预发布', async () => {
@@ -73,7 +82,7 @@ test('启动检查失败保留诊断号，重试后可确认来源无发布', as
 
 test('已关闭启动检查时，应用挂载后也不探测发布源', async () => {
   const versionCheck = vi.fn<VersionBridge>()
-  const { root } = await mountStartup(versionCheck, false)
+  const { root } = await mountStartup(versionCheck, false, true)
   // 等主窗口完成挂载，避免把偏好读取中的空页面误认为跳过检测。
   await vi.waitFor(() => expect(root.querySelector('nav')).not.toBeNull())
   expect(versionCheck).not.toHaveBeenCalled()

@@ -5,7 +5,7 @@ use super::{
     Item, Snapshot, configuration,
     directions::{self, Context},
     fixed::Store,
-    groups, installs, objects, package_issue, personal, receipts, resources,
+    game_archive, groups, installs, objects, package_issue, personal, receipts, resources,
     scan::{self, Row, changed_fields, equivalent, id, roles},
 };
 use crate::server::filesystem::UserDirs;
@@ -61,6 +61,11 @@ impl Comparison<'_> {
         let deferred = self.deferred(&pair);
         let absent_config = configuration::is_kind(kind) && observed.is_none() && source_issue.is_none() && !deferred;
         let can_offer_previous = damaged && !deferred && source_issue.is_none();
+        let game_evidence = if damaged && !deferred && source_issue.is_none() && receipt.is_none() {
+            self.game_evidence((kind, key), &sides)
+        } else {
+            None
+        };
         let reason = fault.or(source_issue);
         let current = installs::observed_value((kind, key), observed, old.as_ref());
         let corrupt_config = self.corrupt_config(&pair, deferred);
@@ -87,6 +92,7 @@ impl Comparison<'_> {
             reason,
             witness,
             latest_fault: None,
+            game_evidence,
             damaged,
             kind: pair.0,
             key: pair.1,
@@ -99,6 +105,15 @@ impl Comparison<'_> {
         let backup = Self::backup(&row, candidate, (observed, backup_issue, corrupt_config))?;
         let previous = if can_offer_previous { self.previous(&row, observed) } else { None };
         Ok((row, previous, backup))
+    }
+
+    fn game_evidence(&self, (kind, key): (&str, &str), sides: &Versions) -> Option<String> {
+        // 只有布局、主库与可信头都已确认，维修才可以绑定到原安装。
+        if self.database_only || !self.healthy_database || !self.known_layout || self.context.layout_changed || sides.unsupported {
+            return None;
+        }
+        let site = (kind, key, sides.digest.as_deref()?, sides.generation);
+        game_archive::checked(self.store, self.context.snapshot, (site, sides.observed()?)).ok()?.binding()
     }
 
     fn trusted(&self, sides: &Versions) -> (Option<Value>, Option<String>) {
@@ -213,6 +228,7 @@ impl Comparison<'_> {
             actual: row.actual.clone(),
             witness: Some(witness),
             latest_fault: Some(latest_fault),
+            game_evidence: None,
             damaged: false,
         })
     }
@@ -253,6 +269,7 @@ impl Comparison<'_> {
         // BTreeMap 保证稳定的键顺序；不同来源的候选紧跟其可信行。
         let mut rows = Vec::with_capacity(entries.len() + s.backups.len() + usize::from(s.full_global_backup.is_some()));
         for (key, entry) in entries {
+            // 待结算凭证只归属于同键可信行，不能继承到独立恢复候选。
             let receipt = pending.remove(&key);
             let home = receipt.is_none() && self.home_candidate(&key, &entry);
             let (mut row, previous, backup) = self.row(key, entry, receipt)?;
@@ -319,6 +336,7 @@ impl Comparison<'_> {
             actual: row.actual.clone(),
             witness: row.witness.clone(),
             latest_fault: None,
+            game_evidence: None,
             damaged: false,
         }))
     }

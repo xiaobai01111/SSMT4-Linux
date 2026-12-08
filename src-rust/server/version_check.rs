@@ -4,7 +4,7 @@ mod github;
 
 use super::{
     http,
-    source_catalog::{https, program_sources, worktree_version_file},
+    source_catalog::{Catalog, https, program_sources, worktree_program_sources, worktree_version_file},
 };
 use crate::project_version;
 use semver::Version;
@@ -25,13 +25,11 @@ pub(super) struct Source {
     page_url: String,
 }
 
-fn relation(local: &Version, tag: &str, prefix: Option<&str>) -> &'static str {
-    // 镜像可能使用不能解析的标签：这表示版本关系未知，不表示本地已是最新。
-    let stripped = tag.strip_prefix(prefix.unwrap_or("")).unwrap_or(tag);
-    let Ok(remote) = Version::parse(stripped.strip_prefix('v').unwrap_or(stripped)) else {
-        return "unknown";
-    };
-    status(local, &remote)
+fn published_version(tag: &str, prefix: Option<&str>) -> Option<Version> {
+    let stripped = prefix.and_then(|prefix| tag.strip_prefix(prefix)).unwrap_or(tag);
+    let version = Version::parse(stripped.strip_prefix('v').unwrap_or(stripped));
+    // 发布名不一定是版本号；不可比较时继续展示原始标签，而不是让整个来源报错。
+    version.ok()
 }
 
 fn status(local: &Version, candidate: &Version) -> &'static str {
@@ -53,116 +51,146 @@ impl Source {
         Ok(())
     }
 
-    fn report(&self, client: &Agent, local: &Version, check: bool) -> Value {
+    fn report(&self, client: &Agent, local: &Version, action: &str) -> Value {
         let mut item = json!({"name": self.name});
-        if check {
-            // 单个镜像的网络或 JSON 错误会随该来源返回。
-            item["release"] = self.latest(client, local).unwrap_or_else(|e| json!({"error":e.to_string()}));
+        if matches!(action, "check" | "check-preview") {
+            // 单个来源的网络或 JSON 错误不会影响其他来源。
+            item["release"] = self
+                .resolve(
+                    (local, action == "check-preview"),
+                    |url, pointer| http::field(client, url.as_str(), pointer),
+                    |url| github::fetch_page(client, url),
+                )
+                .unwrap_or_else(|e| json!({"error":e.to_string()}));
         }
         item
     }
 
-    fn latest(&self, agent: &Agent, local: &Version) -> io::Result<Value> {
-        self.resolve(local, |url, pointer| http::field(agent, url.as_str(), pointer), |url| github::fetch_page(agent, url))
-    }
-
     fn resolve(
         &self,
-        local: &Version,
+        (local, include_prereleases): (&Version, bool),
         field: impl FnOnce(&Url, &str) -> Result<String, ureq::Error>,
         fetch_page: impl FnMut(&Url) -> io::Result<Response<Body>>,
     ) -> io::Result<Value> {
         let url = https(&self.release_url)?;
         let page = https(&self.page_url)?;
-        // 只有配置为 GitHub 官方 latest 接口的来源能借列表确认 404 的含义。
-        let release = match field(&url, &self.tag_pointer) {
-            Err(ureq::Error::StatusCode(404)) => self.github_release(&url, fetch_page)?,
-            result => github::Release::Stable(result.map_err(io::Error::other)?),
+        // 即使来源不支持开发版，也先验证发布页和来源地址的授权范围。
+        let release = if include_prereleases {
+            let Some(list) = github::list_url(&url) else {
+                return Ok(json!({"status": "preview_unsupported"}));
+            };
+            self.list(list, true, fetch_page)?
+        } else {
+            self.latest(&url, field, fetch_page)?
         };
-        Ok(match release {
-            github::Release::Stable(tag) => {
-                let status = relation(local, &tag, self.tag_prefix.as_deref());
-                json!({"tag": tag, "status": status, "page": page.as_str()})
-            }
-            github::Release::Preview(tag) => json!({"tag": tag, "status": "prerelease_only"}),
-            github::Release::Unavailable => json!({"status": "unavailable"}),
-        })
+        Ok(Self::release_report(release, (local, include_prereleases), &page))
     }
 
-    fn github_release(&self, url: &Url, fetch_page: impl FnMut(&Url) -> io::Result<Response<Body>>) -> io::Result<github::Release> {
-        let list = github::list_url(url).ok_or_else(|| io::Error::other(ureq::Error::StatusCode(404)))?;
-        // 列表条目沿用来源的 JSON Pointer，不从标签拼写推测发布状态。
-        github::release(list, &self.tag_pointer, fetch_page)
+    fn latest(
+        &self,
+        url: &Url,
+        field: impl FnOnce(&Url, &str) -> Result<String, ureq::Error>,
+        fetch: impl FnMut(&Url) -> io::Result<Response<Body>>,
+    ) -> io::Result<Option<github::Release>> {
+        match field(url, &self.tag_pointer) {
+            // 自定义镜像的 404 不是存在开发版的证据，只对官方 latest 尝试列表。
+            Err(error @ ureq::Error::StatusCode(404)) => {
+                let list = github::list_url(url).ok_or_else(|| io::Error::other(error))?;
+                self.list(list, false, fetch)
+            }
+            result => {
+                let tag = result.map_err(io::Error::other)?;
+                Ok(Some(github::Release { version: published_version(&tag, self.tag_prefix.as_deref()), tag, prerelease: false }))
+            }
+        }
+    }
+
+    fn release_report(release: Option<github::Release>, (local, include_prereleases): (&Version, bool), page: &Url) -> Value {
+        let Some(release) = release else {
+            return json!({"status": "unavailable"});
+        };
+        if release.prerelease && !include_prereleases {
+            return json!({"tag": release.tag, "status": "prerelease_only"});
+        }
+        // 非 SemVer 标签只表示版本关系未知。
+        let status = release.version.as_ref().map_or("unknown", |version| status(local, version));
+        let mut report = json!({"tag": release.tag, "status": status, "page": page.as_str()});
+        if release.prerelease {
+            report["prerelease"] = json!(true);
+        }
+        report
     }
 }
 
-fn worktree_report(resources: &Path, local: &Version, action: &str) -> io::Result<Value> {
-    // 版本比较无需为工作树更新说明分配空间。
-    #[derive(Deserialize)]
-    struct Manifest {
-        #[serde(deserialize_with = "project_version::deserialize_semver")]
-        version: Version,
-    }
+#[derive(Deserialize)]
+struct Manifest {
+    #[serde(deserialize_with = "project_version::deserialize_semver")]
+    version: Version,
+}
 
-    let (path, bytes) = worktree_version_file(resources)?;
-    // 允许打开可读取但格式损坏的项目文件，维护者可修正后再检测。
-    if action == "edit" {
-        return Ok(json!(path));
-    }
-    let Manifest { version } = project_version::decode(&path, &bytes)?;
+fn worktree_report(path: &Path, (local, version): (&Version, &Version), check: bool) -> Value {
     let mut source = json!({"name": "SSMT4-Linux"});
-    if action == "check" {
+    if check {
         // 本地候选没有授权发布页，即便它比开发构建新也不生成链接。
-        source["release"] = json!({"tag": version.to_string(), "status": status(local, &version)});
+        source["release"] = json!({"tag": version.to_string(), "status": status(local, version)});
     }
-    Ok(json!({
+    json!({
         "local": env!("SSMT4_VERSION"), "build": crate::BUILD_ID, "configuration": path, "worktree": true, "sources": [source]
-    }))
+    })
 }
 
 pub fn program_version(args: &[OsString], out: impl io::Write) -> io::Result<()> {
-    // 仅正式发布源在用户点击检测时联网；编辑时不解析文件。
     let [action] = args else {
         return Err(io::Error::other("程序版本命令需要一个动作"));
     };
     let action = action.to_str().unwrap_or_default();
-    if !matches!(action, "edit" | "read" | "check") {
+    if !matches!(action, "edit" | "read" | "check" | "check-preview") {
         return Err(io::Error::other("程序版本命令无效"));
     }
-    let version = env!("SSMT4_VERSION");
-    let local = Version::parse(version).map_err(io::Error::other)?;
-    if let Some(resources) = crate::development_resources() {
-        return Ok(serde_json::to_writer(out, &worktree_report(resources, &local, action)?)?);
-    }
-    // 已安装应用只用资源清单解析可查询的发布地址，不用它确定运行版本。
-    let catalog = program_sources(action == "edit")?;
-    if action == "edit" {
-        return Ok(serde_json::to_writer(out, &catalog.path)?);
-    }
-    let client = http::agent();
-    // 普通读取无需联网；每个来源独立报告失败，保留其他仓库的检测结果。
-    let mut sources = Vec::new();
-    for source in catalog.entries::<Source>()? {
-        sources.push(source.report(&client, &local, action == "check"));
-    }
-    let report = json!({"local":version,"build":crate::BUILD_ID,"configuration":catalog.path,"sources":sources});
+    let local = Version::parse(env!("SSMT4_VERSION")).map_err(io::Error::other)?;
+    let report = if let Some(resources) = crate::development_resources() {
+        development_report(resources, &local, action)?
+    } else {
+        let catalog = program_sources(action == "edit")?;
+        catalog_report(catalog, None, (&local, action))?
+    };
     Ok(serde_json::to_writer(out, &report)?)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn compares_published_versions_without_guessing_custom_tags() -> Result<(), semver::Error> {
-        // 两位数字版本、构建标记和预发布版本覆盖用户实际看到的三类比较结果。
-        let local = Version::parse("1.9.0")?;
-        assert_eq!(relation(&local, "pkg-v1.10.0", Some("pkg-")), "update");
-        assert_eq!(relation(&local, "v1.9.0+build", None), "current");
-        assert_eq!(relation(&local, "1.9.0-rc.1", None), "local_newer");
-        assert_eq!(relation(&local, "nightly", None), "unknown");
-        Ok(())
+// 工作树默认离线；只有开发版检测才使用这棵资源树内的发布源。
+fn development_report(resources: &Path, local: &Version, action: &str) -> io::Result<Value> {
+    let (path, bytes) = worktree_version_file(resources)?;
+    if action == "edit" {
+        // 允许修正格式损坏的 .version，不先解码，也不创建业务配置。
+        return Ok(serde_json::to_value(path)?);
     }
+    let Manifest { version } = project_version::decode(&path, &bytes)?;
+    if action != "check-preview" {
+        return Ok(worktree_report(&path, (local, &version), action == "check"));
+    }
+    // 远端同项目工作树版本比较，不误报高于开发二进制占位版本的所有发行版。
+    catalog_report(worktree_program_sources(resources)?, Some(&path), (&version, action))
+}
+
+// 宿主索引来自配置的原始顺序；失败的镜像仍占原位置，供后续打开正确的发布页。
+fn catalog_report(catalog: Catalog, worktree: Option<&Path>, (local, action): (&Version, &str)) -> io::Result<Value> {
+    if action == "edit" {
+        // 编辑返回的是实际配置路径，不需要请求网络。
+        return Ok(serde_json::to_value(catalog.path)?);
+    }
+    let client = http::agent();
+    // 普通读取无需联网；每个来源独立报告失败，保留其他仓库的检测结果。
+    let sources: Vec<_> = catalog.entries::<Source>()?.into_iter().map(|source| source.report(&client, local, action)).collect();
+    let configuration = worktree.unwrap_or(&catalog.path);
+    // 工作树仍显示 .version 的位置，不能让联网检查切换编辑目标。
+    let mut report = json!({"local":local.to_string(),"build":crate::BUILD_ID,"configuration":configuration,"sources":sources});
+    if action == "check-preview" {
+        report["includePrereleases"] = json!(true);
+    }
+    if worktree.is_some() {
+        report["worktree"] = json!(true);
+    }
+    Ok(report)
 }
 
 #[cfg(test)]

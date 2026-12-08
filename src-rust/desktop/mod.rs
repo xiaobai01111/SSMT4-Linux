@@ -167,7 +167,9 @@ fn desktop_session(
     let (host, peer) = UnixStream::pair()?;
     // 日志读写套接字与关闭通知分开；日志 EOF 不能被解读为关窗请求。
     command.stdin(Stdio::from(OwnedFd::from(peer))).env("SSMT4_LOG_SOCKET", "stdin");
-    business::with_service(&runtime, (development_port, context.0.hello.database_ready), |endpoint| {
+    let browser_session = context.0.hello.observe_browser.then_some(context.0.hello.session_id.as_str());
+    let access = business::WindowAccess { port: development_port, database_ready: context.0.hello.database_ready, browser_session };
+    business::with_service(&runtime, access, |endpoint| {
         command.env("SSMT4_DESKTOP_BUSINESS", endpoint);
         run_window((command, control, host), server, (stop, logger))
     })?;

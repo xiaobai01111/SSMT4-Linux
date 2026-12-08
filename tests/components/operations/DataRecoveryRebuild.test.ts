@@ -92,7 +92,7 @@ test('数据库重建只保存明确选中的完整项目，关联必须同时�
   expect(dialog.textContent).toContain('保留现存的原数据库及其随附日志')
   expect(dialog.textContent).toContain('不重放归档历史，也不启动任务')
   expect(dialog.textContent).toContain('外部游戏目录登记 — demo')
-  expect(dialog.textContent).toContain('已安装游戏 — demo/job')
+  expect(dialog.textContent).toContain('游戏安装登记 — demo/job')
   expect(dialog.textContent).not.toContain('游戏启动配置')
   expect(dialog.textContent).not.toContain('other/job')
   // 返回只关闭审阅，不发送请求；允许随后用同一份预览另行确认。

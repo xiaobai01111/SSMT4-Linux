@@ -74,6 +74,16 @@ enum Request {
         token: String,
         offset: u32,
     },
+    RepairPreview(Installation),
+    RepairApply(RepairTarget),
+    RepairCancel(RepairTarget),
+    RepairFiles {
+        game_id: String,
+        job_id: Id,
+        #[serde(deserialize_with = "update_token")]
+        token: String,
+        offset: u32,
+    },
     // 预览所绑定的资源修订仅用于后续应用；还原由安装代次定位本地日志。
     PreviewRules(Installation),
     ApplyRules {
@@ -84,6 +94,12 @@ enum Request {
     },
     RestoreRules(Installation),
     VerifyGame(Installation),
+    // 运行号只定位这一轮校验，不能读取其他安装代次的结果。
+    GameVerificationStatus {
+        game_id: String,
+        job_id: Id,
+        run_id: Id,
+    },
     UninstallGame(Installation),
     EnqueueGame {
         game_id: String,
@@ -172,6 +188,16 @@ fn runtime_key<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 fn update_token<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
     // 只收工人生成的固定长度令牌，不能把输出槽或文件名交给客户端选取。
     checked_string(d, |value| manifest::hex(value, 32), "外部游戏更新令牌无效")
+}
+
+// 应用与取消认同一修复计划；不接受客户端重新声明的缺失文件。
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RepairTarget {
+    game_id: String,
+    job_id: Id,
+    #[serde(deserialize_with = "update_token")]
+    token: String,
 }
 
 // 固定选项统一在反序列化时拒绝，业务层不用再接收临时字符串。

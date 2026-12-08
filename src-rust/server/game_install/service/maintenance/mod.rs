@@ -32,6 +32,9 @@ pub(crate) struct Maintenance {
     #[serde(skip)]
     revision: String,
     job_id: String,
+    // 逐次校验使用持久行号，不把同一安装的最近一次维护当成本轮回执。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    run_id: Option<String>,
     action: Action,
     phase: String,
     processed_files: u64,
@@ -113,7 +116,12 @@ impl Pending {
         // 其他动作使用自己的变更日志。
         let applied = match self.action {
             Action::Verify => {
-                return verification::verify(&self.record, (stopping, progress)).map(Some);
+                // 文件读取结束时仍须是最初受理的登记。
+                let count = verification::verify(&self.record, (stopping, progress))?;
+                if rules::installed(&self.record.game_id, self.record.job_id)? != self.record {
+                    return Err(io::Error::other("校验期间安装登记已改变"));
+                }
+                return Ok(Some(count));
             }
             Action::Apply => rules::apply(&self.record, &self.revision, manager),
             Action::Restore => rules::restore(&self.record),
@@ -157,9 +165,10 @@ impl Worklist {
         }
         // 接单前取得游戏锁，直到维护的磁盘操作及终态提交全部完成才释放。
         let lease = guard::game(&record.game_id)?;
-        let result = Maintenance {
+        let mut result = Maintenance {
             revision: revision.clone(),
             job_id: id,
+            run_id: None,
             action,
             phase: "running".into(),
             processed_files: 0,
@@ -169,6 +178,7 @@ impl Worklist {
         };
         // 接单回执先落库，再允许工人取得文件系统操作权。
         let run = Self::begin(db, (&record.game_id, record.job_id), &result)?;
+        result.run_id = Some(run.to_string());
         self.reports.insert(record.game_id.clone(), result.clone());
         self.pending = Some(Pending { run, record, action, revision, _lease: lease });
         Ok(result)
@@ -192,6 +202,10 @@ impl Service {
         let report = maintenance.schedule((receipts, record), action, revision)?;
         self.wake.notify_all();
         Ok(report)
+    }
+
+    pub(crate) fn game_verification_status(&self, game: (&str, i64), run: i64) -> io::Result<Maintenance> {
+        Worklist::verification(&self.lock()?.receipts, game, run)
     }
 
     fn next_maintenance(&self) -> io::Result<Option<Pending>> {

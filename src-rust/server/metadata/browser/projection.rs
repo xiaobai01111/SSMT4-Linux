@@ -27,6 +27,17 @@ impl<'a> Projection<'a> {
         Ok(Self { origin, known })
     }
 
+    // 部分读数只允许提交实际读到的值，不能把一并缺失的键当成删除证据。
+    pub(super) fn protect_absence(&self, records: &mut Records) {
+        if !records.unreadable.is_empty() {
+            for known in &self.known {
+                if !records.records.contains_key(&known.role) && !records.blocked(&known.role) {
+                    records.unreadable.insert(known.role.clone());
+                }
+            }
+        }
+    }
+
     /// 尚无单项可列时仍保留来源级故障，不能靠空列表报告一致。
     pub(super) fn unavailable(self, snapshot: &mut Snapshot, issue: Unavailable) {
         if self.known.is_empty() {

@@ -58,17 +58,23 @@ pub(super) fn publish_evidence(data: &Path, item: &Item) -> io::Result<()> {
     if item.kind == game::KIND { game::publish(data, item) } else { preflight(data, item) }
 }
 
+const GAME_LOCATION: &[&str] = &["binding", "marker", "cache"];
+
 // 比对和写后复查共用同一证据判断；同卷改号不改写可信头，也不授予新的安装归属。
 pub(super) fn observed_value<'a>((kind, key): (&str, &str), actual: Option<&'a Value>, trusted: Option<&'a Value>) -> Option<&'a Value> {
     let Some(values) = actual.zip(trusted) else { return actual };
-    if kind != component::KIND || values.0 == values.1 {
+    if values.0 == values.1 {
         return actual;
     }
     // 见证不足时保留实测差异，恢复预检仍可给出具体原因。
-    let checked = super::roots().and_then(|(data, _)| component::unchanged_after_renumbering(&data, key, values));
-    match checked {
-        Ok(true) => trusted,
-        _ => actual,
+    if same_install_site((kind, key), values).unwrap_or(false) { trusted } else { actual }
+}
+
+fn same_install_site((kind, key): (&str, &str), values: (&Value, &Value)) -> io::Result<bool> {
+    match kind {
+        component::KIND => super::roots().and_then(|(data, _)| component::unchanged_after_renumbering(&data, key, values)),
+        game::KIND if same_except(values.0, values.1, GAME_LOCATION) => game_same_site(key, values),
+        _ => Ok(false),
     }
 }
 
@@ -81,12 +87,22 @@ pub(super) fn resumable(data: &Path, item: &Item) -> io::Result<bool> {
 
 // 换名、重装或替代收据不能通过「接受当前」获得原任务的操作权。
 pub(super) fn safe_accept(trusted: Option<&Value>, actual: &Item) -> bool {
-    match (actual.kind.as_str(), trusted) {
-        (kind, None) => is_kind(kind),
-        (component::KIND, Some(old)) => old == &actual.value,
-        (game::KIND, Some(old)) => same_except(old, &actual.value, &["launcher"]),
+    let Some(old) = trusted else { return is_kind(&actual.kind) };
+    match actual.kind.as_str() {
+        component::KIND => old == &actual.value,
+        game::KIND => safe_game_change(old, actual),
         _ => false,
     }
+}
+
+fn safe_game_change(old: &Value, actual: &Item) -> bool {
+    same_except(old, &actual.value, &["launcher"])
+        || (same_except(old, &actual.value, &["launcher", "binding", "marker", "cache"])
+            && game_same_site(&actual.key, (&actual.value, old)).unwrap_or(false))
+}
+
+fn game_same_site(key: &str, values: (&Value, &Value)) -> io::Result<bool> {
+    super::roots().and_then(|(data, _)| game::same_site_after_renumbering(&data, key, values))
 }
 
 fn same_except(first: &Value, second: &Value, except: &[&str]) -> bool {

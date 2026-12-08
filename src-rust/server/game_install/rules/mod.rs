@@ -75,6 +75,19 @@ impl Applied {
         self.saved.check(game, true)
     }
 
+    pub(super) fn covers(&self, path: &str) -> bool {
+        self.saved.files.contains_key(path)
+            || self.saved.files.keys().any(|rule| {
+                rule.eq_ignore_ascii_case(path)
+                    || !(rule.is_ascii() && path.is_ascii()) && manifest::component_key(rule) == manifest::component_key(path)
+            })
+    }
+
+    pub(super) fn repair_stamp(&self) -> io::Result<String> {
+        use sha2::{Digest, Sha256};
+        Ok(crate::checksum::hex(Sha256::digest(serde_json::to_vec(&self.saved)?)))
+    }
+
     // 回执持久化在任务根，资源更新不会替换玩家已经接受的启动设置。
     fn launch(self, game: &File) -> io::Result<(Option<String>, bool)> {
         self.ready()?;

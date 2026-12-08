@@ -24,7 +24,7 @@ pub(super) struct Cache {
 
 // 轮询不解析完整计划，只读取常量大小的最新头。
 const SUMMARY: &str = "SELECT token,phase,quality,version,download_bytes,added,replaced,error
-    FROM game_directory_updates WHERE game_id=?1 AND job_id=?2 AND current=1";
+    FROM game_directory_updates WHERE game_id=?1 AND job_id=?2 AND current=1 AND repair IS NULL";
 
 pub(super) fn summary(db: &Connection, (game, job): (&str, i64)) -> io::Result<Option<Summary>> {
     db.query_row(SUMMARY, params![game, job], |r| {
@@ -62,7 +62,7 @@ pub(super) fn authorize(db: &Connection, (game, job): (&str, i64), token: &str) 
     change(
         db,
         "UPDATE game_directory_updates SET phase='applying',error=NULL
-        WHERE game_id=?1 AND job_id=?2 AND token=?3 AND current=1 AND phase IN ('ready','interrupted')",
+        WHERE game_id=?1 AND job_id=?2 AND token=?3 AND current=1 AND repair IS NULL AND phase IN ('ready','interrupted')",
         params![game, job, token],
     )
 }
@@ -136,7 +136,7 @@ pub(super) fn page(db: &Connection, summary: Summary, offset: u32) -> io::Result
     Ok(FilePage { items: page.into_iter().map(Into::into).collect(), total: summary.added + summary.replaced })
 }
 
-fn changes(db: &Connection, token: &str, (offset, limit): (i64, i64)) -> io::Result<Vec<Change>> {
+pub(super) fn changes(db: &Connection, token: &str, (offset, limit): (i64, i64)) -> io::Result<Vec<Change>> {
     let sql = "SELECT change FROM game_directory_update_changes WHERE token=?1 AND ordinal>=?2 ORDER BY ordinal LIMIT ?3";
     let mut rows = db.prepare(sql).map_err(io::Error::other)?;
     let mapped = rows.query_map(params![token, offset, limit], first_column::<String>).map_err(io::Error::other)?;
@@ -155,7 +155,8 @@ pub(in crate::server::game_install::service) fn restore(db: &Connection) -> io::
 
 pub(super) fn retirement(db: &Connection) -> io::Result<Vec<String>> {
     // 先隔离旧授权再尝试回收；显式重检不必覆盖旧传输的日志。
-    let sql = "SELECT token FROM game_directory_updates WHERE payload IS NOT NULL AND (current=0 OR phase='complete')";
+    let sql = "SELECT token FROM game_directory_updates WHERE payload IS NOT NULL
+        AND (current=0 OR phase IN ('complete','failed'))";
     let mut query = db.prepare(sql).map_err(io::Error::other)?;
     let rows = query.query_map([], first_column::<String>).map_err(io::Error::other)?;
     rows.collect::<rusqlite::Result<Vec<_>>>().map_err(io::Error::other)
@@ -176,10 +177,10 @@ pub(super) fn prune(db: &Connection) -> io::Result<()> {
 }
 
 pub(super) fn retired(db: &Connection, token: &str) -> io::Result<()> {
-    change(db, "UPDATE game_directory_updates SET payload=NULL WHERE token=?1 AND (current=0 OR phase='complete')", [token])
+    change(db, "UPDATE game_directory_updates SET payload=NULL WHERE token=?1 AND (current=0 OR phase IN ('complete','failed'))", [token])
 }
 
-fn change(db: &Connection, sql: &str, params: impl rusqlite::Params) -> io::Result<()> {
+pub(super) fn change(db: &Connection, sql: &str, params: impl rusqlite::Params) -> io::Result<()> {
     // 条件更新不能静默命中过期操作；没有恰好一行就退回给最初的调用者。
     let changed = db.execute(sql, params).map_err(io::Error::other)?;
     if changed != 1 {

@@ -21,6 +21,7 @@ export const firstWindowScenarios = new Map([
   ['--safe-repair', async (page, context) => (await import('./metadata-safe-repair.mjs')).proveSafeRepair(page, context)],
   ['--sources-isolation', async (page, context) => (await import('./metadata-sources-isolation.mjs')).proveSourcesIsolation(page, context)],
   ['--browser-sources', async (page, context) => (await import('./metadata-browser-sources.mjs')).proveBrowserSources(page, context)],
+  ['--browser-source-check', async (page, context) => (await import('./metadata-browser-source-check.mjs')).proveBrowserSourceCheck(page, context)],
   ['--truncated-config', proveTruncatedConfig],
   // 下列业务库检查须接管同一个首窗，在注入故障前完成各自的原生关闭握手。
   ['--newer-database', proveNewerDatabase],

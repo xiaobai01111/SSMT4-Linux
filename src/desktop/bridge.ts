@@ -26,6 +26,8 @@ export type GamePathReply = { status: 'selected', path: string } | { status: 'ca
 export type GamePrefixAction = 'open-prefix' | 'backup-prefix' | 'rebuild-prefix'
 type GameProfileReply<T> = { value: T } | IpcFailure
 export type GameSession = { phase: 'idle' } | { phase: 'starting' | 'running' | 'stopping' | 'finishing', token: string }
+type GameLaunchReply = { value: { completed: true, captureWarnings?: GameCaptureWarning[] } }
+  | (IpcFailure & { captureWarnings?: GameCaptureWarning[] })
 
 // 预览解析草稿，启动与前缀操作仅使用存储快照，不接受临时启动命令。
 interface GameProfilesBridge {
@@ -34,8 +36,8 @@ interface GameProfilesBridge {
   preview: (id: string, json: string) => Promise<GameProfileReply<{ command: string }>>
   migotoCheck: (id: string, json: string) => Promise<GameProfileReply<MigotoCheckResult>>
   paths: (id: string, json: string) => Promise<GameProfileReply<{ executable: string, cwd: string }>>
-  launch: (id: string) => Promise<{ value: { completed: true, captureWarnings?: GameCaptureWarning[] } } |
-    (IpcFailure & { captureWarnings?: GameCaptureWarning[] })>
+  launch: (id: string) => Promise<GameLaunchReply>
+  launchPublisher: (id: string, jobId: string) => Promise<GameLaunchReply>
   session: (id: string) => Promise<GameProfileReply<GameSession>>
   stop: (id: string, token: string) => Promise<GameProfileReply<{ completed: true }>>
   prefix: (action: GamePrefixAction, id: string, path: string) => Promise<GameProfileReply<{ path: string }>>
@@ -43,21 +45,22 @@ interface GameProfilesBridge {
 
 export type ResourceAction = 'read' | 'edit' | 'check' | 'apply' | 'restore'
 export type ResourceProgress = { total: number } | { current: string } | { finished: string, version: string | null }
-export type VersionAction = 'read' | 'edit' | 'check' | 'open'
+export type VersionAction = 'read' | 'edit' | 'check' | 'check-preview' | 'open'
 // 首页配置只保存资源 ID。图像、名称始终取自当前登记的游戏。
 export interface HomeGames { ids: string[], selected: string | null }
 export interface GameResource { id: string, name: string, revision: string, iconPath: string, backgroundPath: string, hasBackground: boolean }
-// 已确认空列表不是读取故障；预发布保留原始标签，但不授权打开发布页。
+// 只有检测到可用更新才授权打开已配置的发布页；仅发现标签不构成更新。
 type ProgramRelease =
-  | { status: 'update' | 'current' | 'local_newer' | 'unknown' | 'prerelease_only', tag: string, error?: never }
-  | { status: 'unavailable', tag?: never, error?: never }
-  | { status?: never, tag?: never, error: string }
+  | { status: 'update' | 'current' | 'local_newer' | 'unknown' | 'prerelease_only', tag: string, prerelease?: true, error?: never }
+  | { status: 'unavailable' | 'preview_unsupported', tag?: never, prerelease?: never, error?: never }
+  | { status?: never, tag?: never, prerelease?: never, error: string }
 
 export interface ProgramVersions {
   local: string
   build: string
   configuration: string
   worktree?: true
+  includePrereleases?: true
   sources: { name: string, release?: ProgramRelease }[]
 }
 export interface ResourceCheck extends IpcFailureDetails {
@@ -156,6 +159,10 @@ interface DownloadsBridge extends Record<DownloadControl | 'get', (jobId: string
   checkGameDirectoryUpdate: (gameId: string, jobId: string, quality: string) => Promise<ProtonReply<{ ok: true }>>
   applyGameDirectoryUpdate: (gameId: string, jobId: string, token: string) => Promise<ProtonReply<{ ok: true }>>
   gameDirectoryUpdateFiles: (gameId: string, jobId: string, token: string, offset: number) => Promise<ProtonReply<GameDirectoryUpdatePage>>
+  repairPreview: (gameId: string, jobId: string) => Promise<ProtonReply<{ ok: true }>>
+  repairApply: (gameId: string, jobId: string, token: string) => Promise<ProtonReply<{ ok: true }>>
+  repairCancel: (gameId: string, jobId: string, token: string) => Promise<ProtonReply<{ ok: true }>>
+  repairFiles: (gameId: string, jobId: string, token: string, offset: number) => Promise<ProtonReply<GameDirectoryUpdatePage>>
   enqueueGame: (gameId: string, channel: string, quality: string) => Promise<ProtonReply<GameDownloadJob>>
   enqueueLauncherInstaller: (gameId: string, jobId: string) => Promise<ProtonReply<LauncherInstallerDownloadJob>>
   previewRules: (gameId: string, jobId: string) => Promise<ProtonReply<GameRulesPreview>>
@@ -170,6 +177,8 @@ interface DownloadsBridge extends Record<DownloadControl | 'get', (jobId: string
   clearHistory: () => Promise<ProtonReply<null>>
 }
 export type ProtonReply<T> = { value: T } | IpcFailure | null
+
+export type GameVerificationReceipt = GameMaintenance & { runId: string }
 
 export async function replyValue<T>(reply: Promise<ProtonReply<T>>, unavailable: string) {
   // null 是拒绝该 IPC 调用的回执，和成功卸载时的 { value: null } 不同。
@@ -274,6 +283,10 @@ declare global {
       downloadConfig: {
         read: () => Promise<DownloadLimits | IpcFailure | null>
         save: (limits: DownloadLimits) => Promise<DownloadLimits | IpcFailure | null>
+      }
+      gameVerification?: {
+        start: (gameId: string, jobId: string) => Promise<ProtonReply<GameVerificationReceipt>>
+        status: (gameId: string, jobId: string, runId: string) => Promise<ProtonReply<GameVerificationReceipt>>
       }
       downloads: DownloadsBridge
       cache?: CacheBridge

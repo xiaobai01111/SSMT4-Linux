@@ -6,6 +6,7 @@ mod comparison;
 pub(super) mod configuration;
 mod diagnostic_report;
 mod fixed;
+mod game_archive;
 mod game_files;
 pub(super) mod history;
 pub(super) mod installs;
@@ -78,6 +79,8 @@ pub(crate) struct Snapshot {
     /// 业务写者暂持锁。只有已确认存在其他会话的只读检查才将这一域推迟。
     pub contended: std::collections::BTreeSet<(String, String)>,
     pub items: Vec<Item>,
+    /// 通过原版证据和任务冲突检查的活动安装，可用来核对同一可信恢复副本。
+    pub game_archive_ready: std::collections::BTreeSet<String>,
     pub issues: Vec<(String, String, String)>,
     /// 同一作用域通过验证的 .bak 只作为额外候选，不改变活动项的结果。
     pub backups: Vec<Item>,

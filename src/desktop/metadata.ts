@@ -24,6 +24,7 @@ export interface MetadataItem {
   generation: number
   actions: MetadataAction[]
   reason?: string | null
+  repairableGameEvidence?: true
   source?: 'trusted' | 'backup' | 'previous' | 'fullBackup'
   needsConfiguration?: string[]
   receiptGroup?: string
@@ -104,6 +105,9 @@ export type MetadataSafeRepairResult =
   | { outcome: 'repaired' | 'noChange', reportRebuilt: boolean, headResults: number, unverifiedHeadResults: number, report: MetadataStatus }
   | { outcome: 'unavailable', report: MetadataStatus }
   | { outcome: 'pending' | 'protected' }
+export type MetadataBrowserOfflineResult =
+  | { outcome: 'checked' | 'partial', report: MetadataStatus }
+  | { outcome: 'busy' | 'unavailable' }
 
 export type PortableSettingsReply =
   | { status: 'cancelled' | 'failed' | 'stale' | 'queued' }
@@ -115,8 +119,11 @@ export type PortableSettingsReply =
 export interface MetadataBridge {
   status: () => Promise<ProtonReply<MetadataStatus>>
   check: (id?: string) => Promise<ProtonReply<MetadataStatus>>
+  checkBrowserOffline: () => Promise<ProtonReply<MetadataBrowserOfflineResult>>
+  checkBrowserSource?: (digest: string, reportId: string) => Promise<ProtonReply<MetadataBrowserOfflineResult>>
   cancelCheck: (id: string) => Promise<ProtonReply<{ requested: boolean }>>
   safeRepair: () => Promise<ProtonReply<MetadataSafeRepairResult>>
+  repairGameEvidence: (key: string, reportId: string) => Promise<ProtonReply<MetadataStatus>>
   plan: (selection: MetadataSelection) => Promise<ProtonReply<MetadataStatus>>
   rebuild: (selection: MetadataRebuildSelection) => Promise<ProtonReply<MetadataStatus>>
   rebuildBrowserProfile: (selection: MetadataRebuildSelection) => Promise<ProtonReply<MetadataStatus>>

@@ -4,12 +4,12 @@
 use super::{CACHE, invalid, storage};
 use crate::server::{
     database::first_column,
-    download::object_identity,
     game_install::{
         deploy,
         manifest::{self, Plan},
         registry::{self, Installed},
-        uninstall, verification,
+        uninstall::{self, RecoverySite, Volume, evidence, evidence_error, is_evidence_error},
+        verification,
     },
     metadata::{self, Item, Snapshot},
     task_cache,
@@ -26,11 +26,15 @@ use std::{
 
 mod restore;
 mod witness;
-pub(crate) use restore::{preflight, preflight_write, publish, restore, resumable};
+pub(crate) use restore::{preflight, preflight_write, publish, restore, resumable, same_site_after_renumbering};
 
 pub(crate) const KIND: &str = "installed-game";
 const PLAN: &str = "plan.json";
 const INDEX: &str = "integrity.jsonl";
+const CACHE_DIRECTORY: &str = "dataRecovery.reason.gameCacheDirectory";
+const CATALOG_DIGEST: &str = "dataRecovery.reason.gameCatalogDigest";
+const ORIGINAL_STAGING: &str = "dataRecovery.reason.gameOriginalStaging";
+const ORIGINAL_REGISTRATION: &str = "dataRecovery.reason.gameOriginalRegistration";
 
 // 恢复 v1 载荷引用内容寻址对象；路径只能由当前游戏布局导出。
 #[derive(Deserialize, Serialize)]
@@ -74,11 +78,11 @@ impl Record {
 
 fn cache_parent(root: &File) -> io::Result<File> {
     // 使用同一描述符检测目录权限和随后打开的叶子；不跟随同名链接。
-    let cache = task_cache::local_child(root, CACHE.as_ref())
-        .map_err(|error| io::Error::new(error.kind(), "外置校验原件的父目录不可用，未重新登记"))?;
-    let stat = cache.metadata()?;
+    let wrap = evidence_error(CACHE_DIRECTORY);
+    let cache = task_cache::local_child(root, CACHE.as_ref()).map_err(&wrap)?;
+    let stat = cache.metadata().map_err(wrap)?;
     if stat.uid() != rustix::process::geteuid().as_raw() || stat.mode() & 0o022 != 0 {
-        return Err(invalid("外置校验原件的父目录不是私有目录，未重新登记"));
+        return Err(evidence(CACHE_DIRECTORY));
     }
     Ok(cache)
 }
@@ -167,6 +171,18 @@ fn removal(db: &Connection, id: i64) -> io::Result<bool> {
 struct Captured {
     value: Value,
     files: Vec<(String, File)>,
+    row: Installed,
+}
+
+impl Captured {
+    fn stash(self, snapshot: &mut Snapshot, key: String, archive_ready: bool) {
+        // 能读到原件不等于可独立归档；另验未结任务后才标记归档能力。
+        if archive_ready {
+            snapshot.game_archive_ready.insert(key.clone());
+        }
+        snapshot.blobs.extend(self.files);
+        snapshot.items.push(Item { kind: KIND.into(), key, value: self.value });
+    }
 }
 
 // 这里只借用同一发布事务或只读快照；档案存储不会反取游戏锁。
@@ -184,7 +200,61 @@ fn observe(source: &Source<'_>, row: Installed, known_plan: Option<&Plan>) -> io
         check_original(&mut file, (leaf, &blob.digest), (&record.receipt, known_plan))?;
         files.push((blob.digest.clone(), file));
     }
-    Ok(Captured { value: serde_json::to_value(record)?, files })
+    Ok(Captured { value: serde_json::to_value(&record)?, files, row: record.receipt })
+}
+
+struct Registration {
+    launcher: Option<String>,
+    receipt_entry_only: bool,
+    integrity: Option<String>,
+    external_plan: bool,
+    external_index: bool,
+    cache_id: Option<[u8; 16]>,
+}
+
+impl Registration {
+    fn cache(&self, root: &File, (volume, relocated): (&Volume<'_>, bool)) -> io::Result<Option<File>> {
+        // 内联原件仅由数据库提供，不能因为存在同名目录就切换到外置来源。
+        if !self.external_plan && !self.external_index {
+            return Ok(None);
+        }
+        let cache = cache_parent(root)?;
+        // 只有已核实的搬迁副本才不沿用原卷的缓存身份。
+        if relocated {
+            return Ok(Some(cache));
+        }
+        let id = self.cache_id.ok_or_else(|| evidence(CACHE_DIRECTORY))?;
+        if !volume.matches_packed(&cache, id)? {
+            return Err(evidence(CACHE_DIRECTORY));
+        }
+        Ok(Some(cache))
+    }
+}
+
+fn registration(db: &Connection, job: i64) -> io::Result<Registration> {
+    type Evidence = (Option<String>, bool, Option<String>, Option<String>, bool, bool, bool, Option<[u8; 16]>);
+    // 摘要在两个表分别登记。比较发生在 SQL 快照内，不接受只修改其中一表。
+    let fields: Option<Evidence> = db
+        .query_row(
+            "SELECT i.required_launcher,i.prefix_launcher IS 'null',i.integrity_sha256,m.stage_name,
+            m.plan_path IS NOT NULL,m.integrity_path IS NOT NULL,
+            m.plan_sha256=i.plan_sha256 AND m.integrity_sha256 IS i.integrity_sha256,m.cache_id
+         FROM game_installations i JOIN game_installed_metadata m USING(job_id) WHERE i.job_id=?1",
+            [job],
+            |r| r.try_into(),
+        )
+        .optional()
+        .map_err(io::Error::other)?;
+    let (launcher, receipt_entry_only, integrity, stage, external_plan, external_index, matches, cache_id) =
+        fields.ok_or_else(|| evidence(ORIGINAL_REGISTRATION))?;
+    if !matches {
+        return Err(evidence(CATALOG_DIGEST));
+    }
+    if stage.is_some() {
+        return Err(evidence(ORIGINAL_STAGING));
+    }
+    launcher.as_deref().map(manifest::validate_path).transpose()?;
+    Ok(Registration { launcher, receipt_entry_only, integrity, external_plan, external_index, cache_id })
 }
 
 fn record(source: &Source<'_>, row: Installed) -> io::Result<(Record, Option<File>)> {
@@ -192,52 +262,26 @@ fn record(source: &Source<'_>, row: Installed) -> io::Result<(Record, Option<Fil
     if !completion(source.db, &row)? {
         return Err(invalid("游戏没有已结发布证据，未重新登记"));
     }
-    let (root, binding, marker) = uninstall::recovery_binding(source.data, &row)?;
-    type Evidence =
-        (Option<String>, bool, Option<[u8; 64]>, Option<[u8; 64]>, Option<String>, Option<String>, bool, bool, bool, Option<[u8; 16]>);
-    // 摘要在两个表分别登记。比较发生在 SQL 快照内，不接受只修改其中一表。
-    let fields: Option<Evidence> = source
-        .db
-        .query_row(
-            "SELECT i.required_launcher,i.prefix_launcher IS 'null',i.body_id,i.migrated_body_id,i.integrity_sha256,m.stage_name,
-            m.plan_path IS NOT NULL,m.integrity_path IS NOT NULL,
-            m.plan_sha256=i.plan_sha256 AND m.integrity_sha256 IS i.integrity_sha256,m.cache_id
-         FROM game_installations i JOIN game_installed_metadata m USING(job_id) WHERE i.job_id=?1",
-            [row.job_id],
-            |r| r.try_into(),
-        )
-        .optional()
-        .map_err(io::Error::other)?;
-    let (launcher, receipt_entry_only, primary, copy, integrity, stage, external_plan, external_index, matches, cache_id) =
-        fields.ok_or_else(|| invalid("没有已登记的原计划，未重新登记"))?;
-    if !matches || stage.is_some() || ![primary, copy].contains(&Some(binding)) {
-        return Err(invalid("安装代次、原件摘要或发布状态不符，未重新登记"));
-    }
-    launcher.as_deref().map(manifest::validate_path).transpose()?;
-    let cache = (external_plan || external_index).then(|| bound_cache(&root, cache_id, copy.is_some())).transpose()?;
+    let registration = registration(source.db, row.job_id)?;
+    let site = RecoverySite::open(source.data, &row)?;
+    let (volume, binding, relocated) = site.registered((source.data, source.db))?;
+    let marker = site.marker()?;
+    let cache = registration.cache(site.root(), (&volume, relocated))?;
+    // 载荷只记录固定描述符读出的身份；恢复时从当前有效布局重新计算路径。
     let record = Record {
         format_version: 1,
         plan: Blob { digest: row.plan_sha256.clone() },
         receipt: row,
-        launcher,
-        receipt_entry_only,
+        launcher: registration.launcher,
+        receipt_entry_only: registration.receipt_entry_only,
         binding: binding.to_vec(),
         marker,
-        integrity: integrity.map(|digest| Blob { digest }),
-        external_plan,
-        external_index,
-        cache: cache.as_ref().map(metadata::installs::disk_identity).transpose()?,
+        integrity: registration.integrity.map(|digest| Blob { digest }),
+        external_plan: registration.external_plan,
+        external_index: registration.external_index,
+        cache: cache.as_ref().map(|cache| metadata::installs::disk_identity(cache).map_err(evidence_error(CACHE_DIRECTORY))).transpose()?,
     };
     Ok((record, cache))
-}
-
-// 经核验的跨卷搬迁会同时更换本体与缓存父目录的物理身份。
-fn bound_cache(root: &File, recorded: Option<[u8; 16]>, relocated: bool) -> io::Result<File> {
-    let cache = cache_parent(root)?;
-    if !relocated && Some(object_identity(&cache)?) != recorded {
-        return Err(invalid("外置校验原件的父目录身份已变化，未重新登记"));
-    }
-    Ok(cache)
 }
 
 // 读取器会消费部分或整份原件；交给恢复库之前总是回到文件头。
@@ -271,14 +315,21 @@ pub(crate) fn capture(data: &Path, db: &Connection, snapshot: &mut Snapshot) -> 
     Ok(())
 }
 
+pub(crate) fn capture_archive((data, db): (&Path, &Connection), (game, job): (&str, i64), snapshot: &mut Snapshot) -> io::Result<()> {
+    let found = Source { data, db }.installed(game, job)?.ok_or_else(|| invalid("游戏有未结卸载，不能归档"))?;
+    restore::guard_tasks(db, &found.row)?;
+    found.stash(snapshot, key(game, job), true);
+    Ok(())
+}
+
 impl Source<'_> {
     fn capture(&self, (game, job): (String, i64), snapshot: &mut Snapshot) {
         let key = key(&game, job);
         let result = self.installed(&game, job);
         match result {
             Ok(Some(found)) => {
-                snapshot.blobs.extend(found.files);
-                snapshot.items.push(Item { kind: KIND.into(), key, value: found.value });
+                let archive_ready = restore::guard_tasks(self.db, &found.row).is_ok();
+                found.stash(snapshot, key, archive_ready);
             }
             Ok(None) => {
                 snapshot.deferred.insert((KIND.into(), key.clone()));
@@ -290,6 +341,9 @@ impl Source<'_> {
 
     fn installed(&self, game: &str, job: i64) -> io::Result<Option<Captured>> {
         let row = registry::lookup(self.db, game)?.ok_or_else(|| invalid("游戏登记不一致"))?;
+        if row.job_id != job {
+            return Err(invalid("游戏登记任务已变化"));
+        }
         // 只有经物理身份验证的未结卸载是可延期状态，其他变化继续报告。
         if removal(self.db, job)? && uninstall::pending_recovery(self.data, self.db, &row)? {
             return Ok(None);
@@ -305,11 +359,14 @@ impl Source<'_> {
         }
         if let Ok(raw) = witness::capture(self, game) {
             // 只能读到指纹时也记录现场，供后续确认检查原件是否变化。
+            // 连续两轮检查可比较这个指纹，不需要把未信任的对象存进恢复库。
             snapshot.witnesses.insert((KIND.into(), key.clone()), raw);
         }
         // 见证不是恢复载荷；即使能固定现场，证据仍不足以重新登记。
         // 见证不可读取时保留原始失败原因，不把报错降级为删除。
-        snapshot.issues.push((KIND.into(), key, format!("游戏证据未核验，未重新登记：{error}")));
+        let reason =
+            if is_evidence_error(&error) { error.to_string() } else { format!("游戏证据未核验，未重新登记：{error}") };
+        snapshot.issues.push((KIND.into(), key, reason));
     }
 }
 

@@ -77,16 +77,20 @@ test('未核验的组件可重新校验并前往管理设置，不提供还原�
   expect(metadata.plan).not.toHaveBeenCalled()
 })
 
-// 没有资源后台重查，普通启动遗留的通知也须随真实正常回执关闭。
-test('异常处理页不遮住校验按钮；离开后仍提醒，正常回执后才清除', async () => {
+// 启动异常仅提示一次；点击入口或查看异常处理页后，即使异常仍在也不再反复弹出。
+test('启动异常通知支持打开异常处理，进入并离开处理页后不再反复提醒', async () => {
   const metadata = recoveryHost(blocked)
-  metadata.check.mockResolvedValueOnce({ value: blocked }).mockResolvedValueOnce({ value: healthy })
+  metadata.check.mockResolvedValueOnce({ value: blocked })
   const { root, router } = await mountSurface(App, {
     path: '/about',
     globals: { ssmt4Desktop: { metadata, recovery: true, startupIssue: true } },
   })
   await vi.waitFor(() => expect(notice('部分数据需要处理')).toBeDefined())
-  await router.push('/settings?section=data-recovery')
+  const card = notice('部分数据需要处理')!
+  // 通知保留关闭按钮和快捷入口，不再强制常驻锁死。
+  expect(card.querySelector('.el-notification__closeBtn')).not.toBeNull()
+  card.querySelector<HTMLButtonElement>('#data-recovery-startup + button')!.click()
+  await vi.waitFor(() => expect(router.currentRoute.value.query.section).toBe('data-recovery'))
   await vi.waitFor(() => expect(notice('部分数据需要处理')).toBeUndefined())
   await vi.waitFor(() => expect(control(root, 'check').disabled).toBe(false))
   control(root, 'check').click()
@@ -94,12 +98,42 @@ test('异常处理页不遮住校验按钮；离开后仍提醒，正常回执�
     expect(metadata.check).toHaveBeenCalledTimes(1)
     expect(control(root, 'check').disabled).toBe(false)
   })
+  // 离开处理页后，同一启动异常不再重新常驻弹出。
   await router.push('/about')
+  await nextTick()
+  expect(notice('部分数据需要处理')).toBeUndefined()
+})
+
+// 手动关闭后通知彻底收起，不因旧重挂机制原地复活，也不再重复提醒。
+test('启动异常通知支持手动点击关闭，关闭后不复活也不再弹出', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const metadata = recoveryHost(blocked)
+  const { router } = await mountSurface(App, {
+    path: '/about',
+    globals: { ssmt4Desktop: { metadata, recovery: true, startupIssue: true } },
+  })
   await vi.waitFor(() => expect(notice('部分数据需要处理')).toBeDefined())
-  await router.push('/settings?section=data-recovery')
-  await vi.waitFor(() => expect(control(root, 'check').disabled).toBe(false))
-  control(root, 'check').click()
-  await vi.waitFor(() => expect(root.textContent).toContain('本次报告没有条目。'))
-  await router.push('/about')
+  notice('部分数据需要处理')!.querySelector<HTMLElement>('.el-notification__closeBtn')!.click()
   await vi.waitFor(() => expect(notice('部分数据需要处理')).toBeUndefined())
+  // 推进定时器确认不会触发旧的 remount 复活逻辑。
+  await vi.advanceTimersByTimeAsync(200)
+  await router.push('/settings?section=appearance')
+  await nextTick()
+  expect(notice('部分数据需要处理')).toBeUndefined()
+})
+
+// 未手动关闭时沿用 4.5 秒倒计时自动收起，后续切页也不再重复弹出。
+test('启动异常通知倒计时结束后自动关闭，后续切页不再重复弹出', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const metadata = recoveryHost(blocked)
+  const { router } = await mountSurface(App, {
+    path: '/about',
+    globals: { ssmt4Desktop: { metadata, recovery: true, startupIssue: true } },
+  })
+  await vi.waitFor(() => expect(notice('部分数据需要处理')).toBeDefined())
+  await vi.advanceTimersByTimeAsync(4600)
+  await vi.waitFor(() => expect(notice('部分数据需要处理')).toBeUndefined())
+  await router.push('/settings?section=appearance')
+  await nextTick()
+  expect(notice('部分数据需要处理')).toBeUndefined()
 })
