@@ -17,6 +17,8 @@ const ENTRY: &str = "Client/Bin/Game.exe";
 fn isolated(name: &str, run: fn(&Path) -> Test) -> Test {
     const ENV: &str = "SSMT4_TEST_GAME_IMPORT_HOME";
     if let Some(home) = env::var_os(ENV) {
+        // 先签发临时 HOME 的活动根，再创建测试资产或打开任务缓存。
+        drop(crate::server::filesystem::locations::writer_session()?);
         return run(Path::new(&home));
     }
     let home = tempfile::tempdir()?;
@@ -77,6 +79,11 @@ fn assert_file_contents(path: &Path, wanted: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn assert_issue(result: io::Result<impl std::fmt::Debug>, code: &str) {
+    let error = result.expect_err("不应授予操作权限");
+    assert_eq!(crate::UiIssue::from_io(&error).map(|issue| issue.code), Some(code), "{error}");
+}
+
 // 临时目录始终仍在同一卷上，模拟路径失联而不改变目录身份。
 fn move_fixture(from: &Path, to: &Path) -> io::Result<()> {
     let result = fs::rename(from, to);
@@ -117,7 +124,7 @@ fn same_root_entry_correction_preserves_task_and_workspace() -> Test {
         // 另一游戏不能认领已绑定根下的子树；根检查使用路径分量而非字符串前缀。
         assert_overlap_refused(&mut f, &root);
         // 在仍能读取旧入口时纠正误选；不存在的新入口不得覆盖登记。
-        assert!(f.bind(&root, "Replacement.exe", None).is_err());
+        assert_issue(f.bind(&root, "Replacement.exe", None), "GAME_IMPORT_MISSING_ENTRY");
         assert_eq!(f.binding()?.launch_target()?["entry"], ENTRY);
         // 验证既有用户 Prefix 内容没有被新建工作区覆盖。
         let prefix_data = before.prefix.join("user.reg");
@@ -133,6 +140,32 @@ fn same_root_entry_correction_preserves_task_and_workspace() -> Test {
         assert_eq!(f.binding()?.status()?.state, ImportState::MissingEntry);
         f.bind(&root, ENTRY, None)?;
         assert_eq!(f.binding()?.launch_target()?["taskId"], before.job_id);
+        Ok(())
+    })
+}
+
+#[test]
+fn unsafe_entry_never_grants_correction_or_update_authority() -> Test {
+    isolated("unsafe_entry_never_grants_correction_or_update_authority", |home| {
+        let root = external_game(home)?;
+        let mut f = Fixture::new()?;
+        f.bind(&root, ENTRY, None)?;
+        let binding = f.binding()?;
+        let entry = root.join(ENTRY);
+        move_fixture(&entry, &root.join("Valid.exe"))?;
+        // 冻结目标可以补写已证实不存在的文件，但不能把不安全的现有条目当空位。
+        assert_eq!(binding.status()?.state, ImportState::MissingEntry);
+        binding.update_root()?;
+        symlink(root.join("Valid.exe"), &entry)?;
+        assert_eq!(binding.status()?.state, ImportState::Unknown);
+        let unknown = "GAME_IMPORT_STATUS_UNKNOWN";
+        assert_issue(binding.launch_target(), unknown);
+        assert_issue(binding.update_root(), unknown);
+        assert_issue(f.bind(&root, "Valid.exe", None), unknown);
+        assert_eq!(f.binding()?, binding);
+        fs::remove_file(&entry)?;
+        fs::create_dir(&entry)?;
+        assert_eq!(binding.status()?.state, ImportState::Unknown);
         Ok(())
     })
 }
@@ -154,7 +187,7 @@ fn replaced_paths_never_gain_launch_or_cleanup_authority() -> Test {
         let replacement = external_game(home)?;
         // 替代目录有同样的文件名和内容，但不是已登记的游戏根。
         assert_eq!(binding.status()?.state, ImportState::Changed);
-        assert!(binding.launch_target().is_err());
+        assert_issue(binding.launch_target(), "GAME_IMPORT_CHANGED");
         assert!(f.bind(&replacement, ENTRY, None).is_err());
         let kept_prefix = status.prefix.with_extension("kept");
         move_fixture(&status.prefix, &kept_prefix)?;
@@ -250,14 +283,14 @@ fn publisher_body_requires_live_same_task_association() -> Test {
 
         let moved = root.with_file_name("离线正文");
         move_fixture(&root, &moved)?;
-        assert!(body(&f).is_err());
+        assert_issue(body(&f), "GAME_IMPORT_OFFLINE");
         // 即使新盘同路径下有可读的同名入口，也不能替代原绑定。
         let replacement = external_game(home)?;
-        assert!(body(&f).is_err());
+        assert_issue(body(&f), "GAME_IMPORT_CHANGED");
         fs::remove_dir_all(replacement)?;
         move_fixture(&moved, &root)?;
         fs::remove_file(&entry)?;
-        assert!(body(&f).is_err());
+        assert_issue(body(&f), "GAME_IMPORT_MISSING_ENTRY");
         write_fixture(&entry, b"payload")?;
         f.db.execute("DELETE FROM game_installations WHERE game_id=?1", [GAME])?;
         assert!(body(&f).is_err());
@@ -288,9 +321,8 @@ fn managed_c_relative_body_never_reads_old_workspace_after_relocation() -> Test 
         fs::create_dir_all(&expected)?;
         // 即使原卷仍在，同路径形状的副本没有原目录的身份。
         assert_eq!(binding.root_at(&moved).as_ref(), expected.as_path());
-        assert_eq!(binding.inspect(&moved, &expected)?, (ImportState::Changed, None));
+        assert_eq!(binding.inspect(&moved, &expected), (ImportState::Changed, None));
         assert!(body.is_dir());
         Ok(())
     })
 }
-

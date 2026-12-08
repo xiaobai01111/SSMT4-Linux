@@ -10,7 +10,8 @@ run() { env -i HOME="$home" PATH="$PATH" "$launcher" "$@"; }
 help=$(run --help)
 [[ $help == *'SSMT4-Linux --help'* ]]
 actual=$(run --version)
-[ "$actual" = "$version" ]
+hash=${actual#"$version"-}
+[[ $actual == "$version-$hash" && $hash =~ ^[0-9a-f]{7}$ ]] || { echo "构建号与发行版本不符：$actual" >&2; exit 1; }
 if [ -n "$(find . -mindepth 1 -print -quit)" ]; then
     echo '帮助或版本查询写入了 HOME。' >&2
     exit 1

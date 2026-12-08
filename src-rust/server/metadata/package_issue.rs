@@ -3,6 +3,14 @@ use super::{Snapshot, fixed::Store, objects, sql};
 use std::{collections::BTreeMap, io};
 const KIND: &str = "local-game-package";
 
+// 未带交付单的自定义包有效；只有同一稳定键的可信版本证明交付单后来丢失。
+pub(super) fn descriptor_missing(kind: &str, current: Option<&serde_json::Value>, old: Option<&serde_json::Value>) -> Option<&'static str> {
+    (kind == KIND
+        && current.is_some_and(|value| value["descriptor"].is_null())
+        && old.is_some_and(|value| value["descriptorSha256"].is_string()))
+    .then_some("游戏包缺少交付描述符 manifests/package.json")
+}
+
 fn trusted_folders(store: &Store) -> io::Result<BTreeMap<String, Option<String>>> {
     // None 表示多个可信游戏共用一个目录名，不能据此推断归属。
     let mut stmt = store.db.prepare("SELECT key,current FROM heads WHERE kind=? AND current IS NOT NULL").map_err(sql)?;
@@ -15,7 +23,8 @@ fn trusted_folders(store: &Store) -> io::Result<BTreeMap<String, Option<String>>
     let mut folders = BTreeMap::new();
     for row in rows {
         let (key, digest) = row.map_err(sql)?;
-        let item = objects::value(&store.objects, &digest)?;
+        // 缺少任一包的旧声明就无法证明目录名唯一。保留别名，损坏原因由该包自己的行报告。
+        let Ok(item) = objects::document(store, &digest) else { return Ok(BTreeMap::new()) };
         let Some(folder) = item["folder"].as_str() else {
             continue;
         };

@@ -21,11 +21,17 @@ fn report_for_profile(snapshot: Snapshot, trusted: Option<String>) -> io::Result
         actions: vec!["restore"],
         reason: None,
         source: "trusted",
+        receipt_group: None,
+        receipt_database: None,
+        receipt_state: None,
         actual,
         trusted,
         witness: None,
+        latest_fault: None,
+        // 本例制造的是现场并发变更，而不是可信备份文件损坏。
+        damaged: false,
     };
-    Ok(Report { id: String::new(), rows: vec![row], snapshot, rebuild: None })
+    Ok(Report { id: String::new(), rows: vec![row], snapshot, rebuild: None, browser_profile_rebuild: None })
 }
 
 fn update_profile(db: &Connection, name: &str) -> io::Result<()> {
@@ -37,9 +43,10 @@ fn update_profile(db: &Connection, name: &str) -> io::Result<()> {
 }
 
 #[test]
-fn database_writer_rejects_a_third_value_but_allows_resume_at_the_target() -> io::Result<()> {
+fn database_writer_recognizes_its_commit_but_rejects_an_externally_written_target() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();
+    let directory = std::fs::File::open(root)?;
     let path = root.join(DATABASE_FILE);
     // 使用正式迁移初始化，锁内回读也要经过真实结构校验。
     Database::open_at(&path).and_then(Database::shutdown).map_err(io::Error::other)?;
@@ -49,28 +56,32 @@ fn database_writer_rejects_a_third_value_but_allows_resume_at_the_target() -> io
     let value = json!({"formatVersion":1, "profile": {"info": {"name": "目标值"}}});
     let target = receipts::fingerprint(Some(&value))?;
     let mut snapshot = Snapshot::default();
-    business_db::capture(root, root, &mut snapshot)?;
+    business_db::capture((root, root), &directory, &mut snapshot)?;
     let report = report_for_profile(snapshot, target.clone())?;
     // 两端必须真正不同，确保预检会产生要写入的项目。
     let [row] = report.rows.as_slice() else { unreachable!() };
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    let mut before = Source::from(row);
+    before.bind_database(&report.snapshot, row, Some(&token));
     let step = Step {
         id: row.id.clone(),
         item: Item { kind: PROFILE.into(), key: KEY.into(), value },
         accept: false,
-        before: Source::from(row),
+        before,
         target: target.clone(),
         done: false,
     };
     let batch = [step];
-    assert_eq!(selected_database(&batch, &report, (None, false))?.len(), 1);
+    assert_eq!(selected_database(&batch, &report, None)?.len(), 1);
 
     // 外部连接在重验时必须立即争锁失败，不能让第二次读取退回到预检阶段。
     let check = |resume: bool| {
-        business_db::stage((root, root), false, |snapshot| {
+        business_db::stage((root, root, &directory), (false, Some(&token)), |snapshot| {
             let lock = outside.execute_batch("BEGIN IMMEDIATE").expect_err("回读必须持有写锁");
             assert_eq!(lock.sqlite_error_code(), Some(rusqlite::ErrorCode::DatabaseBusy));
             let fresh = report_for_profile(snapshot, target.clone())?;
-            selected_database(&batch, &fresh, (resume.then_some(root), false))
+            let items = selected_database(&batch, &fresh, resume.then_some(root))?;
+            Ok((items, fresh.snapshot))
         })
     };
     let rejected = |resume| {
@@ -85,9 +96,18 @@ fn database_writer_rejects_a_third_value_but_allows_resume_at_the_target() -> io
         outside.query_row("SELECT profile FROM game_launch_profiles WHERE game_id=?1", [KEY], |r| r.get(0)).map_err(sql)?;
     assert_eq!(serde_json::from_str::<serde_json::Value>(&current)?["info"]["name"], "预检后的第三值");
 
-    // 后态只在续作时取代前态的证明，而且不应产生新的业务事务候选。
+    // Exact target equality after someone else's SQLite commit is not this plan's proof.
     update_profile(&outside, "目标值")?;
     rejected(false);
+    rejected(true);
+
+    // Retry from the original pre-state, then recognize both the committed key and the durable proof.
+    update_profile(&outside, "用户确认的值")?;
+    let (stage, _) = check(true)?.expect("原前态允许继续发布");
+    assert!(stage.publish(|_, _| unreachable!("合并不能替换主库"))?.is_none());
     assert!(check(true)?.is_none());
+    // Even if somebody restores the exact original pre-state, do not replay a committed plan.
+    update_profile(&outside, "用户确认的值")?;
+    rejected(true);
     Ok(())
 }

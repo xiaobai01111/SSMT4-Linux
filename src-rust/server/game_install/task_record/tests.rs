@@ -3,12 +3,18 @@
 mod isolation;
 
 use super::*;
-use crate::server::filesystem::Isolation;
+use crate::server::{config::DATABASE_FILE, download::object_identity, filesystem::Isolation};
 use serde_json::{Value, json};
-use std::fs::FileTimes;
+use std::fs::{self, FileTimes};
 
 const JOB: i64 = 7;
 type Test = Result<(), Box<dyn std::error::Error>>;
+
+fn temp_directory() -> io::Result<(tempfile::TempDir, File)> {
+    let temp = tempfile::tempdir()?;
+    let dir = File::open(temp.path())?;
+    Ok((temp, dir))
+}
 
 struct Fixture {
     root: tempfile::TempDir,
@@ -18,8 +24,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Result<Self, Box<dyn std::error::Error>> {
-        let root = tempfile::tempdir()?;
-        let dir = File::open(root.path())?;
+        let (root, dir) = temp_directory()?;
         let db = Connection::open_in_memory()?;
         db.execute_batch(include_str!("../../../databases/baselines/V1__launcher.sql"))?;
         Ok(Self { root, dir, db })
@@ -123,8 +128,7 @@ fn sqlite_is_authoritative_but_other_files_are_preserved() -> Test {
 }
 
 fn assert_replacement_cannot_bind(f: &Fixture) -> Test {
-    let other = tempfile::tempdir()?;
-    let replacement = File::open(other.path())?;
+    let (_other, replacement) = temp_directory()?;
     // 目录即使有同编号和同格式 JSON，也不能取得原任务的写权限。
     assert!(load_from::<Value>(&f.db, JOB, &replacement).is_err());
     assert!(save(&f.db, (JOB, &replacement), &record(&replacement, "queued")?).is_err());
@@ -135,8 +139,7 @@ fn assert_replacement_cannot_bind(f: &Fixture) -> Test {
 fn moved_terminal_cache_is_not_readopted() -> Test {
     let f = Fixture::new()?;
     let value = f.insert("complete")?;
-    let copied = tempfile::tempdir()?;
-    let copied_dir = File::open(copied.path())?;
+    let (copied, copied_dir) = temp_directory()?;
     task_cache::save(&copied_dir, LEGACY.as_ref(), &value)?;
     // 允许移动已结任务，但重启不会向复制件重新授予权限或移除记录。
     // 原目录仍打开，避免复制件因复用已释放的 inode 误过身份检查。
@@ -149,46 +152,47 @@ fn moved_terminal_cache_is_not_readopted() -> Test {
 
 #[test]
 fn hot_open_does_not_create_or_migrate_the_library() -> Test {
-    let temp = tempfile::tempdir()?;
-    let path = temp.path().join("library.sqlite3");
-    assert!(open_at(&path)?.is_none());
+    let (temp, config) = temp_directory()?;
+    let path = temp.path().join(DATABASE_FILE);
+    assert!(open_in(&config)?.is_none());
     assert!(!path.exists());
     // 文件存在但从未建表时，热读也不能写入 SQLite 文件头。
     let empty = File::create(&path)?;
-    assert!(open_at(&path)?.is_none());
+    assert!(open_in(&config)?.is_none());
     assert_eq!(empty.metadata()?.len(), 0);
     let db = Connection::open(&path)?;
     db.pragma_update(None, "user_version", 12)?;
     drop(db);
     let original = fs::read(&path)?;
-    assert!(open_at(&path).is_err());
+    assert!(open_in(&config).is_err());
     assert!(fs::read(&path)? == original);
     Ok(())
 }
 
 #[test]
 fn legacy_completion_requires_intact_shared_tables() -> Test {
-    let temp = tempfile::tempdir()?;
-    let path = temp.path().join("library.sqlite3");
+    let (temp, dir) = temp_directory()?;
+    let path = temp.path().join(DATABASE_FILE);
     // 老 JSON 只提供目录身份；与数据库中的成功回执匹配才可跳过恢复。
-    let dir = File::open(temp.path())?;
     let record = json!({"id":JOB,"game_id":"legacy","folder":"Legacy","phase":"complete",
         "directory":object_identity(&dir)?,"total":9});
     task_cache::save(&dir, LEGACY.as_ref(), &record)?;
     let writer = database::Database::open_at(&path)?;
+    // 自动恢复必须在只读连接看到已提交的成功历史，不能由旧缓存补写回执。
     let conn = writer.read_connection()?;
     let sql = "INSERT INTO install_history(job_id,kind,release_id,display_name,phase,total_bytes)
         VALUES(?1,'game','legacy','Legacy','complete',9)";
     let inserted = conn.execute(sql, [JOB])?;
     assert_eq!(inserted, 1);
 
-    let reader = open_at(&path)?.ok_or_else(invalid)?;
+    let reader = open_in(&dir)?.ok_or_else(invalid)?;
+    let reader = reader.read_connection()?;
     assert!(reader.is_readonly(rusqlite::MAIN_DB)?);
-    assert!(members_retired(&reader, JOB, &dir)?);
+    assert!(members_retired(reader, JOB, &dir)?);
 
     // 已初始化的库缺表时，即使旧日志与成功历史都在，也不能跳过成员恢复。
     conn.execute_batch("DROP TABLE game_retirements")?;
-    assert!(members_retired(&reader, JOB, &dir).is_err());
+    assert!(members_retired(reader, JOB, &dir).is_err());
     assert!(temp.path().join(LEGACY).is_file());
     Ok(())
 }

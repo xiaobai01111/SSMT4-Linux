@@ -77,7 +77,7 @@ function runPreload(argv, reply = () => 'ok', path = '../../preload.cjs') {
 
 test('Preload 只公开固定写入通道和合法的会话标识', async () => {
   const session = '8e1e076a-e5d1-4050-8fa1-721fc3b6ea1c'
-  const { exposed, calls } = runPreload(['electron', '--ssmt4-log-session=' + session, '--secret=test'])
+  const { exposed, calls } = runPreload(['electron', '--ssmt4-log-session=' + session, '--ssmt4-observe-browser', '--secret=test'])
   // 固定键集合保证页面不会拿到完整的 argv 或可选通道参数。
   assert.deepEqual(Object.keys(exposed), ['ssmt4Logging', 'ssmt4Diagnostics', 'ssmt4Preferences', 'ssmt4BrowserStorage', 'ssmt4Desktop'])
   assert.deepEqual(Object.keys(exposed.ssmt4Diagnostics), ['openViewer', 'storagePolicy', 'setStoragePolicy'])

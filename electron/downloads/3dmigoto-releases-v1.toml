@@ -1,0 +1,40 @@
+# 历史清单和已落盘的旧任务没有地址字段；此协议快照只描述当时唯一可能的下载地址与发行方。
+[github_releases]
+releases_url = "https://api.github.com/repos/{repo}/releases"
+release_url = "https://api.github.com/repos/{repo}/releases/tags/{tag}"
+download_url = "https://github.com/{repo}/releases/download/{tag}/{name}"
+
+[[sources]]
+id = "projectbunny"
+name = "ProjectBunny"
+repo = "StarBobis/ProjectBunny"
+[sources.assets]
+x86_64 = ["ProjectBunny-PACKAGE-{tag}.zip"]
+
+[[sources]]
+id = "wwmi-dx12"
+name = "WWMI-DX12"
+repo = "lekarsenten/wwmi-dx12"
+[sources.assets]
+x86_64 = ["wwmi-dx12-{version}.zip"]
+
+[[sources]]
+id = "zzmidx12"
+name = "ZZMIDX12"
+repo = "StarBobis/ZZMIDX12-Package"
+[sources.assets]
+x86_64 = ["ZZMIDX12-Package-{tag}.zip"]
+
+# ReShade 只允许使用此官方完整附加组件安装器及其已核准的 DLL。
+[[sources]]
+id = "reshade-addon"
+name = "ReShade（完整附加组件支持）"
+provider = "direct"
+[sources.pinned]
+version = "6.8.0"
+size = 4318424
+sha256 = "afe4c8f13048306307983b8b3d41d5bf00a86820440b0e57dea10950e1176445"
+published_at = "2026-08-02T14:27:02Z"
+[sources.pinned.direct]
+url = "https://reshade.me/downloads/ReShade_Setup_6.8.0_Addon.exe"
+runtime_sha256 = "0cee63f9c9f13f3ac909c5b4903f4dbb4b719a7ab3b4f13b0deaf83c814b94f7"

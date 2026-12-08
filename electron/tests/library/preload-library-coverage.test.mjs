@@ -15,6 +15,7 @@ test('游戏配置的预览和写入不会进入启动通道', async () => {
     [savedProfile, ['read', game]],
     [p.save(game, draft), ['save', game, draft]],
     [p.preview(game, draft), ['preview', game, draft]],
+    [p.migotoCheck(game, draft), ['migoto-check', game, draft]],
     [p.paths(game, draft), ['paths', game, draft]],
     [p.launch(game, draft), ['launch', game]],
     [p.session(game), ['session', game]],
@@ -38,11 +39,13 @@ test('3DMigoto 本地操作只携带来源和任务号，原生端选择路径',
     [migoto.save({ enabled: false }), ['save', { enabled: false }]],
     [migoto.local(source), ['local', { source }]],
     [migoto.releases(source), ['releases', { source }]],
-    [migoto.deploy(source, packages), ['deploy', { importer: source, packages }]],
-    [migoto.undeploy(source), ['undeploy', { importer: source }]],
+    [migoto.deploy(source, task, 'dx11', packages), ['deploy', { importer: source, taskId: task, mode: 'dx11', packages }]],
+    [migoto.undeploy(source, task, 'wwmi-dx12'), ['undeploy', { importer: source, taskId: task, mode: 'wwmi-dx12' }]],
     [migoto.mods(source, task, operation, '/tmp/renderer-path'), ['mods', { game: source, task, operation }]],
     [migoto.openModFolder(source, task), ['mod-folder', { game: source, task }]],
     [migoto.openModFolder(source, task, 'package:skin'), ['mod-folder', { game: source, task, id: 'package:skin' }]],
+    [migoto.inspectModAssets(source, task), ['inspect-mod-assets', { game: source, task }]],
+    [migoto.openModAssets(source, task), ['open-mod-assets', { game: source, task }]],
   ]
   for (const [reply, args] of commands) assert.deepEqual(await reply, { channel: 'ssmt4:migoto', args })
 })

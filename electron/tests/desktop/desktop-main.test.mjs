@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFile } from 'node:fs/promises'
+import { access, readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { test } from 'node:test'
 import { nativeTheme } from '../fixtures/main-electron.mjs'
@@ -9,7 +9,7 @@ test('迁移待办在静态窗口打开存储设置，预览不覆盖已保存�
   // 明确阻塞写者关闭，允许观察收到重启请求和真正重启之间的状态。
   const held = Promise.withResolvers()
   const browser = Promise.withResolvers()
-  const { root, run, calls } = await startMain(t, { pending: true, holdClose: held.promise, holdBrowserClose: browser.promise })
+  const { root, run, calls, plan, closed, restart, hello } = await startMain(t, { pending: true, holdClose: held.promise, holdBrowserClose: browser.promise })
   // ready 前绑定会话目录，确保 Chromium 不会在默认配置下创建第二份会话。
   const profile = run.paths.get('sessionData')
   const userData = run.paths.get('userData')
@@ -40,41 +40,48 @@ test('迁移待办在静态窗口打开存储设置，预览不覆盖已保存�
   const checked = await window.invoke('metadata', 'check')
   assert.equal(checked.value.mode, 'normal')
   assert.equal(checked.value.rebuiltAt, 1712345000456)
+  // 普通窗口可确认预览中的完整档案项目，不借用恢复窗口的权限或观察数据。
+  assert.equal(checked.value.browserProfileRebuiltAt, 1712345000789)
+  const reportId = checked.value.reportId
+  const profileSelection = { reportId, items: [checked.value.browserProfileRebuild.items[1].id] }
+  assert.equal((await window.invoke('metadata', 'rebuild-browser-profile', profileSelection)).value.pending, true)
+  assert.deepEqual(JSON.parse(await readFile(plan, 'utf8')), profileSelection)
   const selection = { reportId: checked.value.reportId, items: [{ id: checked.value.items[0].id, action: 'accept' }] }
   assert.ok((await window.invoke('metadata', 'plan', selection)).value)
-  assert.ok((await window.invoke('metadata', 'rebuild', checked.value.reportId)).value)
+  const rebuild = { reportId, items: [checked.value.rebuild.items[0].id] }
+  assert.ok((await window.invoke('metadata', 'rebuild', rebuild)).value)
+  assert.deepEqual(JSON.parse(await readFile(plan, 'utf8')), rebuild)
   assert.deepEqual(run.browserPhases, ['check', 'check', 'check'])
   // 渲染通信失败时原生报告可用，但不能声称浏览器项目已核对。
   const send = window.webContents.send
   window.webContents.send = () => { throw new Error('renderer IPC unavailable') }
   assert.ok((await window.invoke('metadata', 'check')).value)
   assert.ok((await window.invoke('metadata', 'plan', selection)).value)
-  assert.ok((await window.invoke('metadata', 'rebuild', checked.value.reportId)).value)
+  assert.ok((await window.invoke('metadata', 'rebuild', rebuild)).value)
   window.webContents.send = send
 
-  // 重启必须等待日志可关闭，而不是一收到 renderer 请求就调用 relaunch。
+  // 窗口只请求宿主重启，并在页面、下载与日志排空后发送封存回执。
   const reply = await window.invoke('storage', 'restart')
   await run.browserClosing.promise
   assert.equal(window.isDestroyed(), false)
   assert.deepEqual(run.browserPhases, ['check', 'check', 'check', 'close'])
   assert.equal(run.browserFlushes, 0)
-  assert.doesNotMatch(await readFile(calls, 'utf8'), /session closed/)
+  assert.equal(await readFile(restart, 'utf8'), 'restart')
+  await assert.rejects(access(closed), { code: 'ENOENT' })
   browser.resolve()
   assert.equal(reply.state.pending, true)
   // 浏览器先刷盘；原生关闭回执仍须等待日志宿主完成。
   await run.draining.promise
-  assert.equal(run.relaunches, 0)
-  assert.doesNotMatch(await readFile(calls, 'utf8'), /session closed/)
+  await assert.rejects(access(closed), { code: 'ENOENT' })
   assert.equal(run.browserFlushes, 1)
   held.resolve()
   assert.equal(await run.exited.promise, 0)
-  assert.equal(run.relaunches, 1)
+  assert.equal(await readFile(closed, 'utf8'), hello.sessionId)
   const trace = await readFile(calls, 'utf8')
-  assert.equal(trace.match(/^metadata-session$/gm).length, 1)
-  assert.doesNotMatch(trace, /storage-bootstrap/)
+  assert.doesNotMatch(trace, /metadata-session|storage-bootstrap/)
   assert.match(trace, /browser-observe .+ file:\/\/ start/)
-  assert.match(trace, /ui-metadata browser-observe .+ file:\/\/ check\nui-metadata check\nui-metadata browser-observe .+ file:\/\/ check\nui-metadata plan/)
+  assert.match(trace, /browser-observe .+ file:\/\/ check\nui-metadata check\nui-metadata rebuild-browser-profile\nui-metadata browser-observe .+ file:\/\/ check\nui-metadata plan/)
   assert.match(trace, /browser-observe .+ file:\/\/ check\nui-metadata rebuild\n/)
   assert.match(trace, /ui-metadata check --browser-unavailable\nui-metadata plan --browser-unavailable\nui-metadata rebuild --browser-unavailable\n/)
-  assert.match(trace, /browser-observe .+ file:\/\/ close\nsession closed\n$/)
+  assert.match(trace, /browser-observe .+ file:\/\/ close\n$/)
 })

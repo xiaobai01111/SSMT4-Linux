@@ -3,7 +3,7 @@
 use super::{bad, hex, pe};
 use crate::server::{
     download::hash_span,
-    filesystem::descriptor,
+    filesystem::{descriptor, storage_volume},
     game_install::{
         layout,
         manifest::{self, Hash, Install, Plan},
@@ -39,7 +39,7 @@ pub(super) struct Evidence {
     pub digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prefix_entry: Option<String>,
-    // 顺序与 Bound::roots 一致，载入回执不反查已经解析过的显示路径。
+    // 顺序与 Bound::check_roots 一致，载入回执不反查已经解析过的显示路径。
     roots: [Identity; 4],
     image: Identity,
 }
@@ -87,8 +87,13 @@ impl Bound {
         Ok(())
     }
 
-    fn roots(&self, pair: (&File, &File)) -> io::Result<[Identity; 4]> {
-        Ok([identity(pair.0)?, identity(pair.1)?, identity(&self.prefix)?, identity(&self.game)?])
+    fn check_roots(&self, pair: (&File, &File), roots: [Identity; 4]) -> io::Result<()> {
+        for (dir, expected) in [pair.0, pair.1, &self.prefix, &self.game].into_iter().zip(roots) {
+            if !storage_volume::matches(dir, expected)? {
+                return Err(bad("安装器目录不再是已记录的对象"));
+            }
+        }
+        Ok(())
     }
 
     fn digest(&self) -> io::Result<String> {
@@ -143,7 +148,7 @@ pub(in crate::server::game_install) fn retire_media(
         return Ok(None);
     };
     let data: Evidence = serde_json::from_reader(&file)?;
-    let agrees = data.roots.iter().zip(roots).all(|(&(dev, ino), id)| id[..8] == dev.to_le_bytes() && id[8..] == ino.to_le_bytes());
+    let agrees = data.roots == roots.map(storage_volume::unpack);
     let (setup, _, digest) = source(plan)?;
     Ok((agrees
         && data.sha == sha
@@ -155,9 +160,22 @@ pub(in crate::server::game_install) fn retire_media(
 }
 
 impl Evidence {
-    pub fn capture(sha: &str, plan: &Plan, dirs: (&File, &File)) -> io::Result<(Self, Bound)> {
+    pub fn capture(
+        (sha, plan): (&str, &Plan),
+        dirs: (&File, &File),
+        (roots, saved_image): ([Identity; 4], Option<Identity>),
+    ) -> io::Result<(Self, Bound)> {
         let (setup, origin, expected) = source(plan)?;
         let bound = Bound::pin(dirs, setup, &plan.folder)?;
+        bound.check_roots(dirs, roots)?;
+        let image = if let Some(expected) = saved_image {
+            if !storage_volume::matches(&bound.setup, expected)? {
+                return Err(bad("安装器文件不再是已记录的对象"));
+            }
+            expected
+        } else {
+            identity(&bound.setup)?
+        };
         let digest = bound.digest()?;
         // 单文件安装器拥有冻结的发布方摘要；包内安装器在已验证据上记录本次取证结果。
         if expected.is_some_and(|s| s != digest) {
@@ -173,15 +191,15 @@ impl Evidence {
             source,
             digest,
             prefix_entry: plan.install.prefix_entry().map(str::to_owned),
-            roots: bound.roots(dirs)?,
-            image: identity(&bound.setup)?,
+            roots,
+            image,
         };
         Ok((data, bound))
     }
 
     pub fn bind(&self, dirs: (&File, &File), plan: &Plan) -> io::Result<Bound> {
         // 与等待确认时使用同一种取证算法，同时校验展开包内的安装器和直接下载的安装器。
-        let (current, bound) = Self::capture(&self.sha, plan, dirs)?;
+        let (current, bound) = Self::capture((&self.sha, plan), dirs, (self.roots, Some(self.image)))?;
         // 等长同名替换也必须符合确认时的全部记录，不能只证明 PE 仍可运行。
         if current != *self {
             return Err(bad("安装器来源、摘要或目录身份与已确认的现场不符"));

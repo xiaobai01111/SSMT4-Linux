@@ -35,7 +35,7 @@ impl Shutdown {
         Ok(shutdown)
     }
 
-    pub(super) fn requested(&self) -> bool {
+    pub(crate) fn requested(&self) -> bool {
         // 开发端口就绪之前也轮询此状态，可以取消尚未建窗的启动过程。
         self.first.load(Ordering::Relaxed) != 0
     }

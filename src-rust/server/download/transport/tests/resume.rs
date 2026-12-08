@@ -53,6 +53,7 @@ fn resume(client: &Client, url: &str, sink: &mut Bytes) {
         retry: &RetryBudget::new(12),
         chunks: None,
         expected_length: None,
+        source_range: None,
         observer: None,
         limiter: None,
     };

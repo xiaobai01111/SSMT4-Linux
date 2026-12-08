@@ -1,4 +1,5 @@
 import { basename } from 'node:path'
+import { credentialName, hasCredential, hidden, publicValues } from './public-values.mjs'
 
 const truncated = '[TRUNCATED]'
 const controls = /[\p{Cc}\p{Cf}\u2028\u2029]/gu
@@ -25,33 +26,36 @@ function quote(value) {
   return escapeControls(JSON.stringify(value))
 }
 
-function displayValue(value) {
+function displayValue(value, isPrivate) {
+  if (isPrivate(value)) return hidden
   if (value.length > scalarBytes) return truncated
   const text = quote(value)
   return Buffer.byteLength(text) <= scalarBytes ? text : truncated
 }
 
 // 生命周期摘要使用文件名；实际命令页另行显示完整实参。
-export function programName(path) {
+export function programName(path, isPrivate = hasCredential) {
   const name = basename(path)
+  if (isPrivate(name)) return hidden
   if (name.length > nameBytes) return truncated
   const text = escapeControls(name)
   return Buffer.byteLength(text) <= nameBytes ? text : truncated
 }
 
-function argumentsSnapshot(command) {
+function argumentsSnapshot(command, { hiddenArguments, isPrivate }) {
   const rows = [], count = Math.min(command.length, maximum)
   // 索引从真实 spawn 程序开始，不用下游应用的路径替换任何槽位。
   for (let index = 0; index < count; index++) {
-    rows.push(displayValue(command[index]))
+    rows.push(hiddenArguments.has(index) ? hidden : displayValue(command[index], isPrivate))
   }
   return rows
 }
 
-function environmentEntry(key, value) {
+function environmentEntry(key, value, isPrivate) {
   // Node 不向子进程传递 undefined；空字符串则真实存在。
-  const name = key.length <= nameBytes ? key : truncated
-  return name + '=' + (value === undefined ? '[MISSING]' : displayValue(String(value)))
+  const sensitive = credentialName(key) || isPrivate(key)
+  const name = sensitive ? hidden : key.length <= nameBytes ? escapeControls(key) : truncated
+  return name + '=' + (value === undefined ? '[MISSING]' : sensitive ? hidden : displayValue(String(value), isPrivate))
 }
 
 function environmentKeys(plan, requested) {
@@ -60,11 +64,11 @@ function environmentKeys(plan, requested) {
   return new Set([...(plan.envProvenance?.keys ?? []), ...requested, ...(plan.proton ? compatibility : []), ...configured])
 }
 
-function environmentRows(keys, env) {
+function environmentRows(keys, env, isPrivate) {
   const rows = []
   for (const key of keys) {
     if (rows.length === maximum) break
-    rows.push(environmentEntry(key, Object.hasOwn(env, key) ? env[key] : undefined))
+    rows.push(environmentEntry(key, Object.hasOwn(env, key) ? env[key] : undefined, isPrivate))
   }
   return rows
 }
@@ -83,9 +87,14 @@ function* pages({ event, label, size }, rows, total) {
   }
 }
 
-export function* launchSnapshot(plan, env, requested) {
-  const args = argumentsSnapshot(plan.command)
-  yield* pages(argumentSection, args, plan.command.length)
+export function launchSnapshot(plan, env, requested) {
   const keys = environmentKeys(plan, requested)
-  yield* pages(environmentSection, environmentRows(keys, env), keys.size)
+  const projection = publicValues(plan.command, { env, keys }, maximum)
+  return {
+    isPrivate: projection.isPrivate,
+    *events() {
+      yield* pages(argumentSection, argumentsSnapshot(plan.command, projection), plan.command.length)
+      yield* pages(environmentSection, environmentRows(keys, env, projection.isPrivate), keys.size)
+    },
+  }
 }

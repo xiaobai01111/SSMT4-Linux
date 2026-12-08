@@ -94,8 +94,8 @@ function remove() {
     </summary>
 
     <div class="collapse-content">
-      <div class="version-columns">
-        <div class="version-field" :aria-busy="loading.local">
+      <div class="version-columns" :class="{ 'remote-only': !group.local.length && group.remote }">
+        <div class="version-field" :class="{ 'field-empty': !group.local.length }" :aria-busy="loading.local">
           <div class="field-head">
             <label :for="localPicker">{{ t('proton.manager.installed') }}</label>
             <span class="badge badge-ghost">{{ group.local.length }}</span>
@@ -220,6 +220,16 @@ function remove() {
   background: var(--color-base-200);
 }
 .version-field:only-child { grid-column: 1 / -1; }
+/* 本地没有版本时，不让空栏占掉一半宽度：远程版本列表独占整行，
+   163 个版本的下拉框与下载按钮才有足够空间。 */
+.remote-only { grid-template-columns: minmax(0, 1fr); }
+.field-empty {
+  padding: 0.625rem 0.875rem;
+  border-style: dashed;
+  background: transparent;
+}
+.field-empty .field-head { gap: 0.5rem; }
+.field-empty p { font-size: 0.8125rem; }
 .field-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
 label { font-size: 0.9375rem; font-weight: 650; }
 .version-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }

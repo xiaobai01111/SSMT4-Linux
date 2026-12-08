@@ -94,13 +94,15 @@ impl Drop for Legacy {
 
 impl Library {
     pub(super) fn lock(kind: Kind) -> io::Result<Self> {
+        let lease = crate::server::filesystem::locations::writer_session()?;
         let dirs = UserDirs::current()?;
         let data = dirs.open_data_dir()?;
+        dirs.open_config_dir(&data)?;
         let published_root = open_child(&data, Path::new(kind.label()))?;
         data.sync_all()?;
         lock(&published_root, kind)?;
         let root = dirs.data_dir();
-        let mut library = Self { published_path: root.join(kind.label()), published_root, kind, legacy: None };
+        let mut library = Self { published_path: root.join(kind.label()), published_root, kind, legacy: None, _layout: lease };
         // 已存在的旧库也需持锁再迁移；下载缓存不参与类别间互斥。
         library.legacy = Legacy::lock_existing(&library, data, root)?;
         library.roots_attached()?;

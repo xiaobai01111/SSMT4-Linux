@@ -1,10 +1,16 @@
 //! 实际分段请求必须可并发，到达时无重叠，并且与顺序下载产生同一字节序列。
 
+use super::super::super::SourceRange;
+use super::super::TransferEvent;
 use super::{
     Client, RetryBudget, TransferError, TransferOptions, TransferRequest,
     fixture::{Bytes, Server, expected},
 };
-use std::{fs, thread};
+use std::{
+    fs,
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+};
 
 /// 使用整齐的小块，既可同时收到多个请求，也能明确构造 1 字节尾块。
 const BLOCK: usize = 4096;
@@ -19,6 +25,7 @@ fn ranged(client: &Client, url: &str, sink: &mut Bytes) -> Result<u64, TransferE
             retry: &RetryBudget::new(12),
             chunks: None,
             expected_length: None,
+            source_range: None,
             observer: None,
             limiter: None,
         },
@@ -144,5 +151,45 @@ fn rejects_bad_range_headers_and_incomplete_ranges() {
         // 不能以续读已开始的缓冲或切换到顺序流掩盖非法分段。
         assert!(!sink.chunks.iter().any(|range| range.0 == BLOCK as u64));
         assert_eq!(sink.restarts, 0);
+    }
+}
+
+#[test]
+fn fixed_member_only_reads_the_exact_range_across_mirrors() {
+    let server = Server::start(
+        r#"{
+        "/ignored":[{"size":100,"range":false}],
+        "/wrong-total":[{"size":100,"headers":[["Content-Range","bytes 41-59/101"]]}],
+        "/member":[{"size":100,"framing":"chunked","etag":null}]
+    }"#,
+    );
+    let received = AtomicUsize::new(0);
+    let report = |event| {
+        if let TransferEvent::Received { bytes, .. } = event {
+            received.fetch_add(bytes, Ordering::Relaxed);
+        }
+    };
+    let request = TransferRequest {
+        sources: &[server.http("/ignored"), server.http("/wrong-total"), server.http("/member")],
+        options: &TransferOptions::default(),
+        retry: &RetryBudget::default(),
+        chunks: None,
+        expected_length: Some(19),
+        source_range: Some(SourceRange { start: 41, total: 100 }),
+        observer: Some(&report),
+        limiter: None,
+    };
+    let mut sink = Bytes::default();
+    assert_eq!(Client::new().unwrap().transfer(request, &mut sink, &|| false).unwrap(), 19);
+    // 错误响应不打开正文，即使不带长度头，合法成员仍须精确结束。
+    assert_eq!(received.load(Ordering::Relaxed), 19);
+    assert_eq!(sink.data, expected(60)[41..]);
+    let log = fs::read_to_string(server.path("requests.jsonl")).unwrap();
+    let requests = log.lines().filter(|line| line.contains(r#""event": "request""#));
+    let expected = ["/ignored", "/wrong-total", "/member"];
+    assert_eq!(requests.clone().count(), expected.len(), "{log}");
+    for (line, route) in requests.zip(expected) {
+        let request = format!(r#""source": "{route}", "method": "GET", "range": "bytes=41-59", "if_range": null"#);
+        assert!(line.contains(&request), "{line}");
     }
 }

@@ -1,7 +1,8 @@
 //! 使用隔离数据库和临时目录重现真实改名中断；不读取用户布局，也不接触正式游戏。
 
 use super::*;
-use crate::server::{database::Database, filesystem::FileMark};
+use crate::server::{database::Database, download::object_identity, filesystem::FileMark};
+use rusqlite::params;
 use std::{fs, os::unix::fs::symlink};
 
 const STAGE: &str = ".game-retire-AbCdEf9876543210";

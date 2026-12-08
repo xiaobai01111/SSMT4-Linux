@@ -7,7 +7,7 @@ mod restore;
 mod rows;
 
 pub(super) use capture::{capture_db, capture_legacy, capture_readable, keep_readable};
-pub(super) use restore::restore_db;
+pub(super) use restore::{restore_db, validate_previous_profile};
 
 use super::{Item, Snapshot};
 use crate::server::config::DATABASE_FILE;
@@ -16,6 +16,8 @@ use rows::{GLOBAL_KEY, Kind};
 use rusqlite::Connection;
 use serde_json::Value;
 use std::{io, path::Path};
+
+pub(super) const PROFILE: &str = "game_launch_profiles";
 
 pub(super) fn is_kind(kind: &str) -> bool {
     Kind::named(kind).is_some()
@@ -59,21 +61,28 @@ pub(in crate::server) fn change<T>(
     write: impl FnOnce() -> io::Result<T>,
 ) -> io::Result<(T, Receipt)> {
     // 临时库或测试库不写入真实用户的恢复点。
-    let tracked = db.path().and_then(|path| Path::new(path).file_name()).is_some_and(|name| name == DATABASE_FILE);
-    if !tracked {
+    if !tracked_database(db) {
         return Ok((write()?, Receipt(None, None)));
     }
     let (kind, key, legacy_before) = target.target();
     let row = kind.row(key)?;
-    let before = match row.projected(db)? {
-        Some(value) => Some(value),
-        // 迁移前的文件值只能在活动库中尚无该记录时参与比较。
-        None => legacy_before.map(project_profile).transpose()?.map(|(value, _)| value),
-    };
+    let before = previous_projection(row, db, legacy_before)?;
     // 锁序固定为业务事务在前，Metadata 事务在后；写者负责处理源事务回滚。
     let value = write()?;
     // 回读同一条记录以包括数据库写者施加的规范化，而非直接采用请求值。
     let after = row.projected(db)?;
     let pending = super::prepare_change((kind.name(), key), before.as_ref(), after.as_ref())?;
     Ok((value, Receipt(pending, after)))
+}
+
+fn tracked_database(db: &Connection) -> bool {
+    db.path().and_then(|path| Path::new(path).file_name()).is_some_and(|name| name == DATABASE_FILE)
+}
+
+fn previous_projection(row: rows::Row<'_>, db: &Connection, legacy_before: Option<&str>) -> io::Result<Option<Value>> {
+    match row.projected(db)? {
+        Some(value) => Ok(Some(value)),
+        // 迁移前的文件值只能在活动库中尚无该记录时参与比较。
+        None => Ok(legacy_before.map(|text| project_profile(row.key(), text)).transpose()?.map(|(value, _)| value)),
+    }
 }

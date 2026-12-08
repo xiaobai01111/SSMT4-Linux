@@ -5,13 +5,16 @@ mod record;
 mod tests;
 mod transfer;
 
-use super::{Change, Delta, at, invalid};
+use super::{
+    Change, Delta, at, invalid,
+    sources::{Source, Sources},
+};
 use crate::server::{
-    download::{DownloadManager, DownloadSpec, MemberPlan, TaskId, object_identity},
-    filesystem::{descriptor, open_existing, remove_held_dir},
+    download::{DownloadManager, DownloadSpec, MemberPlan, TaskId},
+    filesystem::{descriptor, open_existing, remove_held_dir, storage_volume},
     game_install::{
         archive::assemble_block_file,
-        manifest::{Asset, Install, Plan},
+        manifest::{Install, Plan},
         transfer::{Disposition, Stamp, asset_spec},
     },
     task_cache as cache, task_id,
@@ -83,10 +86,11 @@ impl Media {
         &self.plan
     }
 
-    // 子编号按选择中的位置分配；压缩块和成品仍引用原始计划下标。
-    fn asset(&self, member: usize) -> io::Result<(usize, &Asset)> {
+    // 子编号按选择中的位置分配；正文仍使用冻结介质表的稳定序号。
+    fn asset(&self, member: usize) -> io::Result<(usize, Source<'_>)> {
         let index = *self.record.assets.get(member).ok_or_else(|| invalid("外部更新介质序号越界"))?;
-        Ok((index, &self.plan.assets[index]))
+        let source = Sources::new(&self.plan).download(index).ok_or_else(|| invalid("外部更新选中了无效介质"))?;
+        Ok((index, source))
     }
 
     fn open_asset(&self, index: usize) -> io::Result<File> {
@@ -99,7 +103,7 @@ impl Media {
 
     fn check_task(&self) -> io::Result<()> {
         let (_, current) = cache::open_task(&self.root, self.record.id)?;
-        if object_identity(&current)? != self.record.task {
+        if !storage_volume::matches_packed(&current, self.record.task)? {
             return Err(invalid("外部更新任务缓存已换绑"));
         }
         Ok(())
@@ -107,8 +111,7 @@ impl Media {
 
     fn check_selection(&self, (assets, bytes): (&[usize], u64)) -> io::Result<()> {
         // 重试保留预览时选中的成员，不能根据当前外部文件重新选择网络请求。
-        let selected_bytes = self.record.assets.iter().map(|&i| self.plan.assets[i].size).sum::<u64>();
-        if self.record.assets.as_slice() != assets || selected_bytes != bytes {
+        if self.record.assets.as_slice() != assets || Sources::new(&self.plan).bytes(assets)? != bytes {
             return Err(invalid("外部更新介质选择与宿主登记不符"));
         }
         self.check_task()
@@ -156,7 +159,7 @@ impl MemberPlan for Media {
             .ok_or_else(|| invalid("外部更新的私有传输编号无效"))
     }
 
-    // 按原始资产序号生成叶名，与安装缓存、压缩块名称和外部相对路径完全分离。
+    // 缓存叶名使用冻结介质序号，与外部相对路径完全分离。
     fn destination(&self, member: usize, _: bool) -> io::Result<File> {
         self.asset(member)?;
         payload_at(&self.task, self.record.payload)?.ok_or_else(|| invalid("外部更新介质目录已缺失"))
@@ -166,7 +169,10 @@ impl MemberPlan for Media {
         let (index, asset) = self.asset(member)?;
         // 绝对下载目标永远在缓存内，不向调度器传递外部安装树的路径。
         let target = self.root.join(self.record.id.to_string()).join(PAYLOAD).join(index.to_string());
-        asset_spec(asset, target, matches!(self.plan.install, Install::Blocks { .. }))
+        let blocks = matches!(self.plan.install, Install::Blocks { .. });
+        let mut spec = asset_spec((asset.urls, asset.size, asset.hash), target, blocks)?;
+        spec.source_range = asset.range;
+        Ok(spec)
     }
 
     // 宿主守卫授权 stage；恢复时传输日志仍强制把非发布阶段降为暂停。
@@ -183,17 +189,19 @@ fn payload_at(task: &File, expected: [u8; 16]) -> io::Result<Option<File>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error),
     };
-    if object_identity(&payload)? != expected {
+    if !storage_volume::matches_packed(&payload, expected)? {
         return Err(invalid("外部更新介质目录已换绑"));
     }
     Ok(Some(payload))
 }
 
 fn validate_selection(plan: &Plan, assets: &[usize]) -> io::Result<()> {
-    if !matches!(plan.install, Install::Files {} | Install::Blocks { .. }) {
+    if !matches!(plan.install, Install::Files {} | Install::Blocks { .. } | Install::PatcherPak { .. }) {
         return Err(invalid("此安装介质不支持外部更新"));
     }
-    if !assets.is_sorted_by(|a, b| a < b) || assets.last().is_some_and(|&i| i >= plan.assets.len()) {
+    let sources = Sources::new(plan);
+    // 已冻结的顺序不去重或重排，容器槽和本地生成的空成员都不能变成下载任务。
+    if !assets.is_sorted_by(|a, b| a < b) || assets.iter().any(|&index| sources.download(index).is_none()) {
         return Err(invalid("外部更新选中的介质序号无效"));
     }
     Ok(())
@@ -207,8 +215,8 @@ pub(crate) struct StagedMedia<'a> {
 }
 
 impl StagedMedia<'_> {
-    #[rustfmt::skip]
-    pub(crate) fn open /* 仅交付完整校验过的正文。 */ (&self, change: &Change) -> io::Result<File> {
+    /// 仅交付完整校验过的正文。
+    pub(crate) fn open(&self, change: &Change) -> io::Result<File> {
         self.open_change(change).map_err(|e| at(&change.path, e))
     }
 
@@ -216,6 +224,7 @@ impl StagedMedia<'_> {
         transfer::check_stop(self.stop)?;
         match &self.media.plan.install {
             Install::Files {} => self.open_asset(change.index),
+            Install::PatcherPak { .. } => self.open_patcher_member(change.index),
             Install::Blocks { files, .. } => {
                 let file = files.get(change.index).ok_or_else(|| invalid("外部更新正文序号越界"))?;
                 // 无名暂存随描述符释放，崩溃不会留下半个成品文件可供误认。
@@ -226,6 +235,15 @@ impl StagedMedia<'_> {
             }
             _ => Err(invalid("此安装介质不支持外部更新")),
         }
+    }
+
+    fn open_patcher_member(&self, index: usize) -> io::Result<File> {
+        let source = Sources::new(&self.media.plan).get(index).ok_or_else(|| invalid("分包正文序号越界"))?;
+        if source.range.is_some() && source.size == 0 {
+            // 与其他正文相同，空文件也由发布层按清单摘要校验后才替换。
+            return tempfile::tempfile_in(descriptor(self.media.payload()?));
+        }
+        self.open_asset(index)
     }
 
     fn open_asset(&self, index: usize) -> io::Result<File> {

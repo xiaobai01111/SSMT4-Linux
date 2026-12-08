@@ -5,6 +5,7 @@ use crate::server::{
     database::{Database, first_column},
     game_install::{
         external_update::{Change, Delta},
+        imports,
         manifest::Plan,
     },
 };
@@ -28,10 +29,19 @@ const SUMMARY: &str = "SELECT token,phase,quality,version,download_bytes,added,r
 pub(super) fn summary(db: &Connection, (game, job): (&str, i64)) -> io::Result<Option<Summary>> {
     db.query_row(SUMMARY, params![game, job], |r| {
         let (token, phase, quality, version, download_bytes, added, replaced, error) = r.try_into()?;
-        Ok(Summary { token, phase, quality, version, download_bytes, added, replaced, error, progress: None })
+        let (error_code, error) = report_error(error);
+        Ok(Summary { token, phase, quality, version, download_bytes, added, replaced, error, error_code, progress: None })
     })
     .optional()
     .map_err(io::Error::other)
+}
+
+fn report_error(error: Option<String>) -> (Option<&'static str>, Option<String>) {
+    // 已归类的问题同时投影文案和业务码；未知诊断保留原文。
+    match error.as_deref().and_then(imports::update_issue) {
+        Some((code, message)) => (Some(code), Some(message.into())),
+        None => (None, error),
+    }
 }
 
 pub(super) fn begin(db: &mut Database, (game, job): (&str, i64), (token, quality): (&str, &str)) -> io::Result<()> {

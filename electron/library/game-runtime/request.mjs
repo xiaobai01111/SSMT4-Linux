@@ -2,7 +2,7 @@ import defaults from '../../shared/game-runtime-defaults.json' with { type: 'jso
 import { parseArguments } from './arguments.mjs'
 import { LaunchError, validateGameVariable } from './environment.mjs'
 
-const launchDefaults = { executable: '', args: '', cwd: '', prefix: '', preScript: '', postScript: '', migotoEnabled: false, env: [] }
+const launchDefaults = { executable: '', args: '', cwd: '', prefix: '', preScript: '', postScript: '', migotoEnabled: false, migotoMode: 'dx11', env: [] }
 const modes = new Set(['native', 'proton'])
 const invalid = () => new LaunchError('已保存的游戏配置无效，请重新保存。')
 
@@ -33,10 +33,17 @@ function readFields(template, record = {}) {
     [key, readValue(fallback, Object.hasOwn(record, key) ? record[key] : undefined)]))
 }
 
+function readLaunch(input) {
+  const launch = readFields(launchDefaults, input)
+  // 旧存档沿用 DX11；显式的未知值不能被当成可回退的旧配置。
+  if (!['dx11', 'dx12', 'zzmidx12', 'wwmi-dx12'].includes(launch.migotoMode)) throw invalid()
+  return launch
+}
+
 export function launchValidationError(input) {
   // 保存只检查与机器无关的语法和环境变量，不探测文件、包装程序或运行时。
   try {
-    const { args, env } = readFields(launchDefaults, input)
+    const { args, env } = readLaunch(input)
     parseArguments(args)
     for (const { key, value } of env) validateGameVariable(key, value)
     return null
@@ -50,7 +57,7 @@ export function readLaunchRequest(profile) {
   // 未保存过的游戏使用缺省值；JSON 不是普通对象时不能作为游戏配置解释。
   const data = profile ?? {}
   if (!object(data)) throw invalid()
-  const launch = readFields(launchDefaults, data.launch)
+  const launch = readLaunch(data.launch)
   const common = readFields({ mode: defaults.mode, steamAppId: defaults.steamAppId }, data.runtime)
   if (!modes.has(common.mode)) throw invalid()
   // Linux 原生运行只读取共同选项；兼容层配置允许保留到下次改回 Proton 时使用。

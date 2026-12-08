@@ -110,16 +110,18 @@ fn query_keys(store: &Store, origin: &Origin<'_>) -> io::Result<Vec<Known>> {
          UNION SELECT kind,key FROM receipts WHERE kind IN (?1,?2,?3) AND (key=?4 OR substr(key,1,65)=?4||':')";
     let mut query = store.db.prepare(KEYS).map_err(sql)?;
     let keys = query.query_map(params![BOOKMARKS, MODS, DRAFT, origin.digest], index_key).map_err(sql)?;
-    keys.map(|row| indexed(origin, row.map_err(sql)?)).collect()
+    let mut known = Vec::new();
+    for row in keys {
+        let (kind, key) = row.map_err(sql)?;
+        if let Ok(role) = origin.indexed_role(&kind, &key) {
+            known.push(Known { role, kind, key });
+        }
+    }
+    Ok(known)
 }
 
 fn index_key(row: &Row<'_>) -> rusqlite::Result<(String, String)> {
     let kind = row.get(0)?;
     let key = row.get(1)?;
     Ok((kind, key))
-}
-
-fn indexed(origin: &Origin<'_>, (kind, key): (String, String)) -> io::Result<Known> {
-    let role = origin.indexed_role(&kind, &key)?;
-    Ok(Known { role, kind, key })
 }

@@ -1,7 +1,6 @@
 import { executeNative as execute } from '../shared/helper-error.mjs'
 import { helperPath } from '../shared/helper.mjs'
-import { authorizedFrame } from '../shared/ipc.mjs'
-import { operation } from '../shared/operation.mjs'
+import { bindOperation } from '../shared/business-ipc.mjs'
 import rules from './limits.json' with { type: 'json' }
 
 // 字段顺序也是原生 set 的位置参数顺序；超时以整秒数紧随全局速率。
@@ -29,17 +28,14 @@ async function runHelper(root, args, id) {
 }
 
 export function bindDownloadConfig(contents, page, { root }) {
-  contents.ipc.handle('ssmt4:download-config', async (event, ...args) => {
-    if (!authorizedFrame(contents, page, event)) return null
+  bindOperation(contents, { page, channel: 'ssmt4:download-config' }, (_event, ...args) => {
     // 仅零参数代表读取。错误的保存请求不能退化为一次读取成功的回执。
     if (args.length && !(args.length === 1 && valid(args[0]))) return null
     const saving = args.length === 1
-    const trace = operation(contents, { module: 'download_config', event: saving ? 'save' : 'read', code: 'DOWNLOAD_CONFIG' }, !saving)
-    try {
-      const value = await runHelper(root, saving ? ['set', ...keys.map(key => String(args[0][key]))] : [], trace.id)
-      return trace.success(value, true)
-    } catch (error) {
-      return trace.failure(error, { native: error.native, message: error.native ? error.message : (saving ? '保存下载配置失败。' : '读取下载配置失败。') })
+    return {
+      module: 'download_config', event: saving ? 'save' : 'read', code: 'DOWNLOAD_CONFIG', polling: !saving, quiet: true,
+      failure: error => ({ message: error.native ? error.message : (saving ? '保存下载配置失败。' : '读取下载配置失败。') }),
+      run: id => runHelper(root, saving ? ['set', ...keys.map(key => String(args[0][key]))] : [], id),
     }
   })
 }

@@ -10,7 +10,11 @@ fn reproduce(hosted: bool) -> TestResult {
     let reply = temp.path().join("replies.json");
     let search = env::var_os("PATH").unwrap_or_default();
     let search = env::join_paths(std::iter::once(fixture.clone()).chain(env::split_paths(&search)))?;
-    // 独立模式让 Electron 侧创建记录器和下载宿主；托管模式从 Rust 继承套接字。
+    // 独立协议夹具不加载 Electron 主入口；先完成生产桌面在建窗前已完成的布局引导。
+    if !hosted {
+        let setup = Command::new(APP).env("HOME", temp.path()).arg("storage-bootstrap").output()?;
+        assert!(setup.status.success(), "{setup:?}");
+    }
     let mut cmd = if hosted { Command::new(APP) } else { Command::new("node") };
     if hosted {
         cmd.arg("desktop");

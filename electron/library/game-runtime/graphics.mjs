@@ -2,7 +2,7 @@ import { constants } from 'node:fs'
 import { copyFile, cp, mkdtemp, readdir, realpath, rm, unlink } from 'node:fs/promises'
 import { basename, dirname, join, relative } from 'node:path'
 import { LaunchError } from './environment.mjs'
-import { isFile } from './options.mjs'
+import { isFile, isPe64 } from './options.mjs'
 
 const architectures = [
   { name: 'x86_64-windows', lib: 'lib64', pattern: /^(?:x64|x86_64|amd64|win64|x86_64-windows)$/i },
@@ -34,6 +34,26 @@ async function bundledDirectory(proton, layer, arch) {
 export async function bundledGraphicsPath(proton, kind) {
   // 参数占位符指向包含本机位数 DLL 的内置目录，老版布局同样参与解析。
   return bundledDirectory(proton, layers[kind], architectures[0])
+}
+
+export async function wine64Path(proton, dlls) {
+  // 同一工具树先查新版架构目录，再查旧版混合目录；files 的候选均优先于 dist。
+  for (const root of ['files/lib', 'files/lib64', 'dist/lib', 'dist/lib64']) {
+    const wine = join(proton, root, 'wine')
+    const modern = join(wine, 'x86_64-windows')
+    if (await hasPe64(modern, dlls)) return modern
+    if (await hasPe64(wine, dlls)) return wine
+  }
+  throw new LaunchError('所选 Proton 缺少可读取的 64 位 Wine 组件：' + dlls.join('、'))
+}
+
+async function hasPe64(directory, dlls) {
+  // 同一目录须包含全部所需的 64 位组件，不能跨布局拼凑一套 Wine。
+  for (const dll of dlls) {
+    const path = join(directory, dll)
+    if (!await isFile(path) || !await isPe64(path)) return false
+  }
+  return true
 }
 
 async function replaceDll(source, target) {
@@ -78,14 +98,38 @@ async function builtinDll(layerPath, arch, dll) {
   throw new LaunchError('当前 Proton 缺少用于关闭 VKD3D 的 Wine 组件。')
 }
 
-async function overlay(proton, kind, selection) {
+async function overlayLayers(proton, kind, selection) {
   const layer = layers[kind]
   const files = selection.path ? await packageFiles(selection.path, layer.dlls) : null
   const sets = await Promise.all(architectures.map(arch => replacementSet({ proton, layer, files }, arch)))
-  const copies = sets.flat()
-  if (!copies.length) throw new LaunchError('所选图形组件的 DLL 布局与当前 Proton 不兼容。')
+  if (sets.every(set => !set.length)) throw new LaunchError('所选图形组件的 DLL 布局与当前 Proton 不兼容。')
+  return sets
+}
+
+export async function verifyGraphicsLayer(proton, kind, selection) {
+  const required = kind === 'dxvk' ? ['d3d11.dll', 'dxgi.dll'] : layers.vkd3d.dlls
+  if (!selection) {
+    const directory = await bundledGraphicsPath(proton, kind)
+    if (directory && await hasPe64(directory, required)) return directory
+    throw new LaunchError('所选 Proton 缺少可读取的内置 64 位图形组件：' + required.join('、'))
+  }
+  // 停用也要先验证替换布局，不能让检查接受启动时无法执行的替换。
+  const [copies] = await overlayLayers(proton, kind, selection)
+  if (selection.disabled) return
+  // 启动会保留没有替换的 DLL；检查不能把此回退报告成所选 64 位版本可用。
+  for (const dll of required) {
+    const source = copies.find(copy => basename(copy.target) === dll)?.source
+    if (!source || !await isPe64(source)) throw new LaunchError('所选图形组件缺少可替换的 64 位 DLL：' + dll)
+  }
+  return selection.path
+}
+
+async function overlay(proton, kind, selection) {
+  const sets = await overlayLayers(proton, kind, selection)
   // 所有要写入的目标都核对后再修改副本，失败的半成品不会交给运行器。
-  for (const { source, target } of copies) await replaceDll(source, target)
+  for (const copies of sets) {
+    for (const { source, target } of copies) await replaceDll(source, target)
+  }
 }
 
 export async function stageGraphics(proton, prefix, graphics) {

@@ -5,6 +5,7 @@ mod helper_reply;
 mod opengl;
 use helper_reply::finish as storage_reply;
 
+use desktop::startup::{Attempt, Launch};
 use ssmt4_linux::logging::{Event, Level, Logger, Policy};
 use std::{
     env,
@@ -16,6 +17,9 @@ use std::{
 
 fn main() -> ExitCode {
     let mut args = env::args_os().skip(1).peekable();
+    if env::var_os("SSMT4_DESKTOP_BUSINESS").is_some() {
+        return desktop::business::forward(&args.collect::<Vec<_>>()).unwrap_or(ExitCode::FAILURE);
+    }
     // 顶层查询不需要探针、日志或用户目录；即使没有图形会话也能直接回答。
     if let Some(reply) = public_query(args.peek().and_then(|arg| arg.to_str())) {
         return storage_reply(reply);
@@ -30,7 +34,7 @@ fn main() -> ExitCode {
 fn public_query(command: Option<&str>) -> Option<io::Result<()>> {
     match command? {
         "--help" | "-h" => Some(write_help(io::stdout().lock())),
-        "--version" => Some(writeln!(io::stdout().lock(), "{}", env!("SSMT4_VERSION"))),
+        "--version" => Some(writeln!(io::stdout().lock(), "{}", ssmt4_linux::BUILD_ID)),
         _ => None,
     }
 }
@@ -94,6 +98,13 @@ fn launch(policy: Policy, args: Vec<OsString>) -> ExitCode {
     if matches!(command, Some("desktop" | "dev")) {
         return launch_desktop(policy, command == Some("dev"), args);
     }
+    // 诊断正文写入固定目录；策略保存才需要活动布局的租约。
+    if command == Some("log-writer") {
+        let logger = Logger::for_user(policy).share();
+        let start = Instant::now();
+        let served = logger.serve(io::stdin().lock(), io::stdout().lock());
+        return logged_result(&logger, (start, "应用会话已关闭"), served);
+    }
     // 公开启动器显式传入 desktop；直接运行内部宿主仍保留无参数 Core 入口。
     if command.is_none() {
         return ssmt4_linux::native_exit(&Logger::for_user(policy).share());
@@ -110,9 +121,6 @@ fn launch_desktop(policy: Policy, develop: bool, args: std::vec::IntoIter<OsStri
     if develop && args.as_slice() != [OsStr::new("cargo"), OsStr::new("run")] {
         let error = desktop::web_dev(args);
         return failed(&Logger::terminal(policy), ("web_dev", "NUXT_START"), error);
-    }
-    if let Err(error) = ssmt4_linux::select_desktop_resources(develop) {
-        return storage_reply(Err(error));
     }
     supervise(policy, develop)
 }
@@ -136,46 +144,66 @@ fn supervise(policy: Policy, develop: bool) -> ExitCode {
     let stop = match desktop::Shutdown::install() {
         Ok(stop) => stop,
         Err(error) => {
-            return failed(&Logger::for_user(policy), ("signal_setup", "SIGNAL_SETUP"), error);
+            return failed(&Logger::terminal(policy), ("signal_setup", "SIGNAL_SETUP"), error);
         }
     };
+    let mut mode = DesktopMode { develop, resources_selected: false };
+    let mut retry = false;
     loop {
         // 前一轮返回时日志、下载服务和所有租约均已析构，新窗口才能使用另一套位置。
-        let status = desktop_round(policy.clone(), develop, &stop);
+        let status = match Launch::begin(retry) {
+            Launch::Normal(attempt) => {
+                retry = false;
+                desktop_round(&policy, &mut mode, (&stop, attempt))
+            }
+            Launch::Rescue { failures } => {
+                // 只有救援窗口的确认回执会让监督器再进入循环。
+                retry = true;
+                let logger = Logger::terminal(policy.clone());
+                let start = Instant::now();
+                let result = desktop::run_rescue(&stop, &logger, failures);
+                logged_result(&logger, (start, stop.closed_message()), result)
+            }
+        };
         if status != ExitCode::SUCCESS || !stop.take_restart() {
             return status;
         }
     }
 }
 
-fn launch_with_storage(policy: Policy, invocation: (Option<&str>, &[OsString])) -> ExitCode {
-    let (command, _) = invocation;
-    // 保持租约到日志、下载和窗口全部关闭。已运行会话发起的助手只加入当前布局。
-    let activate = !matches!(
-        command,
+// 只有已知写助手能加入活动布局；引导独占切换布局，其他命令均不取得租约。
+fn lease_for(command: Option<&str>) -> Option<io::Result<std::fs::File>> {
+    match command {
+        Some("storage-bootstrap") => Some(ssmt4_linux::storage_session(true)),
         Some(
             "ui-preferences"
-                | "ui-download-config"
-                | "ui-game-profile"
-                | "ui-migoto"
-                | "ui-proton"
-                | "ui-dxvk"
-                | "ui-vkd3d"
-                | "resource-update"
-                | "ui-version"
-                | "log-writer"
-                | "download-center-host"
-        )
-    );
-    // 过期桌面助手命令须在取得布局租约前失败，以免一次只读请求启动业务库。
-    if activate && command.is_some_and(|name| name.starts_with("ui-")) {
+            | "ui-download-config"
+            | "ui-game-profile"
+            | "ui-migoto"
+            | "ui-proton"
+            | "ui-dxvk"
+            | "ui-vkd3d"
+            | "resource-update"
+            | "ui-version"
+            | "download-center-host",
+        ) => Some(ssmt4_linux::writer_session()),
+        _ => None,
+    }
+}
+
+fn without_lease(policy: Policy, command: Option<&str>) -> ExitCode {
+    // 过期桌面助手命令须直接失败，以免一次只读请求启动业务库。
+    if command.is_some_and(|name| name.starts_with("ui-")) {
         return storage_reply(Err(io::Error::new(io::ErrorKind::Unsupported, "未知桌面助手命令")));
     }
-    if activate && command != Some("storage-bootstrap") {
-        return ssmt4_linux::native_exit(&Logger::for_user(policy).share());
-    }
+    ssmt4_linux::native_exit(&Logger::for_user(policy).share())
+}
+
+fn launch_with_storage(policy: Policy, invocation: (Option<&str>, &[OsString])) -> ExitCode {
+    // 保持租约到日志、下载和窗口全部关闭。已运行会话发起的助手只加入当前布局。
+    let Some(session) = lease_for(invocation.0) else { return without_lease(policy, invocation.0) };
     // 原生管道调用需要结构化错误供窗口显示；命令行则保留终端错误码。
-    let _lease = match ssmt4_linux::storage_session(activate) {
+    let _lease = match session {
         Ok(file) => file,
         Err(error) if env::var_os("SSMT4_NATIVE_LOG_PIPE").is_some() => {
             return storage_reply(Err(error));
@@ -184,23 +212,16 @@ fn launch_with_storage(policy: Policy, invocation: (Option<&str>, &[OsString])) 
             return failed(&Logger::terminal(policy), ("Initialization", "STORAGE_LAYOUT"), error);
         }
     };
-    // 包含 JSON 回执的助手与长驻日志会话共享同一份目录租约。
-    dispatch_with_lease(policy, invocation)
+    dispatch_with_lease(invocation)
 }
 
-fn dispatch_with_lease(policy: Policy, (command, args): (Option<&str>, &[OsString])) -> ExitCode {
+fn dispatch_with_lease((command, args): (Option<&str>, &[OsString])) -> ExitCode {
     match command {
         // 引导回执供 Chromium 在打开用户档案前同步读取。
         Some("storage-bootstrap") => storage_reply(ssmt4_linux::storage_bootstrap(io::stdout().lock())),
         Some(kind @ ("ui-preferences" | "ui-download-config" | "ui-game-profile" | "ui-migoto")) => settings_reply(kind, args),
         Some("ui-version") => storage_reply(ssmt4_linux::program_version(args, io::stdout().lock())),
         Some(kind @ ("ui-proton" | "ui-dxvk" | "ui-vkd3d" | "resource-update" | "download-center-host")) => resource_reply(kind, args),
-        Some("log-writer") => {
-            let logger = Logger::for_user(policy).share();
-            let start = Instant::now();
-            let served = logger.serve(io::stdin().lock(), io::stdout().lock());
-            logged_result(&logger, (start, "应用会话已关闭"), served)
-        }
         _ => ExitCode::FAILURE,
     }
 }
@@ -232,20 +253,38 @@ fn resource_reply(command: &str, args: &[OsString]) -> ExitCode {
     })
 }
 
+struct DesktopMode {
+    develop: bool,
+    resources_selected: bool,
+}
+
+impl DesktopMode {
+    fn select_resources(&mut self) -> io::Result<()> {
+        // 同一个监督进程只选择一次来源；重启会重新取得布局，但不会切换开发模式。
+        if !self.resources_selected {
+            ssmt4_linux::select_desktop_resources(self.develop)?;
+            self.resources_selected = true;
+        }
+        Ok(())
+    }
+}
+
 // 宿主始终比所有生产者长寿，直到下载服务关闭后才释放文件锁。
-fn desktop_round(policy: Policy, develop: bool, stop: &desktop::Shutdown) -> ExitCode {
-    let round = match desktop::metadata::Round::start_round() {
+fn desktop_round(policy: &Policy, mode: &mut DesktopMode, (stop, attempt): (&desktop::Shutdown, Attempt)) -> ExitCode {
+    if let Err(error) = mode.select_resources() {
+        return storage_reply(Err(error));
+    }
+    let mut round = match desktop::metadata::Round::start_round() {
         Ok(round) => round,
         Err(e) => {
-            return failed(&Logger::terminal(policy), ("Initialization", "METADATA_SESSION"), e);
+            return failed(&Logger::terminal(policy.clone()), ("Initialization", "METADATA_SESSION"), e);
         }
     };
-    // 受限窗口绕开磁盘日志；尚未核验的活动根不能先被日志初始化修改。
-    let logger = if round.recovery() { Logger::terminal(policy) } else { Logger::for_user(policy) }.share();
+    let logger = Logger::for_user(policy.clone()).share();
     let _debug = logger.rust(Event::new(Level::Debug, ("logging", "session_start"), "已启用 Rust 调试日志"));
     let start = Instant::now();
-    let result = desktop::run(develop, (stop, &logger), &round);
-    let closed = round.finish_window(result.is_ok());
+    let result = round.prepare_window().and_then(|()| desktop::run(mode.develop, (stop, &logger), &round));
+    let closed = round.finish_window(result.is_ok(), stop.requested()).and_then(|outcome| attempt.finish(outcome));
     logged_result(&logger, (start, stop.closed_message()), result.and(closed))
 }
 

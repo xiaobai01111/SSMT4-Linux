@@ -23,7 +23,7 @@ async function checkOnboarding(window, run) {
 
 // 测试文件由 Node 启动独立进程，覆盖统计将三种启动合并回同一入口文件。
 test('开发窗口记录异常 Chromium 子进程，但干净退出不计为崩溃', { timeout: 5000 }, async t => {
-  const { run, hello, closed, calls } = await startMain(t, { port: '4173', managed: true })
+  const { run, hello, closed, calls } = await startMain(t, { port: '4173' })
   run.ready.resolve()
   // 开发模式只使用宿主提供的环回地址，不读取静态页路径。
   const window = await run.loaded.promise
@@ -38,9 +38,9 @@ test('开发窗口记录异常 Chromium 子进程，但干净退出不计为崩�
   assert.deepEqual(evidence.map(event => [event.level, event.target, event.fields]), [
     ['ERROR', 'electron.crash', { component: 'GPU', reason: 'oom', exitCode: 5 }],
   ])
-  // 全部窗口正常关闭应继续走同一个下载与日志排空流程。
+  // 宿主请求关窗时仍须经过页面封存和日志排空。
   assert.equal(window.isDestroyed(), false)
-  app.emit('window-all-closed')
+  run.shutdownPipe.emit('data', Buffer.from('Q'))
   assert.equal(await run.exited.promise, 0)
   const closedSession = await readFile(closed, 'utf8')
   assert.equal(closedSession, hello.sessionId)

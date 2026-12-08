@@ -55,6 +55,7 @@ export function workspaceHost() {
   // 空配置表示未保存，实际工作区仍要用默认 Proton 配置。
   const profile = vi.fn<Desktop['gameProfiles']['read']>().mockResolvedValue({ value: null })
   const save = vi.fn<Desktop['gameProfiles']['save']>().mockResolvedValue({ value: null })
+  const migotoCheck = vi.fn<Desktop['gameProfiles']['migotoCheck']>().mockResolvedValue({ value: { ready: true, checks: [] } })
   const status = vi.fn<Desktop['downloads']['gameStatus']>().mockImplementation(async (gameId) => {
     // 只有主游戏已安装；另一款仍可在同一工作区浏览，但没有在线 Proton 安装。
     const value: GameInstallStatus = {
@@ -70,7 +71,7 @@ export function workspaceHost() {
   const openWebLink = vi.fn<Desktop['openWebLink']>().mockResolvedValue(true)
   return {
     gameResources: { list, artwork }, homeGames, migoto: { read, mods, openModFolder },
-    gameProfiles: { read: profile, save }, downloads: { gameStatus: status }, openWebLink,
+    gameProfiles: { read: profile, save, migotoCheck }, downloads: { gameStatus: status }, openWebLink,
   }
 }
 

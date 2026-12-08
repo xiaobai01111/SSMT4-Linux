@@ -176,6 +176,7 @@ fn updates_data_only_even_when_root_version_is_unchanged() -> io::Result<()> {
 #[test]
 fn registers_manual_packages_and_ignores_local_scripts() -> io::Result<()> {
     let app = App::new()?;
+    app.status()?;
     let folder = app.active("Game/Local");
     fs::create_dir_all(folder.join("art"))?;
     fs::create_dir_all(folder.join("manifests"))?;

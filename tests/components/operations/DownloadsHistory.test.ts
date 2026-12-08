@@ -15,7 +15,7 @@ test('历史深链接展开并聚焦原始任务号，分页不会丢掉失败�
   const { bridge, history } = downloadsHost([], [recent])
   history.nextCursor = newest
   const { root } = await mountSurface(App, { path: `/downloads?job=${newest}`,
-    globals: { ssmt4Desktop: { downloads: bridge } } })
+    globals: { ssmt4Desktop: { databaseReady: true, downloads: bridge } } })
   const section = root.querySelector<HTMLDetailsElement>('details.history')!
   // 初次渲染历史仍为空；深链接需要等实际任务出现在宿主首屏。
   await vi.waitFor(() => expect(document.activeElement?.id).toBe(`download-${newest}`))
@@ -49,7 +49,7 @@ test('启动器安装包成功历史以下载完成显示宿主保存路径', as
   const failed = { ...launcherInstallerJob(older, 'failed'), error: 'checksum mismatch' }
   const { bridge } = downloadsHost([], [installer, failed])
   const { root } = await mountSurface(App, { path: `/downloads?job=${installer.jobId}`,
-    globals: { ssmt4Desktop: { downloads: bridge } } })
+    globals: { ssmt4Desktop: { databaseReady: true, downloads: bridge } } })
   await vi.waitFor(() => expect(document.activeElement?.id).toBe(`download-${installer.jobId}`))
   // 用成功任务的深链接定位保存路径，任务名相同也不能匹配到失败回执。
   const completed = root.querySelector(`#download-${installer.jobId}`)!
@@ -65,7 +65,7 @@ test('仅确认清空并收到成功回执后移除历史，不删除仍在排�
   const cleared = Promise.withResolvers<ProtonReply<null>>()
   bridge.clearHistory.mockReturnValue(cleared.promise)
   const { root } = await mountSurface(App, { path: `/downloads?job=${newest}`,
-    globals: { ssmt4Desktop: { downloads: bridge } } })
+    globals: { ssmt4Desktop: { databaseReady: true, downloads: bridge } } })
   const dialog = root.querySelector<HTMLDialogElement>('dialog[aria-labelledby="clear-title"]')!
   await vi.waitFor(() => expect(root.querySelector('details.history[open]')).not.toBeNull())
 
@@ -85,14 +85,40 @@ test('仅确认清空并收到成功回执后移除历史，不删除仍在排�
   expect(button(root, '正在清空…').disabled).toBe(true)
   expect(root.querySelector(`#download-${newest}`)).not.toBeNull()
   expect(bridge.clearHistory).toHaveBeenCalledExactlyOnceWith()
+  // 请求在途时弹窗必须保持打开，用户不能在同一份历史上重复发起清空。
+  expect(dialog.open).toBe(true)
   // 清空成功后宿主切换世代，旧首屏不再有权回填历史。
   history.items = []
   history.historyRevision = '2'
   cleared.resolve({ value: null })
   await vi.waitFor(() => expect(document.querySelector('.el-message.app-feedback')?.textContent).toContain('已清空下载历史。'))
+  // 成功回执后弹窗必须关闭；确认按钮不能靠表单提交关闭，因为它在请求期间会被禁用。
+  expect(dialog.open).toBe(false)
   expect(root.querySelector('details.history')?.textContent).toContain('暂无下载记录。')
   expect(root.querySelector('#download-88')?.textContent).toContain('Queued runtime')
   expect(bridge.cancel).not.toHaveBeenCalled()
+})
+
+test('清空失败时保留弹窗与历史，用户可在同一份历史上重试', async () => {
+  const { bridge } = downloadsHost([], [job(newest, 'Installed release', 'complete')])
+  bridge.clearHistory.mockResolvedValueOnce({ error: '写入失败', operationId: 'cafe-1-2' })
+  const { root } = await mountSurface(App, { path: `/downloads?job=${newest}`,
+    globals: { ssmt4Desktop: { databaseReady: true, downloads: bridge } } })
+  const dialog = root.querySelector<HTMLDialogElement>('dialog[aria-labelledby="clear-title"]')!
+  await vi.waitFor(() => expect(root.querySelector('details.history[open]')).not.toBeNull())
+
+  button(root, '清空全部历史').click()
+  button(dialog, '确认清空').click()
+  // 宿主拒绝后必须留下弹窗：通知只在窗口右上角，不能让用户失去重试入口。
+  await vi.waitFor(() => expect(notice('写入失败')).toBeDefined())
+  expect(dialog.open).toBe(true)
+  expect(root.querySelector(`#download-${newest}`)).not.toBeNull()
+
+  // 同一份历史重新确认可以成功，历史随回执清空。
+  bridge.clearHistory.mockResolvedValueOnce({ value: null })
+  button(dialog, '确认清空').click()
+  await vi.waitFor(() => expect(dialog.open).toBe(false))
+  expect(bridge.clearHistory).toHaveBeenCalledTimes(2)
 })
 
 test('静态浏览器只提示下载的桌面限制，独立打开时返回首页', async () => {

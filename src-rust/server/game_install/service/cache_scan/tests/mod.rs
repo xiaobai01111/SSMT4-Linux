@@ -42,10 +42,11 @@ impl Wizard {
     fn new(data: &File) -> io::Result<Self> {
         // 游戏安装对象和归档缓存在同一临时卷，
         // 但由两棵独立的真实目录绑定。
+        let id = ID.to_string();
         let cache = task_cache::child(data, "cache".as_ref())?;
-        let task = task_cache::child(&cache, ID.to_string().as_ref())?;
+        let task = task_cache::child(&cache, id.as_ref())?;
         let games = task_cache::child(data, "Game".as_ref())?;
-        let final_root = task_cache::child(&games, ID.to_string().as_ref())?;
+        let final_root = task_cache::child(&games, id.as_ref())?;
         let media = task_cache::child(&task, MEDIA.as_ref())?;
         let unpacked = task_cache::child(&task, "installer-media".as_ref())?;
         Ok(Self { task, games, final_root, media, unpacked })
@@ -69,10 +70,12 @@ impl Wizard {
         from.rewind()?;
         let mut to = File::create(image)?;
         io::copy(&mut from, &mut to)?;
-        task_cache::child(&self.final_root, layout::PREFIX.as_ref())?;
-        task_cache::child(&self.final_root, plan.folder.as_ref())?;
+        let prefix = task_cache::child(&self.final_root, layout::PREFIX.as_ref())?;
+        let game = task_cache::child(&self.final_root, plan.folder.as_ref())?;
         // 用正式向导准备入口建立摘要、根身份和独立执行锁。
-        installer::prepare_at(&self.task, (sha, plan), (&self.unpacked, &self.final_root))
+        let roots =
+            [object_identity(&self.unpacked)?, object_identity(&self.final_root)?, object_identity(&prefix)?, object_identity(&game)?];
+        installer::prepare_at(&self.task, (sha, plan), ((&self.unpacked, &self.final_root), roots))
     }
 
     fn journals(&self, (plan, sha): (&Plan, &str)) -> io::Result<()> {

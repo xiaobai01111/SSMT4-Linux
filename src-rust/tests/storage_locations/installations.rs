@@ -1,13 +1,15 @@
 //! 磁盘副本会分配新 inode。已安装版本按相对路径找回，依赖旧身份的短期意图则阻止复制。
 
-use super::{CONTROL, plan, reply, run, sample, seed};
-use rusqlite::{Connection, OpenFlags};
+use super::{CONTROL, isolated, plan, reply, run, sample, seed};
+use rusqlite::{Connection, OpenFlags, auto_extension, ffi};
 use serde_json::Value;
-use std::process::Command;
 use std::{
+    env,
+    ffi::{CStr, c_char, c_int},
     fs, io,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    process::Command,
 };
 
 const ID: &str = "fixture.1.2";
@@ -88,25 +90,81 @@ fn installed_version_reanchors_and_only_uninstalls_from_the_active_volume() -> R
     Ok(())
 }
 
+const CUT: &str = "SSMT4_TEST_STORAGE_INSTALLATION_CUT";
+
+unsafe extern "C" fn cut_registration(db: *mut ffi::sqlite3, error: *mut *mut c_char, _: *const ffi::sqlite3_api_routines) -> c_int {
+    unsafe {
+        cut_write(
+            db,
+            error,
+            c"CREATE TEMP TRIGGER cut_register BEFORE INSERT ON main.managed_installations
+                               BEGIN SELECT RAISE(ABORT, 'cut-register'); END",
+        )
+    }
+}
+
+unsafe extern "C" fn cut_removal(db: *mut ffi::sqlite3, error: *mut *mut c_char, _: *const ffi::sqlite3_api_routines) -> c_int {
+    unsafe {
+        cut_write(
+            db,
+            error,
+            c"CREATE TEMP TRIGGER cut_remove BEFORE DELETE ON main.managed_installations
+                               BEGIN SELECT RAISE(ABORT, 'cut-remove'); END",
+        )
+    }
+}
+
+unsafe fn cut_write(db: *mut ffi::sqlite3, error: *mut *mut c_char, sql: &CStr) -> c_int {
+    // 只改隔离助手的连接级临时结构；正式原件的启动结构核对与事务授权均照常执行。
+    let name = unsafe { ffi::sqlite3_db_filename(db, c"main".as_ptr()) };
+    if name.is_null() || !unsafe { CStr::from_ptr(name) }.to_bytes().ends_with(b"/ssmt4.sqlite3") {
+        return ffi::SQLITE_OK;
+    }
+    unsafe { ffi::sqlite3_exec(db, sql.as_ptr(), None, std::ptr::null_mut(), error) }
+}
+
+fn installation_cut(action: &str) -> Result<(), Box<dyn std::error::Error>> {
+    if action == "local" {
+        unsafe { auto_extension::register_auto_extension(cut_registration)? };
+        let _lease = ssmt4_linux::storage_session(false)?;
+        let mut output = Vec::new();
+        ssmt4_linux::proton::ui_proton(&["local".into()], &mut output)?;
+        let scan: Value = serde_json::from_slice(&output)?;
+        assert!(scan["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("cut-register")), "{scan}");
+    } else {
+        unsafe { auto_extension::register_auto_extension(cut_removal)? };
+        let _lease = ssmt4_linux::storage_session(false)?;
+        let error = ssmt4_linux::proton::ui_proton(&["remove".into(), ID.into()], io::sink()).expect_err("卸载登记应被 SQLite 拒绝");
+        assert!(error.to_string().contains("cut-remove"), "{error}");
+    }
+    Ok(())
+}
+
+fn cut(home: &Path, action: &str) -> io::Result<()> {
+    let output = isolated(Command::new(env::current_exe()?), home)
+        .args(["--exact", "installations::unresolved_directory_identities_veto_only_data_moves", "--nocapture"])
+        .env(CUT, action)
+        .output()?;
+    assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
 /// 两种意图均只在原卷有效，检查期间不得整理原件或开始写入目标。
 #[test]
 fn unresolved_directory_identities_veto_only_data_moves() -> Result<(), Box<dyn std::error::Error>> {
+    if let Ok(action) = env::var(CUT) {
+        return installation_cut(&action);
+    }
     let temp = tempfile::tempdir()?;
     let home = temp.path();
     let root = seed(home)?;
     let config = root.join("config");
-    let db = Connection::open_with_flags(config.join("ssmt4.sqlite3"), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let data = home.join("计划中的数据根");
     fs::create_dir(&data)?;
     // 先让真实的小写树搬移，在登记边界拒绝写入；旧卷留有能核对实际 inode 的意图。
     let legacy = root.join("proton").join(ID);
     write_bundle(&legacy)?;
-    db.execute_batch(
-        "CREATE TRIGGER cut_register BEFORE INSERT ON managed_installations
-        BEGIN SELECT RAISE(ABORT, 'cut-register'); END",
-    )?;
-    let scan = reply(home, &["ui-proton", "local"])?;
-    assert!(scan["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("cut-register")));
+    cut(home, "local")?;
     assert!(!legacy.try_exists()?);
     assert!(root.join(RELATIVE).join("proton").is_file());
     assert_eq!(count(&config)?, 0);
@@ -115,25 +173,28 @@ fn unresolved_directory_identities_veto_only_data_moves() -> Result<(), Box<dyn 
     intent(&journal, "migrating")?;
     plan(home, "data", &data)?;
     pending(home, &root, &data)?;
-    db.execute_batch("DROP TRIGGER cut_register")?;
+    // 单独复制配置库并不改变组件目录 inode；意图仍须保留给原地重放。
+    reply(home, &["ui-storage", "cancel"])?;
+    let config = home.join("独立配置目录");
+    fs::create_dir(&config)?;
+    plan(home, "config", &config)?;
+    let config_only = reply(home, &["storage-bootstrap"])?;
+    assert_eq!(config_only["error"], Value::Null);
+    assert_eq!(config_only["active"]["config"].as_str(), config.to_str());
+    assert_eq!(config_only["active"]["data"].as_str(), root.to_str());
+    intent(&journal, "migrating")?;
+    assert_eq!(count(&config)?, 0);
+    plan(home, "data", &data)?;
     local(home, &root)?;
     assert_eq!(count(&config)?, 1);
     assert!(!journal.try_exists()?);
     // 真实移除已清理负载，但删除登记被拒。仅凭已安装行不能区分此窗口与健康安装。
-    db.execute_batch(
-        "CREATE TRIGGER cut_remove BEFORE DELETE ON managed_installations
-        BEGIN SELECT RAISE(ABORT, 'cut-remove'); END",
-    )?;
-    let failed = run(home, &["ui-proton", "remove", ID])?;
-    assert!(!failed.status.success());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("cut-remove"));
+    cut(home, "remove")?;
     assert!(!root.join(RELATIVE).try_exists()?);
     assert_eq!(count(&config)?, 1);
     intent(&journal, "removing")?;
     pending(home, &root, &data)?;
-    db.execute_batch("DROP TRIGGER cut_remove")?;
-    // 释放故障注入连接后，用新助手完成删除重放，再让下次引导迁移。
-    drop(db);
+    // 用没有故障注入的新助手完成删除重放，再让下次引导迁移。
     reply(home, &["ui-proton", "local"])?;
     assert_eq!(count(&config)?, 0);
     assert!(!journal.try_exists()?);

@@ -4,7 +4,7 @@
 #[path = "../migration_fixture.rs"]
 mod migration_fixture;
 
-use super::{app, database, fixture, helper, json, seed_resource_index};
+use super::{app, database, fixture, helper, json, migrate_database, seed_resource_index};
 use migration_fixture::{assert_launcher_baseline, seed_legacy};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -33,6 +33,7 @@ struct CachedRemote {
 impl CachedRemote {
     fn source_home(patterns: &[&str]) -> io::Result<TempDir> {
         let home = tempdir()?;
+        migrate_database(home.path())?;
         seed_resource_index(home.path())?;
         let resources = home.path().join(".SSMT4-Linux/resource/Proton");
         fs::create_dir_all(&resources)?;
@@ -178,7 +179,7 @@ fn failed_refresh_keeps_last_success_and_its_timestamp() -> Result<(), Box<dyn s
     let previous_links = remote.snapshot()?["links"].clone();
     // 同一来源此时无法查询，用户仍可查看上次成功刷新所保存的版本。
     let after = remote.list(&["remote", "--refresh"])?;
-    assert!(after[0]["error"].as_str().is_some_and(|error| error.contains("invalid")));
+    assert_eq!(after[0]["error"], "来源提供方无效", "{after}");
     assert_eq!(after[0]["versions"], first[0]["versions"]);
     assert_eq!(after[0]["fetchedAt"], first[0]["fetchedAt"]);
     let (saved, expires_at) = remote.record()?;
@@ -263,7 +264,7 @@ fn manual_rebuild_imports_legacy_snapshot_without_renewing_it() -> Result<(), Bo
 
 fn rebuild_legacy_database(home: &Path, catalog: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let (path, backup) = (home.join(".SSMT4-Linux/config/ssmt4.sqlite3"), home.join("user-backup.sqlite3"));
-    fs::create_dir_all(path.parent().expect("旧库路径含配置目录"))?;
+    fs::remove_file(&path)?;
     seed_legacy(&path, &["baseline"])?;
     // 引导失败前后的两份原件都要保留；只有数据库可用才允许整理旧清单。
     let originals = (fs::read(&path)?, fs::read(catalog)?);
@@ -277,9 +278,10 @@ fn rebuild_legacy_database(home: &Path, catalog: &Path) -> Result<(), Box<dyn st
     for entry in entries {
         assert!(!entry?.file_name().as_encoded_bytes().starts_with(b"ssmt4-before-migration-"));
     }
-    // 用户先移走旧库；旧清单留在原目录供第二次引导读取。
+    // 用户先移走旧库并显式建库；旧清单留给下一次资源引导读取。
     let moved = fs::rename(path, &backup);
     moved?;
+    migrate_database(home)?;
     CachedRemote::bootstrap(home)?;
     let archived = fs::read(backup)?;
     assert_eq!(archived, originals.0);

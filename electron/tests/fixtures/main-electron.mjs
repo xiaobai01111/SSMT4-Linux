@@ -12,9 +12,10 @@ export function prepareElectron(root, options = {}) {
   // Electron 的就绪、装载和排空是不同阶段，测试可以逐个释放，不依赖定时器碰运气。
   desktop = {
     paths: new Map(), ready: Promise.withResolvers(), loaded: Promise.withResolvers(), exited: Promise.withResolvers(),
-    draining: Promise.withResolvers(), logged: [], relaunches: 0, registered: [], options,
+    draining: Promise.withResolvers(), logged: [], registered: [], options,
     browserClosing: Promise.withResolvers(), browserPhases: [],
     browserFlushes: 0,
+    quitting: false,
     // 窗口和主题事件在同一主进程派发；不同场景不能继承旧的窗口监听。
   }
   app.removeAllListeners()
@@ -27,19 +28,29 @@ export function prepareElectron(root, options = {}) {
 Object.assign(app, {
   // 记录实际 profile 路径，而不是预先填入预期值。
   getAppPath: () => desktop.root,
+  commandLine: { getSwitchValue: key => key === 'user-data-dir' ? desktop.options.profile : '' },
   setPath: (key, value) => desktop.paths.set(key, value),
   getPath: key => desktop.paths.get(key),
   whenReady: () => desktop.ready.promise,
-  relaunch: () => { desktop.relaunches++ },
   exit(code) { desktop.exited.resolve(code) },
   quit() {
     const event = nativeEvent()
     if (this.emit('before-quit', event) && event.defaultPrevented) return
-    // 重试真正的 close 事件，而不是假定 before-quit 后窗口已被销毁。
-    if (desktop.window && !desktop.window.requestClose()) return
-    this.emit('will-quit', nativeEvent())
+    desktop.quitting = true
+    if (desktop.window) desktop.window.requestClose()
+    else this.emit('will-quit', nativeEvent())
   },
 })
+
+export class Socket extends EventEmitter {
+  constructor() {
+    super()
+    desktop.shutdownPipe = this
+  }
+
+  unref() {}
+  destroy() {}
+}
 
 export class BrowserWindow extends EventEmitter {
   constructor(options) {
@@ -78,10 +89,17 @@ export class BrowserWindow extends EventEmitter {
     // 窗口生命周期可以取消关闭；仅真实销毁后才清除当前窗口。
     const event = nativeEvent()
     this.emit('close', event)
-    if (event.defaultPrevented) return false
-    this.emit('closed')
-    desktop.window = undefined
-    return true
+    if (event.defaultPrevented) {
+      desktop.quitting = false
+      return
+    }
+    // Electron 在 close 回调返回后才卸载页面；取消外层 close 也会重置退出状态。
+    setImmediate(() => {
+      this.emit('closed')
+      desktop.window = undefined
+      if (desktop.quitting) app.emit('will-quit', nativeEvent())
+      else app.emit('window-all-closed')
+    })
   }
 
   async loadURL(url) {
@@ -114,6 +132,8 @@ export const Menu = { buildFromTemplate: template => template }
 export const protocol = { registerSchemesAsPrivileged: schemes => { desktop.registered = schemes } }
 export const shell = { openExternal: async () => {}, openPath: async () => '' }
 export const dialog = { showOpenDialog: async () => ({ canceled: true, filePaths: [] }) }
+// 启动恢复窗口不需要显示器信息；误调用时不能读到真实桌面。
+export const screen = { getPrimaryDisplay: () => { throw new Error('启动恢复测试不应读取主屏') } }
 export const crashReporter = {}
 export class Tray extends EventEmitter {}
 

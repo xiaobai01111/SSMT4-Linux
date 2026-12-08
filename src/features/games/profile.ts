@@ -47,6 +47,9 @@ export function parseProfile(json: string, defaults: GameProfile): GameProfile {
   if (!['image', 'video'].includes(profile.info.backgroundType) || !['cover', 'contain', 'fill'].includes(profile.info.fit)) {
     throw new Error('无效的背景设置')
   }
+  if (!['dx11', 'dx12', 'zzmidx12', 'wwmi-dx12'].includes(profile.launch.migotoMode)) {
+    throw new Error('无效的 3DMigoto 模式')
+  }
   return profile
 }
 
@@ -56,12 +59,17 @@ export function readProfile(key: string, defaults: GameProfile) {
   return raw === null ? defaults : parseProfile(raw, defaults)
 }
 
-export async function readDesktopProfile(id: string, defaults: GameProfile) {
-  // 空回执表示尚未保存桌面配置，通信错误交给调用方决定如何展示。
+export async function readDesktopProfileRecord(id: string) {
+  // 快捷操作仅修改 launch 中的指定字段，保留当前界面不认识的游戏元数据。
   const reply = await window.ssmt4Desktop?.gameProfiles?.read(id)
   if (!reply) return null
   if ('error' in reply) throw new Error(reply.error, { cause: reply })
-  return reply.value === null ? null : parseProfile(JSON.stringify(reply.value), defaults)
+  return reply.value === null ? null : object(reply.value)
+}
+
+export async function readDesktopProfile(id: string, defaults: GameProfile) {
+  const record = await readDesktopProfileRecord(id)
+  return record ? parseProfile(JSON.stringify(record), defaults) : null
 }
 
 export function profileFilename(name: string) {

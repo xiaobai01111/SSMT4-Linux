@@ -3,7 +3,8 @@
 
 use super::{Job, acquisition::Package};
 use crate::server::{
-    download::{TaskId, object_identity},
+    download::TaskId,
+    filesystem::storage_volume,
     proton::{
         install::{Private, Work},
         layout,
@@ -29,7 +30,7 @@ pub(super) struct Binding {
 impl Binding {
     fn check(&self, path: &Path, dir: &File) -> io::Result<()> {
         // 原始路径字节也必须匹配；不把路径规范化后相等视为同一次目标预留。
-        if self.path.as_os_str() != path.as_os_str() || object_identity(dir)? != self.parent {
+        if self.path.as_os_str() != path.as_os_str() || !storage_volume::matches_packed(dir, self.parent)? {
             return Err(io::Error::other("下载任务的归档路径或父目录已被替换"));
         }
         Ok(())

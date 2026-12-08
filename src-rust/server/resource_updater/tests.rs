@@ -9,7 +9,7 @@ use super::{
 };
 use crate::server::{
     cache_management::{in_test_home, test_settlement_lease},
-    config::{Config, DATABASE_FILE},
+    config::Config,
     database::Database,
     filesystem::{UserDirs, open_child, open_existing},
     resource_version::ResourceVersion::Legacy,
@@ -50,7 +50,7 @@ pub(super) fn open_user_fixture() -> io::Result<Store> {
     let bundle = tempdir()?;
     seed_bundle(bundle.path())?;
     let config = Config::for_user()?;
-    let db = Database::open_at(&config.directory().join(DATABASE_FILE)).map_err(io::Error::other)?;
+    let db = Database::open_user_at(config.directory_handle(), true).map_err(io::Error::other)?;
     Store::from_parts(Disk::current(config)?, db, bundle.path())
 }
 
@@ -126,7 +126,7 @@ fn worktree_store_checks_live_manifests_without_installing_resources() -> io::Re
         Store::access_parts(Disk::worktree(&root, None)?, db, &temp.path().join(BUNDLE))
     };
     let mut access = open()?;
-    assert!(!access.prepare_startup()?);
+    assert_eq!(access.prepare_startup()?, super::StartupResources::Ready);
     let store = access.ready()?;
     assert_eq!(store.contents(path)?, revised);
     assert!(store.disk.existing_games()?.is_none());
@@ -167,6 +167,11 @@ fn first_install_registers_actual_versions_and_preserves_legacy_customizations()
     let custom = b"# user\nversion=10\nsources=[]\n";
     // 历史布局只初始化了 Proton，数字 10 来自它的活动文件。
     fixture(&root.join(path), custom)?;
+    // 真实首次安装需要发布并登记带直接附件的分发清单。
+    let (reshade, _) = reshade_fixture()?;
+    let bundle = temp.path().join(BUNDLE);
+    fs::create_dir(bundle.join("3DMigoto"))?;
+    fixture(&bundle.join(MIGOTO_PATH), &reshade)?;
     let store = reopen(&root)?;
     assert_eq!(store.ledger.version(path)?, Some(Legacy(10)));
     assert_eq!(store.contents(path)?, custom);
@@ -174,12 +179,59 @@ fn first_install_registers_actual_versions_and_preserves_legacy_customizations()
     // 旧版本只初始化过 Proton 时，其余条目来自经验证的分发模板。
     assert_eq!(store.ledger.version("Dxvk/sources.toml")?, Some(Legacy(1)));
     assert_eq!(store.ledger.version("Vkd3d/sources.toml")?, Some(Legacy(2)));
+    assert_eq!(store.ledger.version(MIGOTO_PATH)?, Some(Legacy(17)));
+    assert_eq!(store.contents(MIGOTO_PATH)?, reshade.as_bytes());
     drop(store);
     // 建账后即使移走分发树，业务也只信任活动树与持久账本。
-    fs::remove_dir_all(temp.path().join(BUNDLE))?;
+    fs::remove_dir_all(bundle)?;
     let package = fs::read(root.join(PACKAGE))?;
     // 持久账本和初始化后第二次打开的运行时视图必须完全一致。
-    assert_eq!(reopen(&root)?.ledger, Ledger::from_bytes(&package)?);
+    let reopened = reopen(&root)?;
+    assert_eq!(reopened.ledger, Ledger::from_bytes(&package)?);
+    assert_eq!(reopened.contents(MIGOTO_PATH)?, reshade.as_bytes());
+    Ok(())
+}
+
+const MIGOTO_PATH: &str = "3DMigoto/sources.toml";
+
+fn reshade_fixture() -> io::Result<(String, toml::Value)> {
+    // 使用随程序独立分发的官方授权，不依赖当前资源工作树。
+    let policy: toml::Table = crate::distribution::bundled_sources("3dmigoto-releases-v1.toml")?;
+    let rows = policy["sources"].as_array().expect("随包提供来源表");
+    let source = rows.iter().find(|row| row["id"].as_str() == Some("reshade-addon")).expect("随包提供 ReShade 固定来源");
+    let table = toml::Table::from_iter([("sources".into(), toml::Value::Array(vec![source.clone()]))]);
+    let body = toml::to_string(&table).map_err(io::Error::other)?;
+    Ok((format!("version = 17\n{body}"), source["pinned"].clone()))
+}
+
+#[test]
+fn direct_provider_requires_exact_reshade_pins_and_keeps_repository_validation() -> io::Result<()> {
+    let (published, pin) = reshade_fixture()?;
+    let direct = &pin["direct"];
+    let altered = [
+        (&direct["url"], "https://foreign.example/other.exe".to_owned()),
+        (&pin["sha256"], "ab".repeat(32)),
+        (&direct["runtime_sha256"], "cd".repeat(32)),
+    ];
+    // 摘要仍格式正确，拒绝原因必须是内容不符合固定授权。
+    for (trusted, replacement) in altered {
+        let damaged = published.replacen(trusted.as_str().expect("固定字段为字符串"), &replacement, 1);
+        let local = manifest::validate_local(MIGOTO_PATH, damaged.as_bytes()).unwrap_err();
+        let remote = manifest::validate_remote(MIGOTO_PATH, damaged.as_bytes()).unwrap_err();
+        assert!(local.to_string().contains("固定的官方完整附加组件安装器"));
+        assert!(remote.to_string().contains("固定的官方完整附加组件安装器"));
+    }
+    let generic = manifest::validate_remote("Proton/sources.toml", published.as_bytes()).unwrap_err();
+    assert!(generic.to_string().contains("来源提供方无效"));
+    // 专用校验接受仓库名称中的点，但待发布的仓库仍须符合通用协议。
+    let mixed = format!(
+        "{published}\n[[sources]]\nid = 'ordinary'\nname = 'Example'\nrepo = 'example.org/project'\nprovider = 'github_releases'\n"
+    );
+    let rejected = manifest::validate_remote(MIGOTO_PATH, mixed.as_bytes()).unwrap_err();
+    assert!(rejected.to_string().contains("仓库名无效"));
+    let late_version = format!("# 分发清单\n\n\n{published}");
+    let rejected = manifest::validate_remote(MIGOTO_PATH, late_version.as_bytes()).unwrap_err();
+    assert!(rejected.to_string().contains("清单前三行缺少顶层 version"));
     Ok(())
 }
 

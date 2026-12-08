@@ -4,13 +4,14 @@
 use super::{
     Permit,
     api::{api_request, client, decode_data, exchange, transport},
-    config::{Config, endpoint},
+    config::Config,
+    endpoint,
     files::FileCatalogue,
     invalid,
 };
 use crate::server::{
     download::bounded_http_io,
-    filesystem::UserDirs,
+    filesystem::{UserDirs, descriptor},
     game_install::{archive, manifest::ArchiveFormat},
     migoto::remote_mods::{AttachmentIo, Progress, attachment_io},
 };
@@ -46,6 +47,7 @@ pub(in super::super) fn download(
 ) -> io::Result<(String, (archive::Volume, ArchiveFormat))> {
     // 许可只服务于本次签名获取，不能用作附件归属的替代证据。
     let DownloadRequest { config, target, token, permit } = request;
+    let data = UserDirs::current()?.open_data_dir()?;
     let api = client(12);
     // 即使网站许可匹配，也要重新确认版本归属和可安装状态。
     let catalogue = FileCatalogue { config, auth: (&api, token) };
@@ -57,7 +59,7 @@ pub(in super::super) fn download(
     let mut response = cdn_response(config, url, || progress(0, Some(size)))?;
     progress(0, Some(size))?;
     // 匿名暂存文件关闭即删除，失败或取消不会留下半截归档。
-    let mut file = tempfile::tempfile_in(UserDirs::current()?.data_dir())?;
+    let mut file = tempfile::tempfile_in(descriptor(&data))?;
     let stream = AttachmentIo { body: &mut response.body_mut().as_reader(), file: &mut file };
     let format = read_archive(stream, size, progress)?;
     Ok((name, (archive::Volume { file, length: size, name: attachment.name }, format)))

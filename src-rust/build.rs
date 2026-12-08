@@ -14,18 +14,25 @@ fn main() -> io::Result<()> {
     let out = Path::new(&out);
     let root = Path::new(".");
     let profile = env::var("PROFILE");
-    let tag = env::var_os("SSMT4_RELEASE_TAG");
-    let mode = database_migrations::Mode::from_build(profile.as_deref() == Ok("debug"), tag.is_some());
+    let release_tag = env::var_os("SSMT4_RELEASE_TAG");
+    let local_tag = env::var_os("SSMT4_LOCAL_PACKAGE_TAG");
+    // 两种标签都要求先清理开发迁移，即使当前配置不读取发布元数据。
+    println!("cargo:rerun-if-env-changed=SSMT4_RELEASE_TAG");
+    println!("cargo:rerun-if-env-changed=SSMT4_LOCAL_PACKAGE_TAG");
+    let tagged = release_tag.is_some() || local_tag.is_some();
+    let mode = database_migrations::Mode::from_build(profile.as_deref() == Ok("debug"), tagged);
     database_migrations::emit(root, out, mode)?;
     // 下载助手启动时不能依赖源码目录；缺少规则应在打包前报错。
     download_limits::emit(out)?;
-    // 只让发布构建依赖资源仓库，开发和测试从未检出资源的工作区也能编译。
+    // 开发和测试不读取资源清单，从未检出资源的工作区也能编译。
     if profile.as_deref() == Ok("release") {
-        release::emit(root, out, tag.as_deref())?;
+        release::read_release(root, release_tag.as_deref(), local_tag.as_deref())?.emit(out)?;
     } else {
-        // 非发布配置也必须在标签变化时重新生成迁移清单。
-        println!("cargo:rerun-if-env-changed=SSMT4_RELEASE_TAG");
         println!("cargo:rustc-env=SSMT4_VERSION=0.0.0-dev");
+    }
+    // 构建号与版本比较分开编入程序；运行时查询不读工作树、用户数据或系统标识。
+    if !Command::new("bash").arg("scripts/linux/build-fingerprint.sh").status()?.success() {
+        return Err(io::Error::other("无法计算本次构建的指纹"));
     }
     build_vulkan_probe(out);
     Ok(())

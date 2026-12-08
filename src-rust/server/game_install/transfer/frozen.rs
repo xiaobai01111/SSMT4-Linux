@@ -6,7 +6,7 @@ use super::{
     manifest::{Asset, Hash, Install, Plan},
 };
 use crate::server::{
-    download::{DownloadSpec, TaskId},
+    download::{DownloadSpec, TaskId, object_identity},
     game_install::{layout::MEDIA, task_record},
     task_cache as cache, task_id,
 };
@@ -107,7 +107,8 @@ impl Frozen {
     pub(crate) fn disposition(&self) -> io::Result<Disposition> {
         let (_, current) = cache::open_task(&self.root, self.parent())?;
         let h: Header = task_record::load(self.parent(), &current)?.ok_or_else(|| invalid("游戏父任务未提交"))?;
-        if h.directory != self.header.directory
+        if object_identity(&current)? != object_identity(&self.dir)?
+            || h.directory != self.header.directory
             || h.plan_sha256 != self.header.plan_sha256
             || h.first_transfer != self.header.first_transfer
             || h.transfer_count != self.header.transfer_count
@@ -146,25 +147,30 @@ impl Frozen {
     pub(crate) fn spec(&self, index: usize) -> io::Result<DownloadSpec> {
         let asset = self.asset(index)?;
         let target = self.root.join(self.parent().to_string()).join(MEDIA).join(&asset.path);
-        asset_spec(asset, target, matches!(self.plan.install, Install::Blocks { .. }))
+        asset_spec((&asset.urls, asset.size, &asset.hash), target, matches!(self.plan.install, Install::Blocks { .. }))
     }
 }
 
 // 原地更新沿用相同的摘要、长度和小块连接策略，只变更目的地。
-pub(in crate::server::game_install) fn asset_spec(asset: &Asset, target: PathBuf, blocks: bool) -> io::Result<DownloadSpec> {
-    let (sha256, md5) = match &asset.hash {
+pub(in crate::server::game_install) fn asset_spec(
+    (urls, size, hash): (&[String], u64, &Hash),
+    target: PathBuf,
+    blocks: bool,
+) -> io::Result<DownloadSpec> {
+    let (sha256, md5) = match hash {
         Hash::Sha256(s) => (Some(decode(s)?), None),
         Hash::Md5(s) => (None, Some(decode(s)?)),
     };
     Ok(DownloadSpec {
-        sources: asset.urls.clone(),
-        expected_length: Some(asset.size),
+        sources: urls.to_vec(),
+        expected_length: Some(size),
         target,
         sha256,
         md5,
         launcher_installer: false,
+        source_range: None,
         chunks: None,
-        connections: (blocks && asset.size <= SINGLE_GET_LIMIT).then_some(1),
+        connections: (blocks && size <= SINGLE_GET_LIMIT).then_some(1),
         bytes_per_second: None,
     })
 }

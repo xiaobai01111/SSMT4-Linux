@@ -1,7 +1,7 @@
 //! 附件只能写到本次私有暂存树；名字和实际解码长度都不能突破边界。
 
-use super::invalid;
-use crate::server::game_install::manifest::validate_path;
+use super::{RESHADE_LIBRARY, invalid};
+use crate::server::{download::hash_span, game_install::manifest::validate_path};
 use std::{
     fs::{self, File},
     io::{self, Read, Seek},
@@ -57,6 +57,33 @@ pub(super) fn extract(reader: impl Read + Seek, root: &Path) -> io::Result<()> {
     // 只创建目录不算下载到了可部署的文件。
     if !has_file {
         return Err(invalid("3DMigoto ZIP 没有文件。"));
+    }
+    Ok(())
+}
+
+// 官方安装器是附加了 ZIP 正文的 PE；只读取指定的普通文件，不运行安装器。
+pub(super) fn extract_reshade(reader: impl Read + Seek, root: &Path, expected: &[u8; 32]) -> io::Result<()> {
+    let archive_error = |error| invalid(format!("ReShade 官方安装器的 ZIP 无效：{error}"));
+    let mut zip = ZipArchive::new(reader).map_err(archive_error)?;
+    let entry = zip.by_name(RESHADE_LIBRARY).map_err(archive_error)?;
+    member_path(&entry, false)?;
+    let size = entry.size();
+    if !(1..=UNPACKED_LIMIT).contains(&size) {
+        return Err(invalid("ReShade64.dll 解包大小无效。"));
+    }
+    let mut file = File::options().read(true).write(true).create_new(true).open(root.join(RESHADE_LIBRARY))?;
+    if io::copy(&mut entry.take(size + 1), &mut file)? != size {
+        return Err(invalid("ReShade64.dll 解包长度不符。"));
+    }
+    verify_reshade(&file, expected)?;
+    file.sync_all()
+}
+
+// 已发布的正文可能被替换；依然沿用解包时的上限并读取打开的普通文件。
+pub(super) fn verify_reshade(file: &File, expected: &[u8; 32]) -> io::Result<()> {
+    let size = file.metadata()?.len();
+    if !(1..=UNPACKED_LIMIT).contains(&size) || hash_span(file, 0..size, &|| false)? != *expected || file.metadata()?.len() != size {
+        return Err(invalid("ReShade64.dll SHA-256 不匹配。"));
     }
     Ok(())
 }

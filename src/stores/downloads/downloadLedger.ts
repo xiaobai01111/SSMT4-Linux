@@ -2,6 +2,7 @@ import { computed, ref, shallowReactive } from 'vue'
 import { downloadKindLabel, type DownloadJob, type DownloadHistoryPage } from '@/desktop/bridge'
 import { showNotification, showProgressNotification } from '@/features/feedback/notifications'
 import { activeDownloadJob, jobPhaseKey, jobProgress } from '@/features/downloads/jobs'
+import { downloadJobReason } from '@/features/downloads/notices'
 
 // ID 是正 i64 的规范字符串，按长度再按字典序即可比较，无需丢精度地转为 Number。
 function compareIds(left: string, right: string) {
@@ -18,6 +19,7 @@ export function useDownloadLedger(t: (key: string, params?: Record<string, strin
   const completed = shallowReactive<Record<DownloadJob['kind'], number>>({
     proton: 0, dxvk: 0, vkd3d: 0, game: 0, migoto: 0, remoteMod: 0, launcherInstaller: 0,
   })
+  const migotoPublications = shallowReactive<Record<string, number>>({})
   const completedRemoteMods = shallowReactive<Record<string, number>>({})
   // 卡片关闭或到期后保留展示记录，后续轮询不重开。
   const cards = new Map<string, (() => void) | null>()
@@ -62,9 +64,10 @@ export function useDownloadLedger(t: (key: string, params?: Record<string, strin
     // 进度卡片离场不影响结果通知；只有已发布的安装才发成功通知。
     const type = job.phase === 'failed' ? 'error' : job.phase === 'complete' ? 'success' : 'info'
     const label = t(jobPhaseKey(job))
-    // 终态已在宿主按持久任务号记录，提示保留检索键，不重复记录轮询结果。
+    // 3DMigoto 的失败已在宿主记录，提示保留任务号供检索，不重复记日志。
     const task = job.phase === 'failed' ? t('download.job.reference', { id: job.jobId }) : ''
-    showNotification(type, jobTitle(job), [label, job.error, task].filter(Boolean).join(' · '))
+    const text = [label, downloadJobReason(job, t), task].filter(Boolean).join(' · ')
+    showNotification(type, jobTitle(job), job.kind === 'migoto' && job.phase === 'failed' ? { text, logKey: false } : text)
   }
 
   function recordCompletion(job: DownloadJob) {
@@ -76,16 +79,25 @@ export function useDownloadLedger(t: (key: string, params?: Record<string, strin
     completedRemoteMods[target] = (completedRemoteMods[target] ?? 0) + 1
   }
 
-  function settle(job: DownloadJob, origin: Origin) {
+  function trackMigotoPublication(job: DownloadJob, origin: Origin, known: boolean) {
+    if (job.kind !== 'migoto' || job.phase !== 'complete' || origin === 'older') return
+    // 重复入队也可能确认本地收据，通知依赖复检但不重复结算。
+    if (known && origin !== 'submitted') return
+    migotoPublications[job.releaseId] = (migotoPublications[job.releaseId] ?? 0) + 1
+  }
+
+  function mergeFinished(job: DownloadJob, origin: Origin) {
     // 命令可能在其它窗口清空前结算、清空后才回包。它可立即通知，但不能单独恢复展示行：
     // 只认历史页，或与首屏对账后为消失的任务重取的 get；显式隐藏的回执总是撤下该行。
-    if (job.historyCleared) {
-      // 已展示的行先前已经结算，撤下后无需再次操作活动表或发布通知。
-      if (finished.delete(job.jobId)) return
-    } else if (origin !== 'control' && origin !== 'submitted' && !finished.has(job.jobId)) {
-      finished.set(job.jobId, job)
-    }
-    if (settled.has(job.jobId)) return
+    if (job.historyCleared) return finished.delete(job.jobId)
+    if (origin !== 'control' && origin !== 'submitted' && !finished.has(job.jobId)) finished.set(job.jobId, job)
+    return false
+  }
+
+  function settle(job: DownloadJob, origin: Origin) {
+    const known = settled.has(job.jobId)
+    trackMigotoPublication(job, origin, known)
+    if (mergeFinished(job, origin) || known) return
     settled.add(job.jobId)
     const tracked = running.delete(job.jobId)
     if (job.phase === 'complete' && (tracked || origin !== 'older')) recordCompletion(job)
@@ -144,5 +156,5 @@ export function useDownloadLedger(t: (key: string, params?: Record<string, strin
     resetHistory()
   }
 
-  return { active, history, completed, completedRemoteMods, historyCursor, mergeJob, mergeHistory, resetHistory, clear }
+  return { active, history, completed, migotoPublications, completedRemoteMods, historyCursor, mergeJob, mergeHistory, resetHistory, clear }
 }

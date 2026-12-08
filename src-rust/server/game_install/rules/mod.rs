@@ -94,8 +94,9 @@ impl Applied {
             Phase::Applying => "applying",
             Phase::Restoring => "restoring",
         };
+        let rules = if self.saved.phase == Phase::Applied { self.saved.file_actions.as_slice() } else { &[] };
         json!({"phase":phase, "revision":self.saved.revision, "paths":self.saved.files.keys().collect::<Vec<_>>(),
-            "launcher":self.saved.launcher, "steamDeck":self.saved.steam_deck, "rules":[], "bytes":"0", "blocked":false})
+            "launcher":self.saved.launcher, "steamDeck":self.saved.steam_deck, "rules":rules, "bytes":"0", "blocked":false})
     }
 
     fn ready(&self) -> io::Result<()> {
@@ -183,6 +184,7 @@ pub(crate) fn apply(row: &Installed, revision: &str, manager: &DownloadManager) 
     for rule in rules {
         let result = journal.stage((&game, &store), &rule, manager);
         result.map_err(|e| invalid(format!("{}：{e}", rule.path())))?;
+        journal.file_actions.extend(rule.into_file_action());
     }
     let executable = journal.files.get(&row.entry);
     if executable.is_some_and(|change| change.after.is_none()) {

@@ -43,12 +43,12 @@ impl<'a> Entry<'a> {
 
     pub(super) fn capture(
         self,
-        (game, prefix): (&File, &File),
+        (game, prefix, expected): (&File, &File, Option<disk::Id>),
         (writer, meter): (&mut IndexWriter<'_>, &mut Meter<'_>),
     ) -> io::Result<(Seal, Option<Stamp>)> {
         let mut output = Output { writer, meter, sum: String::with_capacity(64) };
         let mut found = false;
-        let seal = seal::inspect(game, false, |path, file, meta| {
+        let seal = seal::inspect((game, expected), false, |path, file, meta| {
             let name = path.to_str().ok_or_else(|| conflict("游戏正文名不是 UTF-8"))?;
             manifest::validate_path(name)?;
             let selected = name == self.path;
@@ -73,7 +73,9 @@ impl<'a> Entry<'a> {
         let name = prefix_name(path);
         // Prefix 不属于正文；索引只记录所选入口，不枚举 Wine 自身或其它安装文件。
         output.member((&name, &file, &meta), self.expected)?;
-        check_prefix(prefix, path, &stamp)?;
+        if stamp != Stamp::capture(&prefix_file(prefix, path)?)? {
+            return Err(conflict(format!("向导产物 C:/{path} 已变更")));
+        }
         Ok(stamp)
     }
 }
@@ -90,7 +92,8 @@ impl Output<'_, '_, '_> {
         if meta.mode() & 0o022 != 0 {
             return Err(conflict(format!("游戏文件可被其他用户写入：{name}")));
         }
-        let digest = hash_span(file, 0..meta.len(), &|| false).map_err(|e| io::Error::new(e.kind(), format!("读取安装产物 {name}：{e}")))?;
+        let digest =
+            hash_span(file, 0..meta.len(), &|| false).map_err(|e| io::Error::new(e.kind(), format!("读取安装产物 {name}：{e}")))?;
         hex_into(&digest, &mut self.sum);
         if expected.is_some_and(|s| !s.eq_ignore_ascii_case(&self.sum)) {
             return Err(conflict(format!("向导产物 {name} 与声明的 SHA-256 不符")));
@@ -114,7 +117,7 @@ fn prefix_file(prefix: &File, path: &str) -> io::Result<File> {
 
 // 重放只验证已选入口的原状态，不能用后来出现的另一个产物补签。
 pub(super) fn check_prefix(prefix: &File, path: &str, stamp: &Stamp) -> io::Result<()> {
-    if *stamp != Stamp::capture(&prefix_file(prefix, path)?)? {
+    if stamp.restore(&prefix_file(prefix, path)?)?.is_none() {
         return Err(conflict(format!("向导产物 C:/{path} 已变更")));
     }
     Ok(())
@@ -126,7 +129,7 @@ mod tests {
     use crate::server::game_install::progress::Stage;
     use std::{
         fs::{self, File, write as write_bytes},
-        io::{self, Read, Seek},
+        io::{self, Seek},
         os::unix::fs::symlink,
     };
 
@@ -146,15 +149,14 @@ mod tests {
     }
 
     // 两个分支均读取生产写入的实际 JSONL，避免测试重复实现序列化。
-    fn capture(entry: Entry<'_>, roots: (&File, &File)) -> io::Result<((Seal, Option<Stamp>), String)> {
+    fn capture(entry: Entry<'_>, (game, prefix): (&File, &File)) -> io::Result<((Seal, Option<Stamp>), String)> {
         let mut staged = tempfile::tempfile()?;
         let mut writer = IndexWriter::start(&mut staged, (42, "game", "plan"))?;
-        let product = entry.capture(roots, (&mut writer, &mut super::Meter::start(&|_| {}, Stage::Hashing, (None, None))))?;
+        let meter = &mut super::Meter::start(&|_| {}, Stage::Hashing, (None, None));
+        let product = entry.capture((game, prefix, None), (&mut writer, meter))?;
         writer.finish()?;
         staged.rewind()?;
-        let mut text = String::new();
-        staged.read_to_string(&mut text)?;
-        Ok((product, text))
+        Ok((product, io::read_to_string(staged)?))
     }
 
     #[test]
@@ -168,7 +170,7 @@ mod tests {
         assert!(text.contains("assets.pak") && text.contains("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"));
         assert!(prefix.is_none());
         fs::remove_file(dir.path().join("assets.pak"))?;
-        assert_ne!(before, seal::tree(&game, false)?);
+        assert_ne!(before, seal::tree((&game, None), false)?);
         // 正文入口存在也不等于成功，仍必须符合发布方的独立摘要。
         write_bytes(dir.path().join(GAME_PATH), b"bad")?;
         assert!(capture(entry(None), (&game, &game)).is_err());

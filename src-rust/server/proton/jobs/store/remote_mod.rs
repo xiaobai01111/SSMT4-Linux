@@ -4,7 +4,6 @@
 use super::{Store, history};
 use crate::server::{
     database::{DatabaseResult, first_column},
-    metadata::history::{Changes, Key},
     migoto::remote_mods::Provider,
     proton::jobs::{DownloadJob, Subject, remote_mod::RemoteMod},
     task_cache,
@@ -182,8 +181,7 @@ impl Store {
 
     pub(in super::super) fn settle_remote(&mut self, id: i64, terminal: (&str, Option<&str>)) -> io::Result<DownloadJob> {
         let (phase, error) = terminal;
-        let change = self.remote_transaction("结算远程 Mod 并移入历史", |tx| {
-            let before = Changes::track(tx, Key::Job(id))?;
+        self.remote_transaction("结算远程 Mod 并移入历史", |tx| {
             // 已完成的字节数来自发布屏障前的实测，不需要重新打开已清理的压缩包。
             let inserted = tx.execute(
                 "INSERT INTO install_history(job_id,kind,release_id,phase,display_name,total_bytes,error)
@@ -198,16 +196,14 @@ impl Store {
             }
             // 终态和活动项都属于这一编号；不能提交只完成一半的交接。
             tx.query_row("DELETE FROM remote_mod_jobs WHERE job_id=?1 RETURNING job_id", [id], |_| Ok(()))?;
-            Ok(before.prepare_commit(tx)?)
+            Ok(())
         })?;
-        let protection = change.finish(&self.db);
         // 结算提交失败时保留授权和进度；只有已提交的终态才放弃它们。
         let unused_grant = self.remote.grants.remove(&id);
         drop(unused_grant);
         if self.remote.progress.as_ref().is_some_and(|p| p.id == id) {
             self.remote.progress = None;
         }
-        protection?;
         // 历史索引和终态触发器已提交；回执走与 GET 相同的投影。
         history::lookup(self.connection()?, id)?.ok_or_else(super::changed)
     }

@@ -55,6 +55,22 @@ test('已有令牌只显示状态，保存完成后清空草稿，清除使用�
   expect(document.body.innerHTML).not.toContain(token)
 })
 
+test('只读挂载拒绝保存 GitHub 令牌时保留密码草稿与已配置状态', async () => {
+  const problem = failure('native token refusal')
+  const bridge = vi.fn().mockResolvedValueOnce(true).mockResolvedValueOnce({ ...problem, errorCode: 'CONFIG_READ_ONLY' })
+  const { root, form, input, save } = await mountToken(bridge)
+  await vi.waitFor(() => expect(root.textContent).toContain(t('settings.github.tokenConfigured')))
+  const token = 'fixture-token_private-48'
+  await enter(input, token)
+  submit(form)
+  await notice(`${t('configSave.readOnly')} [诊断 ${problem.operationId}]`)
+  expect(input.value).toBe(token)
+  expect(save.disabled).toBe(false)
+  expect(root.textContent).toContain(t('settings.github.tokenConfigured'))
+  expect(document.body.textContent).not.toContain(token)
+  expect(bridge.mock.calls).toEqual([[], [token]])
+})
+
 test('非法格式和超长令牌不交给宿主；合法重试仍使用安全提示', async () => {
   const bridge = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(failure('宿主保存失败'))
     .mockResolvedValueOnce(true)
@@ -99,4 +115,37 @@ test('读取失败没有伪造匿名状态，重试成功才揭示当前配额',
   button(alert, 'settings.retry').click()
   await vi.waitFor(() => expect(root.textContent).toContain(t('settings.github.anonymousQuota')))
   expect(bridge.mock.calls).toEqual([[], []])
+})
+
+test('换盘拒绝清除令牌时保留已配置状态，不重放请求或显示发布成功', async () => {
+  const bridge = vi.fn().mockResolvedValueOnce(true)
+    .mockResolvedValueOnce({ ...failure('fixture-private-path'), errorCode: 'STORAGE_VOLUME_CHANGED' })
+  const { root } = await mountToken(bridge)
+  await vi.waitFor(() => expect(root.textContent).toContain(t('settings.github.tokenConfigured')))
+  button(root, 'settings.github.clearToken').click()
+  // 换盘提示走公开的原因键，不能把宿主原文或保存成功信息带进界面。
+  const warning = await notice(t('dataRecovery.reason.volumeChanged'))
+  expect(warning.textContent).not.toContain('fixture-private-path')
+  expect(root.textContent).toContain(t('settings.github.tokenConfigured'))
+  expect(bridge.mock.calls).toEqual([[], [null]])
+})
+
+test('发布后读不到 GitHub 状态时，不展示旧配额且只允许重新读取', async () => {
+  const bridge = vi.fn().mockResolvedValueOnce(false)
+    .mockResolvedValueOnce({ ...failure('目录同步失败'), errorCode: 'CONFIG_PUBLISHED_UNSYNCED' })
+    .mockResolvedValueOnce(failure('只读查询失败')).mockResolvedValueOnce(true)
+  const { root, form, input, save } = await mountToken(bridge)
+  await vi.waitFor(() => expect(root.textContent).toContain(t('settings.github.anonymousQuota')))
+  await enter(input, 'fixture-key')
+  submit(form)
+  await notice(t('configSave.unsynced'))
+  // 不能用上一次匿名读数代替发布后的未知状态，也不能鼓励再次发送同一令牌。
+  const pending = await notice(t('configSave.unconfirmed'))
+  expect(root.textContent).not.toContain(t('settings.github.anonymousQuota'))
+  expect(root.textContent).not.toContain(t('settings.github.tokenConfigured'))
+  expect(input.value).toBe('')
+  expect(save.disabled).toBe(true)
+  button(pending, 'configSave.readCurrent').click()
+  await vi.waitFor(() => expect(root.textContent).toContain(t('settings.github.tokenConfigured')))
+  expect(bridge.mock.calls).toEqual([[], ['fixture-key'], [], []])
 })

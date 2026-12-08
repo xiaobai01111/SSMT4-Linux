@@ -1,6 +1,7 @@
 import { createLogger, errorDetails, type LogEntry } from './logging.ts'
 import { boundLogFields } from '../shared/log-fields.ts'
 import { diagnosticEvent, type DiagnosticAction } from '../shared/diagnostics/events.ts'
+import { volumeReason } from '../shared/metadata-status.ts'
 
 type Subject = Pick<LogEntry, 'gameId' | 'taskId' | 'phase'>
 // 窗口、原生助手用 UUID；后台缓存批次用有界十六进制操作号。
@@ -41,7 +42,7 @@ function trimPolls() {
 
 type FailureContext = Subject & { notice: string, polling?: boolean }
 
-type FailureReply = { error: string, operationId?: unknown }
+type FailureReply = { error: string, operationId?: unknown, errorCode?: unknown }
 
 function failureReply(value: unknown): FailureReply | undefined {
   if (!value || typeof value !== 'object') return
@@ -54,6 +55,22 @@ function receivedFailure(reason: unknown) {
   if (reason instanceof Error) return failureReply(reason.cause) ?? { error: reason.message }
   if (typeof reason === 'string') return { error: reason }
   return failureReply(reason)
+}
+
+export function storageVolumeNotice(reason: unknown) {
+  return volumeReason(receivedFailure(reason)?.errorCode)
+}
+
+// 这两种回执都表示公开名称已更新；随后读取只能确认当前值，不能补齐持久化保证。
+export function configPublicationNotice(reason: unknown) {
+  switch (receivedFailure(reason)?.errorCode) {
+    case 'CONFIG_PUBLISHED_UNSYNCED': return 'configSave.unsynced'
+    case 'METADATA_SAVE_UNPROTECTED': return 'configSave.unprotected'
+  }
+}
+
+export function configReadOnlyNotice(reason: unknown) {
+  if (receivedFailure(reason)?.errorCode === 'CONFIG_READ_ONLY') return 'configSave.readOnly'
 }
 
 function hostReference(reply: FailureReply | undefined) {

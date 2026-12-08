@@ -4,10 +4,12 @@
 use super::{
     identity::{Endpoint, FILE_ORIGIN, Origin, Profile, store, supports_deletion},
     observation, offline,
-    payload::{bad_record, validate},
+    payload::{Records, bad_record, validate},
+    rebuild::release_held,
     unavailable, worker,
 };
-use crate::server::metadata::{Item, invalid, scan};
+use crate::server::metadata::{Item, invalid, plan::ReadOnly, scan};
+use rusqlite::Connection;
 use serde_json::Value;
 use std::{io, path::Path};
 
@@ -22,7 +24,7 @@ pub(in crate::server::metadata) fn restore(data: &Path, _: &Path, item: &Item) -
 }
 
 #[derive(Clone, Copy)]
-enum Mode {
+pub(super) enum Mode {
     Preflight,
     Apply,
 }
@@ -31,13 +33,13 @@ enum Mode {
 fn restore_item(data: &Path, item: &Item, mode: Mode) -> io::Result<()> {
     let profile = Profile::locate(data)?;
     let store = store()?;
-    profile.check_binding(data, &store)?;
-    let mut catalog = observation::origins(&store)?;
+    profile.check_binding(&store)?;
+    let mut catalog = observation::origins(&store.db)?;
     catalog.insert(FILE_ORIGIN.into());
     for address in catalog {
         let origin = Origin::new(&address)?;
         if item.key.starts_with(origin.digest.as_str()) {
-            return mode.run(Endpoint { origin: &origin, profile: &profile }, item);
+            return mode.run(&store.db, Endpoint { origin: &origin, profile: &profile }, item);
         }
     }
     Err(unavailable())
@@ -45,25 +47,38 @@ fn restore_item(data: &Path, item: &Item, mode: Mode) -> io::Result<()> {
 
 // 这两个阶段共用身份、候选和现场比较规则；唯一不同是是否允许写入。
 impl Mode {
-    fn run(self, endpoint: Endpoint<'_>, item: &Item) -> io::Result<()> {
+    fn run(self, db: &Connection, endpoint: Endpoint<'_>, item: &Item) -> io::Result<()> {
         let role = endpoint.origin.indexed_role(&item.kind, &item.key)?;
         let next = candidate(item, &role)?;
         let before = offline::confirmed(endpoint, &role).ok_or_else(unavailable)?;
+        endpoint.profile.check_write_mount().map_err(|error| ReadOnly::Target.classify(error))?;
+        let actual = self.change(endpoint, &role, (before.as_ref(), next))?;
+        // 预检不能改缓存；成功发布的回读才会成为本轮后续检查所见的现场。
+        if matches!(self, Self::Apply) {
+            offline::replace(endpoint, actual)?;
+            release_held(db, endpoint.profile, (&item.kind, &item.key))?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn change(
+        self,
+        endpoint: Endpoint<'_>,
+        role: &str,
+        (before, next): (Option<&Value>, Option<&Value>),
+    ) -> io::Result<Records> {
         let verify = matches!(self, Self::Preflight);
-        let change = worker::Change { role: &role, before: before.as_ref(), after: next, verify_only: verify.then_some(true) };
+        let change = worker::Change { role, before, after: next, verify_only: verify.then_some(true) };
         // Electron 事务会比较它看到的严格原值，不仅凭之前的离线快照覆盖。
         let actual = worker::run(endpoint, Some(change))?;
         let (expected, failure) =
-            if verify { (before.as_ref(), "Chromium 预检期间源值已改变") } else { (next, "Chromium 写入后回读不符") };
-        let read_back = actual.records.get(&role);
-        if actual.blocked(&role) || !scan::equivalent(read_back, expected) {
+            if verify { (before, "Chromium 预检期间源值已改变") } else { (next, "Chromium 写入后回读不符") };
+        let read_back = actual.records.get(role);
+        if actual.blocked(role) || !scan::equivalent(read_back, expected) {
             return Err(invalid(failure));
         }
-        // 预检不能改缓存；成功发布的回读才会成为本轮后续检查所见的现场。
-        if !verify {
-            offline::replace(endpoint, actual);
-        }
-        Ok(())
+        endpoint.profile.verify_handoff()?;
+        Ok(actual)
     }
 }
 

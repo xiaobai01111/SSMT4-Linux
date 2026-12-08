@@ -1,0 +1,11 @@
+# 未声明 [api] 的历史组件清单继续使用原提供方地址。
+[api]
+github_releases = "https://api.github.com/repos"
+forgejo_releases = "https://{host}/api/v1/repos"
+gitlab_releases = "https://gitlab.com/api/v4/projects"
+
+# 旧清单没有 package_type；按原提供方、主机和仓库识别 WineHQ 源码镜像。
+[source_only]
+provider = "forgejo_releases"
+host = "codeberg.org"
+repo = "vkd3d/vkd3d"

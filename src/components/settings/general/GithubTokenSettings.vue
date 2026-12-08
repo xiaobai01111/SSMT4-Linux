@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics/operations'
+import { configPublicationNotice, configReadOnlyNotice, handledFailure, storageVolumeNotice } from '@/diagnostics/operations'
 import { showNotification } from '@/features/feedback/notifications'
 import 'daisyui/components/button.css'
 import 'daisyui/components/input.css'
@@ -11,6 +11,7 @@ const draft = ref('')
 const configured = ref<boolean>()
 const busy = ref(false)
 const readError = ref('')
+const unconfirmed = computed(() => readError.value === 'configSave.unconfirmed')
 const tokenInput = useTemplateRef<HTMLInputElement>('tokenInput')
 const invalid = ref(false)
 const title = () => t('settings.github.token')
@@ -18,8 +19,10 @@ const title = () => t('settings.github.token')
 useFeedbackNotice(() => {
   if (!bridge) return { type: 'info', title: title(), text: t('settings.github.desktopOnly'), persistent: true }
   if (readError.value) return {
-    type: 'error', title: title(), text: t(readError.value),
-    action: configured.value === undefined ? { label: t('settings.retry'), run: () => access(), disabled: () => busy.value } : undefined,
+    type: unconfirmed.value ? 'warning' : 'error', title: title(), text: t(readError.value), persistent: unconfirmed.value,
+    action: configured.value === undefined ? {
+      label: t(unconfirmed.value ? 'configSave.readCurrent' : 'settings.retry'), run: () => access(), disabled: () => busy.value,
+    } : undefined,
   }
 })
 useFeedbackNotice(() => invalid.value ? {
@@ -39,9 +42,9 @@ function save() {
   void access(input.value)
 }
 
-// 草稿只保留在当前表单，操作成功后清空；已有令牌不会从助手回填到页面。
+// 已发布的操作清空草稿；已有令牌不会从助手回填到页面。
 async function access(...args: [] | [string | null]) {
-  if (!bridge || busy.value) return
+  if (!bridge || busy.value || (args.length && unconfirmed.value)) return
   busy.value = true
   const fallback = 'settings.github.accessFailed'
   try {
@@ -54,11 +57,20 @@ async function access(...args: [] | [string | null]) {
       invalid.value = false
     }
   } catch (cause) {
+    const published = args.length && configPublicationNotice(cause)
+    const refused = args.length && configReadOnlyNotice(cause)
     const notice = cause === null ? fallback : handledFailure('github_token', cause, {
-      notice: fallback, phase: args.length ? 'save' : 'read',
+      notice: published || refused || storageVolumeNotice(cause) || fallback, phase: args.length ? 'save' : 'read',
     })
-    if (args.length) showNotification('error', title(), t(notice))
-    else readError.value = notice
+    if (published) {
+      draft.value = ''
+      invalid.value = false
+      const actual = await bridge.githubToken().catch(() => null)
+      configured.value = typeof actual === 'boolean' ? actual : undefined
+      readError.value = configured.value === undefined ? 'configSave.unconfirmed' : ''
+    }
+    if (args.length) showNotification(published ? 'warning' : 'error', title(), t(notice))
+    else if (!unconfirmed.value) readError.value = notice
   } finally {
     busy.value = false
   }
@@ -75,12 +87,13 @@ onMounted(() => access())
       <div class="token-controls">
         <input id="github-token" ref="tokenInput" v-model.trim="draft" class="input input-sm" type="password" dir="ltr"
           autocomplete="off" spellcheck="false" maxlength="256" required pattern="[A-Za-z0-9_\-]+"
-          :disabled="busy" :aria-invalid="invalid" :aria-describedby="invalid ? 'github-token-help github-token-error' : 'github-token-help'"
+          :disabled="busy || unconfirmed" :aria-invalid="invalid" :aria-describedby="invalid ? 'github-token-help github-token-error' : 'github-token-help'"
           @input="invalid = false" />
-        <button class="btn btn-sm btn-primary" type="submit" :disabled="busy || !draft">{{ t('settings.github.save') }}</button>
+        <button class="btn btn-sm btn-primary" type="submit" :disabled="busy || unconfirmed || !draft">{{ t('settings.github.save') }}</button>
         <button v-if="configured" class="btn btn-sm btn-ghost" type="button" :disabled="busy" @click="access(null)">{{ t('settings.github.clearToken') }}</button>
       </div>
       <p v-if="configured !== undefined" role="status">{{ t(configured ? 'settings.github.tokenConfigured' : 'settings.github.anonymousQuota') }}</p>
+      <p v-else-if="unconfirmed" role="status">{{ t('configSave.unconfirmed') }}</p>
     </form>
   </AppearanceGroup>
 </template>

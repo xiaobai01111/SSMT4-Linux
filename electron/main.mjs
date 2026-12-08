@@ -4,22 +4,18 @@ import { writeFileSync } from 'node:fs'
 import { enableLocalDumps, openDesktopLog } from './desktop/diagnostics/bindings.mjs'
 import { createMainWindow } from './desktop/main-window.mjs'
 import { accessPreferences } from './desktop/preferences.mjs'
+import { execDesktop, hasDesktopSupervisor, watchWindowShutdown } from './desktop/launcher.mjs'
 import { openMetadataSession } from './desktop/metadata.mjs'
 import { downloadCenter } from './downloads/download-center.mjs'
 import { gameMediaScheme } from './library/game-media.mjs'
 
-// 在 Chromium 就绪前声明视频流支持，具体文件读取在窗口创建后授权。
-protocol.registerSchemesAsPrivileged([{ scheme: gameMediaScheme, privileges: { standard: true, stream: true } }])
-
 const loadFailure = { event: 'window_load_failed', code: 'ELECTRON_LOAD_WINDOW', message: '装载桌面窗口失败' }
 const preferencesFailure = { event: 'preferences_failed', code: 'ELECTRON_PREFERENCES', message: '读写界面偏好失败' }
-const sessionFailure = { event: 'metadata_session_lost', code: 'ELECTRON_METADATA_SESSION', message: '原生元数据会话中断' }
 const downloadShutdownFailure = { event: 'download_shutdown_failed', code: 'ELECTRON_DOWNLOAD_SHUTDOWN', message: '下载中心未正常关闭' }
 // 在 Chromium 就绪和日志助手取得目录租约之前确定本次使用的布局。
 const startup = new AbortController()
 let logger
 let windowLifecycle
-let directRestart = false
 let startupStorage
 let quitRequested = false
 let shuttingDown = false
@@ -45,20 +41,17 @@ function requestQuit() {
 }
 
 function configureProfile() {
-  startupStorage = openMetadataSession(app.getAppPath(), error => fail(sessionFailure, error))
+  startupStorage = openMetadataSession()
   const { profile } = startupStorage
+  if (app.commandLine.getSwitchValue('user-data-dir') !== profile) throw new Error('Chromium 档案与原生回执不符')
   app.setPath('userData', profile)
   app.setPath('sessionData', profile)
 }
 
 function restartForStorage() {
-  // 宿主等待下载服务、开发服务器和日志关闭后再进入下一轮；独立 Electron 自行重启。
+  // 宿主等待 Chromium、下载服务和日志关闭后再进入下一轮。
   if (quitRequested) return
-  if (process.env.SSMT4_METADATA_HANDSHAKE !== undefined) {
-    writeFileSync(process.env.SSMT4_RESTART_FILE, 'restart', { flag: 'wx', mode: 0o600 })
-  } else {
-    directRestart = true
-  }
+  writeFileSync(process.env.SSMT4_RESTART_FILE, 'restart', { flag: 'wx', mode: 0o600 })
   requestQuit()
 }
 
@@ -102,11 +95,11 @@ async function openWindow(initial) {
   windowLifecycle = view.lifecycle
   browserStorage = view.browserStorage
   await view.window.loadURL(view.page.href)
-  if (startupStorage.mode === 'normal') void operations('electron')('INFO', 'window_loaded', '桌面窗口已载入')
+  void operations('electron')('INFO', 'window_loaded', '桌面窗口已载入')
 }
 
 async function drainDownloads() {
-  // 直启下载助手收到 EOF 后可能仍在安装；必须等它释放数据库再结束原生会话。
+  // 页面卸载后排空本轮下载请求，再交还原生会话。
   try {
     return await downloads?.shutdown() !== false
   } catch (error) {
@@ -135,22 +128,16 @@ async function shutdown() {
   const downloadsClosed = await drainDownloads()
   const logsClosed = await drainLogs()
   const clean = browserClosed === true && downloadsClosed && logsClosed && exitCode === 0
-  try { await startupStorage?.close(clean) } catch {
+  try { await startupStorage.close(clean) } catch {
     console.error(localLogLine('ERROR', 'electron', '元数据关闭校验未完成'))
   }
   // 启动失败同样等待日志关闭，状态码由外层 Rust 监督进程读取。
-  if (directRestart && exitCode === 0) app.relaunch()
   app.exit(exitCode)
 }
 
 function fail(context, error) {
   if (fatalReport || shuttingDown) return
   exitCode = 1
-  if (startupStorage?.mode !== 'normal') {
-    console.error(localLogLine('ERROR', 'electron', context.message))
-    requestQuit()
-    return
-  }
   // 窗口装载之前也可能出错。先登记报告，再请求退出，避免 will-quit 抢先关闭通道。
   fatalReport = loggingChannel().then(channel => {
     logger = channel
@@ -159,11 +146,12 @@ function fail(context, error) {
   requestQuit()
 }
 
-async function normalPreferences() {
+async function prepareWindow() {
   logger = await loggingChannel()
   if (quitRequested) return
   // 先确定活动目录并取得日志租约，再启动唯一的下载宿主，与窗口生命周期无关。
-  downloads = downloadCenter(app.getAppPath(), logger)
+  const available = startupStorage.databaseReady && process.env.SSMT4_PROTON_SOCKET !== undefined
+  downloads = downloadCenter(app.getAppPath(), logger, available)
   await app.whenReady()
   if (quitRequested) return
   // 在转储询问和首个窗口之前恢复语言与关窗策略。
@@ -175,50 +163,67 @@ async function normalPreferences() {
 
 async function launch() {
   try {
-    configureProfile()
-    // 恢复模式用独立档案，不读取常规偏好，也不启动日志与下载助手。
-    const initial = startupStorage.mode === 'recovery' ? await app.whenReady() : await normalPreferences()
-    await openWindow(initial)
+    await openWindow(await prepareWindow())
   } catch (error) {
     // 正常退出中 loadURL 也可能因窗口已销毁而拒绝。
     if (!quitRequested) fail(loadFailure, error)
   }
 }
 
-app.on('before-quit', event => {
-  if (windowLifecycle?.beforeQuit(event)) return
-  quitRequested = true
-  if (!browserStorage || browserClosed !== undefined) return
-  event.preventDefault()
-  closingBrowser ??= Promise.resolve().then(() => browserStorage.close()).then(
-    closed => { browserClosed = closed === true },
-    () => { browserClosed = false },
-  ).then(() => app.quit())
-})
-// Chromium 的辅助进程不等于渲染器。只将明确的 crash 或 OOM 通知写成崩溃证据。
-app.on('child-process-gone', (_event, details) => {
-  if (!logger || shuttingDown || details.reason === 'clean-exit') return
-  const crash = ['crashed', 'oom'].includes(details.reason)
-  void logger.electron({
-    level: crash ? 'ERROR' : 'WARN', module: 'electron', target: crash ? 'electron.crash' : 'electron.lifecycle',
-    event: crash ? 'child_crash' : 'child_exit', message: 'Chromium 子进程退出',
-    fields: { component: details.type, reason: details.reason, exitCode: details.exitCode },
-  }).catch(reportTransportFault)
-})
-app.on('window-all-closed', requestQuit)
-app.on('will-quit', event => {
-  // will-quit 在页面卸载后触发，因此此时不会再产生新的渲染器日志。
-  event.preventDefault()
-  void shutdown()
-})
-// 终端信号可能在窗口创建前到来，沿用同一条有时限的关闭路径。
-for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM']) {
-  process.on(signal, requestQuit)
+function start() {
+  let earlyFailure = 'ELECTRON_DESKTOP_HANDOFF 交接原生桌面启动器失败'
+  try {
+    if (!hasDesktopSupervisor()) return execDesktop(app.getAppPath())
+    earlyFailure = 'ELECTRON_DESKTOP_BOOTSTRAP 初始化桌面运行环境失败'
+    // 宿主请求与普通关窗走同一封存路径，在日志或页面就绪前也可以接收。
+    watchWindowShutdown(requestQuit)
+    configureProfile()
+  } catch {
+    // 此时可能没有宿主，不能把路径、握手回执或异常正文直接写到 stderr。
+    console.error(localLogLine('ERROR', 'electron', earlyFailure))
+    app.exit(1)
+    return
+  }
+
+  // 在 Chromium 就绪前声明视频流支持，具体文件读取在窗口创建后授权。
+  protocol.registerSchemesAsPrivileged([{ scheme: gameMediaScheme, privileges: { standard: true, stream: true } }])
+  app.on('before-quit', event => {
+    if (windowLifecycle?.beforeQuit(event)) return
+    quitRequested = true
+    if (!browserStorage || browserClosed !== undefined) return
+    event.preventDefault()
+    closingBrowser ??= Promise.resolve().then(() => browserStorage.close()).then(
+      closed => { browserClosed = closed === true },
+      () => { browserClosed = false },
+    ).then(() => app.quit())
+  })
+  // Chromium 的辅助进程不等于渲染器。只将明确的 crash 或 OOM 通知写成崩溃证据。
+  app.on('child-process-gone', (_event, details) => {
+    if (!logger || shuttingDown || details.reason === 'clean-exit') return
+    const crash = ['crashed', 'oom'].includes(details.reason)
+    void logger.electron({
+      level: crash ? 'ERROR' : 'WARN', module: 'electron', target: crash ? 'electron.crash' : 'electron.lifecycle',
+      event: crash ? 'child_crash' : 'child_exit', message: 'Chromium 子进程退出',
+      fields: { component: details.type, reason: details.reason, exitCode: details.exitCode },
+    }).catch(reportTransportFault)
+  })
+  app.on('window-all-closed', requestQuit)
+  app.on('will-quit', event => {
+    // will-quit 在页面卸载后触发，因此此时不会再产生新的渲染器日志。
+    event.preventDefault()
+    void shutdown()
+  })
+  // 终端信号可能在窗口创建前到来，沿用同一条有时限的关闭路径。
+  for (const signal of ['SIGHUP', 'SIGINT', 'SIGTERM']) {
+    process.on(signal, requestQuit)
+  }
+  // 主进程异常时同样返回失败，防止 Electron 的默认异常对话框阻塞无人值守的退出。
+  for (const name of ['uncaughtException', 'unhandledRejection']) {
+    process.on(name, error => fail({
+      event: 'main_exception', target: 'electron.crash', level: 'FATAL', code: 'ELECTRON_MAIN_EXCEPTION', message: '桌面主进程发生未处理异常',
+    }, error))
+  }
+  void launch()
 }
-// 主进程异常时同样返回失败，防止 Electron 的默认异常对话框阻塞无人值守的退出。
-for (const name of ['uncaughtException', 'unhandledRejection']) {
-  process.on(name, error => fail({
-    event: 'main_exception', target: 'electron.crash', level: 'FATAL', code: 'ELECTRON_MAIN_EXCEPTION', message: '桌面主进程发生未处理异常',
-  }, error))
-}
-void launch()
+
+start()

@@ -1,7 +1,11 @@
-import { expect, vi } from 'vitest'
+import { ElNotification } from 'element-plus'
+import type { Pinia } from 'pinia'
+import { expect, onTestFinished, vi } from 'vitest'
 import { nextTick } from 'vue'
+import type { DownloadJob, ProtonReply } from '@/desktop/bridge'
 import type { MigotoBridge, MigotoOptions, MigotoSnapshot, MigotoVersion } from '@/features/mods/migoto'
 import { uiText } from '@/shared/ui-text'
+import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
 
 export const core = 'xxmi-libs'
 // 模拟宿主的十进制任务标识，以暴露任何转换为 JS number 时的截断。
@@ -20,7 +24,18 @@ export const gimi = {
 export const srmi = {
   id: 'srmi', name: 'SRMI', repo: 'SpectrumQT/SRMI-Package', gameId: 'honkai-star-rail', options,
 }
-export const snapshot: MigotoSnapshot = { enabled: false, dataDir: '/launcher/data/', importers: [gimi, srmi] }
+export const snapshot: MigotoSnapshot = { enabled: true, dataDir: '/launcher/data/', importers: [gimi, srmi] }
+export const projectBunny = { importer: 'projectbunny', argument: '-use-d3d12', version: 'v1.3.28', sha256: 'a'.repeat(64) }
+export const zzmidx12 = { id: 'zzmidx12', version: 'V0.1.0', sha256: 'c7d1c9eb82fc6b547e3950e16e98033f22edb7112cac3555fca17605d0024c06' } as const
+export const wwmi = {
+  id: 'wwmi', name: 'WWMI', repo: 'SpectrumQT/WWMI-Package', gameId: 'wuthering-waves', options,
+  dx12Status: { importer: 'wwmi-dx12-rt', version: 'v1.0.8' } as const,
+}
+export const wwmiDx12 = {
+  package: 'wwmi-dx12', version: 'v2026.11.2', size: 22909969,
+  sha256: 'd89e731ea32ed0af6fdce6cee276294b3ca06aaba3d763fda99f4179fdf82eef',
+  runtimeSha256: '54be2dacca76cc31813c313d3cf2456db746505c01d7b24cd9bb7467ae04215d',
+} as const
 
 // 使用可复现的宿主诊断号，检查私有错误原文没有泄露到界面。
 export const failure = { error: 'private host path /srv/migoto/registry', operationId: 'a-1-2' }
@@ -30,6 +45,8 @@ export const t = (key: string, params?: Record<string, string | number>) => uiTe
 export function version(version: string, traits: Partial<Omit<MigotoVersion, 'version'>> = {}): MigotoVersion {
   return { version, size: 2048, publishedAt: '2026-02-01T23:30:00-02:00', ...traits }
 }
+
+export const originalRelease = version(wwmiDx12.version, { size: wwmiDx12.size, sha256: wwmiDx12.sha256, publishedAt: '2026-11-20T21:55:52Z' })
 
 // 写操作没有通用成功回执；用例必须声明宿主实际保存或拒绝的状态。
 export function desktopMigoto(initial = snapshot) {
@@ -89,4 +106,31 @@ export async function setValue(control: HTMLInputElement | HTMLSelectElement, va
 export function expectFailure(alert: Element, key: string) {
   expect(alert.textContent).toContain(`${t(key)} [诊断 ${failure.operationId}]`)
   expect(alert.textContent).not.toContain(failure.error)
+}
+
+export function job(jobId: string, source: string, tag: string): DownloadJob {
+  return { jobId, kind: 'migoto', releaseId: `${source}:${tag}`, name: tag, phase: 'queued',
+    received: 0, total: null, bytesPerSecond: 0, etaSeconds: null, processedEntries: null, error: null }
+}
+
+// 活动队列和结算记录是不同宿主分页；完成时要把任务从前者移到后者。
+export function desktopDownloads(active: DownloadJob[] = [], history: DownloadJob[] = []) {
+  const rows = { active, history }
+  const downloads = {
+    list: vi.fn(async (scope: 'active' | 'history') => ({ value: { items: rows[scope], nextCursor: null, historyRevision: '1' } })),
+    enqueueMigoto: vi.fn<(source: string, tag: string) => Promise<ProtonReply<DownloadJob>>>(),
+  }
+  return { rows, downloads }
+}
+
+export function restoreJobs(pinia: Pinia) {
+  // 根应用负责订阅下载队列；独立挂载仍使用同一真实仓库和轮询生命周期。
+  const jobs = useVersionJobsStore(pinia)
+  jobs.restore()
+  onTestFinished(async () => {
+    jobs.stop()
+    ElNotification.closeAll()
+    await vi.waitFor(() => expect(document.querySelector('.el-notification')).toBeNull())
+  })
+  return jobs
 }

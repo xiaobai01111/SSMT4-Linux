@@ -29,6 +29,13 @@ impl User {
         self.0.path().join(".SSMT4-Linux/config")
     }
 
+    fn bind_roots(&self) -> TestResult {
+        let output = self.command().args(["ui-preferences", "github-token"]).output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, b"false");
+        Ok(())
+    }
+
     /// 两种历史目录均用与子进程一致的临时 HOME 构造。
     fn legacy(&self, base: &str) -> PathBuf {
         self.0.path().join(base).join("ssmt4-linux")
@@ -85,7 +92,7 @@ fn assert_file(path: &Path, expected: &[u8]) -> TestResult {
 #[test]
 fn desktop_preferences_preserve_unedited_fields() -> TestResult {
     let user = User::new()?;
-    fs::create_dir_all(user.current())?;
+    user.bind_roots()?;
     let file = user.current().join("global.conf");
     let original = [GLOBAL, b"showPlugins=true\n"].concat();
     seed(&file, &original)?;
@@ -129,6 +136,23 @@ fn desktop_preferences_preserve_unedited_fields() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn desktop_settings_queries_do_not_migrate_the_config() -> TestResult {
+    let user = User::new()?;
+    user.bind_roots()?;
+    let file = user.current().join("global.conf");
+    let legacy = b"version=1\nlocale=en\nhome_game_ids=first\nhome_game_selected=first\n";
+    seed(&file, legacy)?;
+    for (args, key, expected) in [(&[][..], "language", "en"), (&["home-games"][..], "selected", "first")] {
+        let reply = user.command().arg("ui-preferences").args(args).output()?;
+        assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+        let settings: serde_json::Value = serde_json::from_slice(&reply.stdout)?;
+        assert_eq!(settings[key], expected);
+        assert_file(&file, legacy)?;
+    }
+    Ok(())
+}
+
 /// 令牌跨助手进程生效，状态回执、普通偏好和格式诊断都不能回显私密输入。
 #[test]
 fn github_token_persists_privately_until_cleared() -> TestResult {
@@ -141,6 +165,8 @@ fn github_token_persists_privately_until_cleared() -> TestResult {
     };
     let file = user.current().join("github.token");
     assert_eq!(invoke(&[], b"")?.stdout, b"false");
+    let sidecar = file.with_added_extension("tmp");
+    seed(&sidecar, b"unrelated GitHub sidecar")?;
     for sample in [b"test_first".as_slice(), b"test_replacement"] {
         let saved = invoke(&["save"], sample)?;
         assert!(saved.status.success());
@@ -163,8 +189,35 @@ fn github_token_persists_privately_until_cleared() -> TestResult {
     assert!(!String::from_utf8_lossy(&prefs.stdout).contains("test_replacement"));
     assert_eq!(invoke(&["clear"], b"")?.stdout, b"false");
     assert!(!file.try_exists()?);
+    assert_file(&sidecar, b"unrelated GitHub sidecar")?;
     assert_eq!(invoke(&[], b"")?.stdout, b"false");
     Ok(())
+}
+
+#[test]
+fn nexus_token_saves_privately_beside_an_unrelated_directory() -> TestResult {
+    use serde_json::{Value, json};
+    let user = User::new()?;
+    user.bind_roots()?;
+    let file = user.current().join("nexus.token");
+    let sidecar = file.with_added_extension("tmp");
+    fs::create_dir_all(&sidecar)?;
+    seed(&sidecar.join("keep"), b"unrelated Nexus sidecar")?;
+    let invoke = |operation: Value| -> TestResult {
+        let mut child = user.command().args(["ui-migoto", "remote-mods"]).stdin(Stdio::piped()).spawn()?;
+        serde_json::to_writer(child.stdin.take().expect("测试输入管道"), &json!({"game":"fixture","operation":operation}))?;
+        let output = child.wait_with_output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, b"true");
+        assert!(output.stderr.is_empty());
+        Ok(())
+    };
+    for sample in ["fixture-nexus-first", "fixture-nexus-replacement"] {
+        invoke(json!({"kind":"save-nexus-token","token":sample}))?;
+        assert_file(&file, sample.as_bytes())?;
+        assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+    }
+    assert_file(&sidecar.join("keep"), b"unrelated Nexus sidecar")
 }
 
 /// 档案引导失败可能留下 Chromium 数据，再次启动仍使用活动配置。
@@ -176,7 +229,7 @@ fn chromium_files_do_not_block_default_config() -> TestResult {
     fs::create_dir(chromium.join("GPUPersistentCache"))?;
     seed(&chromium.join("Local State"), b"{}")?;
     // 正式配置已存在时，这组文件曾触发新旧位置冲突。
-    fs::create_dir_all(user.current())?;
+    user.bind_roots()?;
     seed(&user.current().join("global.conf"), GLOBAL)?;
 
     started(user.command().output()?);
@@ -213,7 +266,7 @@ fn legacy_locations_stay_unused() -> TestResult {
 #[test]
 fn orphaned_database_journal_stops_startup() -> TestResult {
     let user = User::new()?;
-    fs::create_dir_all(user.current())?;
+    user.bind_roots()?;
     let journal = user.current().join("ssmt4.sqlite3-shm");
     seed(&journal, b"original SHM")?;
     blocked(user.command().output()?, "缺少可核验的主库");
@@ -258,17 +311,27 @@ fn redirected_current_paths_do_not_modify_targets() -> TestResult {
     seed(&other.join(DB), b"unrelated")?;
 
     let config = user.current();
-    fs::create_dir_all(config.parent().expect("主数据目录"))?;
+    // 实际登记当前根之后才换目录，失败不能来自单纯未初始化。
+    user.bind_roots()?;
+    let original = user.0.path().join("original-config");
+    let parked = fs::rename(&config, &original);
+    parked?;
     // 首先拒绝配置目录链接，再用同一个目标验证主库链接。
     symlink(&other, &config)?;
-    blocked(user.command().output()?, "配置目录不可核验");
+    let blocked_link = user.command().args(["ui-preferences", "github-token"]).output()?;
+    assert!(!blocked_link.status.success());
+    assert!(blocked_link.stdout.is_empty());
     assert_eq!(fs::read_link(&config)?, other);
     fs::remove_file(&config)?;
-    fs::create_dir(&config)?;
+    // 改名归还登记时的目录身份，第二次只改变主库的文件类型。
+    let restored = fs::rename(original, &config);
+    restored?;
     symlink(other.join(DB), config.join(DB))?;
     blocked(user.command().output()?, DB);
     assert_eq!(fs::read_link(config.join(DB))?, other.join(DB));
+    // 两次拒绝都必须保留目标目录的原始文件与成员清单。
     assert_file(&other.join(DB), b"unrelated")?;
+    assert_eq!(fs::read_dir(&other)?.count(), 1);
     Ok(())
 }
 
@@ -314,7 +377,7 @@ fn rejects_redirected_or_writable_control_directories() -> TestResult {
 fn permission_denial_stops_initialization_and_allows_retry() -> TestResult {
     let user = User::new()?;
     let config = user.current();
-    fs::create_dir_all(&config)?;
+    user.bind_roots()?;
     seed(&config.join("global.conf"), GLOBAL)?;
     fs::set_permissions(&config, fs::Permissions::from_mode(0o000))?;
     let mut child = user.command();
@@ -325,7 +388,7 @@ fn permission_denial_stops_initialization_and_allows_retry() -> TestResult {
     }
     let failed = child.output();
     fs::set_permissions(&config, fs::Permissions::from_mode(0o700))?;
-    blocked(failed?, "Permission denied");
+    blocked(failed?, "permission denied");
     assert!(!config.join(DB).try_exists()?);
     started(user.command().output()?);
     assert_file(&config.join("global.conf"), GLOBAL)?;

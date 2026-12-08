@@ -68,3 +68,25 @@ test('视频在真实播放事件前保留底图，编辑时暂停并在退出�
   expect(video.classList.contains('video-ready')).toBe(false)
   expect(root.querySelector('img[src="/game.png"]')).not.toBeNull()
 })
+
+test('同窗口重新挂载已解码壁纸时首帧直接呈现，不再重新解码或闪出纯色底', async () => {
+  const decode = vi.spyOn(HTMLImageElement.prototype, 'decode').mockResolvedValue(undefined)
+  onTestFinished(() => decode.mockRestore())
+
+  const visible = ref(true)
+  const component = () => visible.value ? h(ContentBackdrop, { source: '/cached.png' }) : null
+  const { root } = await mountSurface(component)
+
+  await vi.waitFor(() => expect(root.querySelector('img[src="/cached.png"]')).not.toBeNull())
+  expect(decode).toHaveBeenCalledTimes(1)
+
+  // 模拟切换路由离开再回到原页面，同窗口内复用已解码记录。
+  visible.value = false
+  await nextTick()
+  expect(root.querySelector('img')).toBeNull()
+
+  visible.value = true
+  await nextTick()
+  expect(root.querySelector('img[src="/cached.png"]')).not.toBeNull()
+  expect(decode).toHaveBeenCalledTimes(1)
+})

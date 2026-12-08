@@ -3,14 +3,12 @@
 
 use super::{Area, ROOT_UNKNOWN};
 use crate::server::{
-    config::{DATABASE_FILE, check_storage_database},
     database::Database,
-    filesystem::{UserDirs, open_existing},
+    filesystem::UserDirs,
     resource_updater::{Games, Store, bootstrap},
 };
 use rusqlite::{Error, ErrorCode};
-use rustix::fs::{AtFlags, FileType, fstat, statat};
-use std::{error::Error as StdError, fs::File, io, path::Path};
+use std::{error::Error as StdError, io};
 
 pub(crate) fn cache_recovery_ready() -> io::Result<bool> {
     if crate::development_resources().is_some() {
@@ -26,7 +24,8 @@ pub(crate) fn cache_recovery_ready() -> io::Result<bool> {
 
 fn probe() -> io::Result<bool> {
     let dirs = UserDirs::current()?;
-    let located = Area::locate(&dirs.data_dir().join("cache"));
+    let data_path = dirs.data_dir().join("cache");
+    let located = Area::locate_in(&data_path, dirs.open_data_dir()?);
     let area = located.map_err(unavailable)?.ok_or_else(|| missing("资源恢复区缺失"))?;
     // 与业务一致先借活动资源根，再借恢复区。第二把锁忙时第一把一并释放。
     let Some(disk) = area.lease().map_err(unavailable)? else {
@@ -34,7 +33,7 @@ fn probe() -> io::Result<bool> {
     };
     // 等到取得实际业务锁才读 SQLite 阶段。打开数据库时不创建库或迁移历史。
     area.named(Some(&disk))?;
-    let mut db = active_database(&dirs.config_dir())?;
+    let mut db = Database::open_recovery_in(&dirs.open_config_root()?).map_err(io::Error::other)?;
     let (ledger, games) = bootstrap::resume_existing(&disk, &mut db)?.ok_or_else(|| missing("活动资源目录缺失或尚未就绪"))?;
     // 若是原树放回，接管步骤必须同步活动资源名所在的真实父目录。
     let disk = disk.with_data(area.data.try_clone()?, None);
@@ -47,31 +46,6 @@ fn probe() -> io::Result<bool> {
     // 即使对账返回成功，也须重查活动名字，防止期间整树被换下而将旧树报告为就绪。
     area.named(Some(&store.disk))?;
     Ok(true)
-}
-
-fn active_database(path: &Path) -> io::Result<Database> {
-    let directory = open_existing(path).map_err(unavailable)?;
-    check_storage_database(&directory)?;
-    let before = database_identity(&directory)?;
-    // SQLite 必须从真实名称定位同目录 WAL。用 stat 固定身份，避免额外打开后关闭文件影响进程锁。
-    let db = Database::open_recovery_at(&path.join(DATABASE_FILE)).map_err(io::Error::other)?;
-    let held = fstat(&directory)?;
-    let current = open_existing(path)?;
-    let named = fstat(&current)?;
-    // 返回连接前同时比较配置父目录和 SQLite 主文件，覆盖两种可能的路径改绑。
-    if (held.st_dev, held.st_ino) != (named.st_dev, named.st_ino) || before != database_identity(&current)? {
-        return Err(io::Error::other("核对期间活动资源数据库位置发生变化"));
-    }
-    Ok(db)
-}
-
-fn database_identity(directory: &File) -> io::Result<(u64, u64)> {
-    // 路径存在也可能是 FIFO、设备或链接，它们都不属于活动 SQLite。
-    let entry = statat(directory, DATABASE_FILE, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(entry.st_mode) != FileType::RegularFile {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "资源业务数据库不是普通文件"));
-    }
-    Ok((entry.st_dev, entry.st_ino))
 }
 
 fn missing(reason: &str) -> io::Error {
@@ -99,6 +73,7 @@ fn busy(error: &io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::filesystem::open_existing;
     use crate::server::{
         cache_management::in_test_home,
         config::Config,
@@ -119,7 +94,7 @@ mod tests {
     fn fixture() -> io::Result<(Disk, Database)> {
         // 只让原业务创建活动目录和迁移库，门禁与空或未初始化的状态保持可区分。
         let config = Config::for_user()?;
-        let db = Database::open_at(&config.directory().join(DATABASE_FILE)).map_err(io::Error::other)?;
+        let db = Database::open_user_at(config.directory_handle(), true).map_err(io::Error::other)?;
         Ok((Disk::current(config)?, db))
     }
 

@@ -9,7 +9,11 @@ use super::{
 };
 use crate::server::game_install::progress::Stage;
 use crate::server::game_install::progress::{Meter, Report};
-use crate::server::{download::DownloadManager, filesystem::descriptor, task_cache};
+use crate::server::{
+    download::DownloadManager,
+    filesystem::{descriptor, storage_volume},
+    task_cache,
+};
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 use sha2::Digest;
 use std::{
@@ -43,6 +47,14 @@ impl Stamp {
             modified: (m.mtime(), m.mtime_nsec()),
             changed: (m.ctime(), m.ctime_nsec()),
         })
+    }
+
+    // 只有从磁盘恢复的印记使用历史卷号；交给本进程的证明仍使用实时设备号。
+    pub(in crate::server::game_install) fn restore(self, file: &File) -> io::Result<Option<Self>> {
+        let current = Self::capture(file)?;
+        let agrees = current == Self { device: current.device, ..self }
+            && (current.device == self.device || storage_volume::same_device(file, self.device)?);
+        Ok(agrees.then_some(current))
     }
 }
 

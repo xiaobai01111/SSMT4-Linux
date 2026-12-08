@@ -1,6 +1,7 @@
 //! 启动实际发布入口，使用独立用户目录；并发用例中的每一个子进程都有自己的 SQLite 连接。
 
 mod database_cli;
+mod database_startup;
 mod migration_fixture;
 #[cfg(ssmt4_database_dev)]
 mod onboarding;
@@ -9,6 +10,7 @@ use rusqlite::{Connection, TransactionBehavior};
 use std::{
     error::Error,
     fs, io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -26,7 +28,7 @@ struct App {
 impl App {
     fn new() -> io::Result<Self> {
         // 独立目录也用于保存 Config，测试不能接触运行者的 HOME。
-        let dir = tempfile::tempdir()?;
+        let dir = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o700)).tempdir()?;
         let root = dir.path().join(".SSMT4-Linux/config");
         fs::create_dir_all(&root)?;
         Ok(Self { dir, root })
@@ -34,6 +36,13 @@ impl App {
 
     fn database(&self) -> PathBuf {
         self.root.join("ssmt4.sqlite3")
+    }
+
+    fn bind_roots(&self) -> TestResult {
+        let output = self.command().args(["ui-preferences", "github-token"]).output()?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        assert_eq!(output.stdout, b"false");
+        Ok(())
     }
 
     /// 工作目录没有源码和迁移资源，进程只能使用构建时嵌入的迁移。
@@ -81,6 +90,10 @@ fn packaged_startup_uses_embedded_sql_and_preserves_history() -> TestResult {
     let (app, db) = fresh_database()?;
     let first = migration_stamp(&db)?;
     assert_launcher_baseline(&db)?;
+    // 正式启动嵌入提交凭据表，但建库本身不能生成恢复证明。
+    let sql = "SELECT (SELECT token FROM metadata_recovery_commit WHERE singleton=1)";
+    let commit: Option<String> = db.query_row(sql, [], |row| row.get(0))?;
+    assert!(commit.is_none());
     // 活动任务不能被误写为历史；未完成状态必须被数据库自身的约束拒绝。
     let invalid = db.execute(
         "INSERT INTO install_history(job_id,kind,release_id,display_name,phase)
@@ -235,6 +248,7 @@ fn rejects_retired_or_unverified_history_without_write() -> TestResult {
         (&["launcher"][..], ["迁移历史不匹配", "校验和"]),
     ] {
         let app = App::new()?;
+        app.bind_roots()?;
         let path = app.database();
         seed_legacy(&path, names)?;
         let original = assert_rejected_without_write(&app, &details)?;
@@ -267,6 +281,7 @@ fn assert_rejected_without_write(app: &App, reasons: &[&str]) -> Result<Vec<u8>,
 #[test]
 fn startup_stops_at_the_first_failing_service() -> TestResult {
     let app = App::new()?;
+    app.bind_roots()?;
     let config = app.root.join("global.conf");
     seed(&config, b"version=9\n")?;
     assert_initialization_failed(app.command().output()?, &["global.conf"]);
@@ -281,6 +296,7 @@ fn startup_stops_at_the_first_failing_service() -> TestResult {
 #[test]
 fn existing_unversioned_schema_is_left_intact() -> TestResult {
     let app = App::new()?;
+    app.bind_roots()?;
     let db = Connection::open(app.database())?;
     db.execute_batch(include_str!("../server/database/migration/tests/fixtures/V1__sample.sql"))?;
     db.execute_batch("INSERT INTO sample(value) VALUES ('original')")?;
@@ -325,6 +341,7 @@ fn wait_for_database(pid: u32, target: &Path, deadline: Instant) -> io::Result<(
 #[test]
 fn concurrent_processes_apply_one_migration_history() -> TestResult {
     let app = App::new()?;
+    app.bind_roots()?;
     let path = app.database();
     let mut db = Connection::open(&path)?;
     let holder = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

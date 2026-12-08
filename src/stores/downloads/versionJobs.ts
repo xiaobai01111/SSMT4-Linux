@@ -280,6 +280,7 @@ export const useVersionJobsStore = defineStore('version-jobs', () => {
 
   return {
     active: ledger.active, history: ledger.history, historyCursor: ledger.historyCursor, completed: ledger.completed,
+    migotoPublications: ledger.migotoPublications,
     enqueueRemoteMod, completedRemoteMods: ledger.completedRemoteMods,
     pending, loading, refresh, setVisible, loadMore: () => observe(true), control, enqueue, enqueueMigoto, isSubmitted,
     enqueueGame, enqueueLauncherInstaller, confirmInstaller, clearHistory, clearingHistory, canClearHistory, restore, stop,

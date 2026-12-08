@@ -15,6 +15,7 @@ mod raw;
 #[path = "runtime_capture_session.rs"]
 mod session;
 
+// 会话交接以可见状态为同步点，固定超时只用于报告夹具迟滞。
 const WAIT: std::time::Duration = std::time::Duration::from_secs(8);
 
 fn supports_user_sessions() -> bool {
@@ -102,7 +103,7 @@ fn active_path<'a>(layout: &'a Value, kind: &str) -> io::Result<&'a Path> {
 }
 
 #[test]
-fn concurrent_native_apps_keep_real_exit_codes_and_raw_output() -> TestResult {
+fn concurrent_native_apps_keep_real_exit_codes_and_protect_output() -> TestResult {
     if !supports_user_sessions() {
         return Ok(());
     }
@@ -111,7 +112,7 @@ fn concurrent_native_apps_keep_real_exit_codes_and_raw_output() -> TestResult {
     let (_, db) = storage(home)?;
     let exe = home.join("native-game");
     // 夹具用两个启动标记确认并发发生；超时退出不能冒充预期的游戏退出码。
-    // 两个游戏共享测试 HOME，但不共享游戏锁；记录真实的 stdout 和 stderr。
+    // 两个游戏共享测试 HOME，但不共享游戏锁；普通输出保留其来源、等级和真实退出码。
     executable(
         &exe,
         "#!/bin/sh\n: > \"$1.started\"\nn=0\nuntil [ -f first-app.started ] && [ -f second-app.started ]; do n=$((n+1)); [ \"$n\" -lt 150 ] || exit 43; sleep .02; done\nprintf '%s-output\\n' \"$1\"\nprintf 'warning: sample\\n' >&2\nprintf 'token=private-demo-value\\n'\n[ \"$1\" = first-app ] || exit 17\n",
@@ -120,13 +121,16 @@ fn concurrent_native_apps_keep_real_exit_codes_and_raw_output() -> TestResult {
     let second = launch((home, &db), "second-app", &exe)?;
     assert!(first.wait_with_output()?.status.success());
     assert!(!second.wait_with_output()?.status.success());
-    let first = find_log(home, "first-app-output")?;
-    let second = find_log(home, "second-app-output")?;
+    let first = find_log(home, r#" "first-app""#)?;
+    let second = find_log(home, r#" "second-app""#)?;
     assert!(first.contains("INFO [application.exit] 游戏命令已退出（exitCode=0）"));
     assert!(second.contains("WARNING [application.exit] 游戏命令已退出（exitCode=17）"));
     for logs in [&first, &second] {
-        assert!(logs.contains("WARNING [application.stderr] warning: sample"));
-        assert!(logs.contains("INFO [application.stdout] token=private-demo-value"));
+        assert!(logs.contains("WARNING [application.stderr] [REDACTED]"));
+        assert!(logs.contains("INFO [application.stdout] [REDACTED]"));
+        for private in ["first-app-output", "second-app-output", "warning: sample", "private-demo-value"] {
+            assert!(!logs.contains(private), "{logs}");
+        }
     }
     Ok(())
 }
@@ -245,10 +249,11 @@ fn post_script_failure_does_not_replace_actual_game_status() -> TestResult {
     let errors = String::from_utf8_lossy(&after.stderr);
     assert!(errors.contains("游戏启动命令非正常退出（17）。"), "{errors}");
     assert!(errors.contains("启动后脚本失败"), "{errors}");
-    let logs = find_log(home, "ordinary-exit")?;
+    let logs = find_log(home, "游戏命令已退出（exitCode=17）")?;
+    assert!(logs.contains("INFO [application.stdout] [REDACTED]"));
     assert!(logs.contains("游戏启动阶段失败：启动后脚本"));
     assert!(logs.contains("游戏命令已退出（exitCode=17）"));
-    assert!(!logs.contains("must-not-be-in-session"));
+    assert!(!logs.contains("must-not-be-in-session") && !logs.contains("ordinary-exit"));
     Ok(())
 }
 #[test]

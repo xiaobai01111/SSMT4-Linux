@@ -1,7 +1,7 @@
 """两份真实 Sophon 索引：新文件共用压缩块，已有主程序的块不应下载。"""
 
 from hashlib import md5
-from game.seed import ENTRY, release
+from game.seed import ENTRY, release, request_name
 
 
 def varint(value):
@@ -28,25 +28,33 @@ def frame(body):
     return b'\x28\xb5\x2f\xfd' + header + (len(body) * 8 + 1).to_bytes(3, 'little') + body
 
 
-def output(name, body, asset):
+def block(media, name, body):
+    # 块摘要覆盖实际下载的同一份压缩帧，避免生成两份看似相同的载荷。
     packed = frame(body)
-    # 复用官方 protobuf 字段；文件摘要覆盖原文，块摘要覆盖下载到的压缩帧。
-    chunk = field(1, asset) + field(4, len(packed)) + field(5, len(body)) + field(7, md5(packed).hexdigest().encode())
+    asset = media.asset((name, packed))
+    key = request_name(asset).encode()
+    digest = md5(packed).hexdigest().encode()
+    chunk = field(1, key) + field(4, len(packed)) + field(5, len(body)) + field(7, digest)
+    return asset, chunk
+
+
+def output(name, body, chunk):
+    # 文件摘要覆盖解码后的正文，同一块可以由多条输出记录引用。
     record = field(1, name.encode()) + field(2, chunk) + field(4, len(body)) + field(5, md5(body).hexdigest().encode())
     return field(1, record)
 
 
+def component(media, raw):
+    # 文件名和解压凭据使用同一个官方协议摘要。
+    digest = md5(raw).hexdigest()
+    path = f'manifests/sophon/{digest}.zst'
+    media.companions[path] = frame(raw)
+    return dict(manifest=path, unpackedMd5=digest, unpackedBytes=len(raw), chunkPrefix=f'http://127.0.0.1:{media.port}/')
+
+
 def release_with_blocks(media):
-    prefix = f'http://127.0.0.1:{media.port}/'
     keep, shared = b'current entry', b'one download, two outputs'
-    def asset(name, body):
-        url, = media.asset((name, frame(body)))['urls']
-        return url.removeprefix(prefix).encode()
-    first, second = asset('keep', keep), asset('shared', shared)
+    first = block(media, 'keep', keep)[1]
+    second = block(media, 'shared', shared)[1]
     records = [output(ENTRY, keep, first) + output('Data/a.bin', shared, second), output('Voice/b.bin', shared, second)]
-    components = []
-    for raw in records:
-        path = f'manifests/sophon/{md5(raw).hexdigest()}.zst'
-        media.companions[path] = frame(raw)
-        components.append(dict(manifest=path, unpackedMd5=md5(raw).hexdigest(), unpackedBytes=len(raw), chunkPrefix=prefix))
-    return [release('blocks', [], dict(kind='sophon', components=components))]
+    return [release('blocks', [], dict(kind='sophon', components=[component(media, raw) for raw in records]))]

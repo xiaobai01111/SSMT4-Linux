@@ -72,7 +72,7 @@ fn seed_delivery(data: &Path, installer: LauncherInstaller) -> io::Result<()> {
     let files = delivery_files(&package, installer)?;
     let delivery = json!({"schema":1,"type":"game","id":"test-game","files":files});
     save_fixture(package.join("manifests/package.json"), serde_json::to_vec(&delivery)?)?;
-    assert!(!resource_updater::Store::access_user()?.prepare_startup()?);
+    assert_eq!(resource_updater::Store::access_user()?.prepare_startup()?, crate::server::StartupResources::Ready);
     Ok(())
 }
 

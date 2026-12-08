@@ -9,10 +9,15 @@ import AppIcon from '@/components/icons/AppIcon.vue'
 import { usePreferencesStore } from '@/stores/preferences'
 import 'daisyui/components/toggle.css'
 import type { ProgramVersions } from '@/desktop/bridge'
+import { selectVersionRelease } from '@/desktop/version-check'
+import notesFile from '../../../../.version?raw'
 
 type ReleaseStatus = NonNullable<NonNullable<ProgramVersions['sources'][number]['release']>['status']>
 
 const t = useUiText()
+// 说明属于当前构建，不依赖版本服务回执；正文按原文展示，不作为 HTML 解析。
+const { added, fixed, removed }: Record<'added' | 'fixed' | 'removed', string[]> = JSON.parse(notesFile)
+const notes = { added, fixed, removed }
 const preferences = usePreferencesStore()
 const bridge = import.meta.client ? window.ssmt4Desktop?.versionCheck : undefined
 const report = ref<ProgramVersions>()
@@ -24,25 +29,27 @@ const labels: Record<ReleaseStatus, [string, FeedbackType, string?]> = {
   current: ['resource.versions.current', 'success', 'resource.versions.worktree.current'],
   local_newer: ['resource.versions.localNewer', 'info', 'resource.versions.worktree.localNewer'],
   unknown: ['resource.versions.unknown', 'warning'],
-  unavailable: ['resource.versions.unavailable', 'warning'],
+  prerelease_only: ['resource.versions.prereleaseOnly', 'info'],
+  unavailable: ['resource.versions.unavailable', 'info'],
 }
 useFeedbackNotice(() => failure.value ? {
   type: 'error', title: t('resource.versions.title'), text: failure.value.text, windowScope: true,
   action: { label: t('resource.retry'), run: () => failure.value && run(failure.value.action), disabled: () => busy.value },
 } : undefined)
 
-// 页面只展示一个结论：优先取第一个给出比较结果的发布源，全部失败时才展示首个来源的错误。
-const pick = computed(() => {
-  const sources = report.value?.sources ?? []
-  const index = Math.max(0, sources.findIndex(source => source.release?.status))
-  return { index, release: sources[index]?.release }
+const pick = computed(() => selectVersionRelease(report.value?.sources ?? []))
+const candidateLabel = computed(() => {
+  if (report.value?.worktree) return 'resource.versions.worktree.latest'
+  return pick.value.release?.status === 'prerelease_only' ? 'resource.versions.prerelease' : 'resource.versions.latest'
 })
 function publishReport(action: CheckAction, result: ProgramVersions) {
   report.value = result
   const release = pick.value.release
   if (release?.status) {
     const [label, type, worktreeLabel] = labels[release.status]
-    showNotification(type, t('resource.versions.title'), t(result.worktree && worktreeLabel ? worktreeLabel : label))
+    // 预发布通知带上原标签，不把预发布当成可更新的候选版本。
+    const params = release.status === 'prerelease_only' ? { tag: release.tag } : undefined
+    showNotification(type, t('resource.versions.title'), t(result.worktree && worktreeLabel ? worktreeLabel : label, params))
   } else if (release?.error) {
     failure.value = { text: release.error, action }
   } else if (!result.sources.length) {
@@ -81,6 +88,7 @@ async function run(action: CheckAction | 'open', index?: number) {
     busy.value = false
   }
 }
+useInitialPageLoad(() => busy.value)
 onMounted(() => {
   if (bridge) void run('read')
   else showNotification('info', t('resource.versions.title'), t('resource.desktopOnly'))
@@ -105,10 +113,10 @@ onMounted(() => {
           <div class="stat">
             <div class="stat-title">{{ t(report?.worktree ? 'resource.versions.worktree.local' : 'resource.versions.local') }}</div>
             <div class="stat-value"><bdi>{{ report?.local ?? '—' }}</bdi></div>
-            <div class="stat-desc">SSMT4-Linux</div>
+            <div v-if="report" class="stat-desc">{{ t('resource.versions.build', { id: report.build }) }}</div>
           </div>
           <div class="stat">
-            <div class="stat-title">{{ t(report?.worktree ? 'resource.versions.worktree.latest' : 'resource.versions.latest') }}</div>
+            <div class="stat-title">{{ t(candidateLabel) }}</div>
             <div class="stat-value"><bdi>{{ pick.release?.tag ?? '—' }}</bdi></div>
           </div>
         </div>
@@ -119,12 +127,26 @@ onMounted(() => {
         </div>
       </div>
     </section>
+    <section class="card card-border release-notes" aria-labelledby="version-notes-title">
+      <div class="card-body">
+        <h3 id="version-notes-title" class="card-title">{{ t('resource.versions.notes.title') }}</h3>
+        <div v-for="(entries, group) in notes" :key="group">
+          <h4>{{ t(`resource.versions.notes.${group}`) }}</h4>
+          <ul>
+            <li v-for="(entry, index) in entries" :key="index">{{ entry }}</li>
+          </ul>
+        </div>
+      </div>
+    </section>
   </SettingsForm>
 </template>
 
 <style scoped>
-.version { background: var(--appearance-card); border-color: var(--appearance-border); }
-.version .card-body { gap: 1rem; padding: 1.25rem var(--group-inset); }
+.card { background: var(--appearance-card); border-color: var(--appearance-border); }
+.card-body { gap: 1rem; padding: 1.25rem var(--group-inset); }
+.release-notes :is(h3, h4, ul) { margin: 0; }
+.release-notes h4 { font-weight: 600; }
+.release-notes ul { margin-block-start: 0.25rem; padding-inline-start: 1.25rem; list-style: disc; overflow-wrap: anywhere; }
 /* 版本号可能是较长的预发布标签，窄窗口下两栏改为上下排列。 */
 .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); border: 1px solid var(--appearance-border); }
 .stat { padding: 1rem 1.25rem; row-gap: 0.25rem; }

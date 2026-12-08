@@ -1,6 +1,7 @@
 """只在临时 HOME 构造有交付单的游戏包；正文始终通过实际回环下载服务获取。"""
 
 from base64 import b64decode
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import md5, sha256
 from pathlib import Path
@@ -30,8 +31,14 @@ def descriptor(path, body):
     return dict(path=path, size=len(body), sha256=sha256(body).hexdigest())
 
 
+def request_name(asset):
+    # HTTP 日志和 Sophon 块只引用路径名；主机和端口只属于本轮服务地址。
+    url, = asset['urls']
+    return url.rsplit('/', 1)[1]
+
+
 def release_path(channel, quality):
-    return f'manifests/releases/{channel}/{quality}.json'
+    return f'manifests/releases/{channel}/{quality or "default.quality"}.json'
 
 
 def package(directory, releases, companions=None):
@@ -52,20 +59,37 @@ catalog='manifests/index.json'
 """
     data = {'art.png': ART, 'sources.toml': config.encode()}
     data.update(companions or {})
+    write_package(directory, data, ReleaseCatalog(GAME, releases))
+
+
+def fixture_path(directory, name):
+    # 正式清单提供文件名，但不能决定临时目录之外的读写位置。
+    relative = Path(name)
+    assert not relative.is_absolute() and '..' not in relative.parts, name
+    return directory / relative
+
+
+@dataclass(frozen=True)
+class ReleaseCatalog:
+    game: str
+    targets: list
+
+
+def write_package(directory, data, catalog):
     references = []
-    for target in releases:
+    for target in catalog.targets:
         selection = target['selection']
         path = release_path(selection['channel'], selection['quality'])
         # 保留末尾换行，冻结摘要必须证明原始字节，而非重新序列化的 JSON。
         data[path] = encoded(target) + b'\n'
         references.append(dict(selection=selection, path=path, sha256=sha256(data[path]).hexdigest()))
-    index = dict(schema=2, type='game-install', gameId=GAME, releases=references)
+    index = dict(schema=2, type='game-install', gameId=catalog.game, releases=references)
     data['manifests/index.json'] = encoded(index)
     # 图像、来源、索引与目标都由同一交付单按字节核对。
     files = [descriptor(path, body) for path, body in data.items()]
-    data['manifests/package.json'] = encoded(dict(schema=1, type='game', id=GAME, files=files))
+    data['manifests/package.json'] = encoded(dict(schema=1, type='game', id=catalog.game, files=files))
     for name, raw in data.items():
-        dest = directory / name
+        dest = fixture_path(directory, name)
         dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         dest.write_bytes(raw)
 
@@ -120,28 +144,35 @@ def release(quality, assets, install):
                 entry=ENTRY, assets=assets, install=install)
 
 
-def seed(fx, gate=False, wizard=None):
+@contextmanager
+def prepared_packages(fx):
     fx.home.mkdir(exist_ok=True)
     (fx.home / '.tmp').mkdir(mode=0o700, exist_ok=True)
     if fx.root.exists():
         raise ValueError('验收需要全新的 HOME，不得覆盖真实游戏资源')
-    # 正式根按用户私有权限创建，即使测试调用方有自定义 umask 也不能放宽。
-    fx.root.mkdir(mode=0o700)
+    # 在写入夹具包之前通过正式首启登记空布局，而不是让启动接管已有业务文件。
+    subprocess.run([fx.binary, 'db', 'migrate'], cwd=fx.home, env=environment(fx.home),
+                   check=True, stdout=subprocess.PIPE, timeout=15)
     seed_resource_index(fx.home)
     media = Media(fx.http, (fx.http / 'ports').read_text().splitlines()[0])
-    tree = dict(TREE)
-    # 实际阻塞一个大成员，其他小文件可先发布，用来验证重启不会重下它们。
-    if gate:
-        tree['媒体/volume.dat'] = b'0123456789abcdef' * 131072
-    assets = [media.asset(item, 'body' if item[0].endswith('volume.dat') else None) for item in tree.items()]
-    releases = [release('tree', assets, dict(kind='files')), release('split', *media.archive(TREE))]
-    if wizard:
-        releases.extend(wizard(media))
-    package(fx.root / 'resource/Game' / FOLDER, releases, media.companions)
+    yield media
     (fx.http / 'scenario.json').write_bytes(encoded(media.rules))
     # 通过启动入口扫描资源，而不向 game_resources 手工塞入 SQL 记录。
     subprocess.run([fx.binary, 'storage-bootstrap'], cwd=fx.home, env=environment(fx.home),
                    check=True, stdout=subprocess.PIPE, timeout=15)
+
+
+def seed(fx, gate=False, wizard=None):
+    with prepared_packages(fx) as media:
+        tree = dict(TREE)
+        # 实际阻塞一个大成员，其他小文件可先发布，用来验证重启不会重下它们。
+        if gate:
+            tree['媒体/volume.dat'] = b'0123456789abcdef' * 131072
+        assets = [media.asset(item, 'body' if item[0].endswith('volume.dat') else None) for item in tree.items()]
+        releases = [release('tree', assets, dict(kind='files')), release('split', *media.archive(TREE))]
+        if wizard:
+            releases.extend(wizard(media))
+        package(fx.root / 'resource/Game' / FOLDER, releases, media.companions)
     return tree
 
 

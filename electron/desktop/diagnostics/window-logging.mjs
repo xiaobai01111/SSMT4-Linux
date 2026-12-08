@@ -1,3 +1,4 @@
+import { publicLogSource } from '../../../src/shared/log-fields.ts'
 import { bindLogging, sameDocument } from '../../shared/ipc.mjs'
 import { bindWebLinks } from '../web-links.mjs'
 import { rateLimit } from '../../shared/diagnostic-input.mjs'
@@ -29,7 +30,7 @@ function observeRenderer(contents, page, handlers) {
         level, nativeLevel: details.level, module: 'nuxt',
         target: 'frontend.render', event: 'console_message', message: text || '空控制台消息',
         processId: contents.getOSProcessId(),
-        file: details.sourceId, line: details.lineNumber > 0 ? details.lineNumber : undefined,
+        file: publicLogSource(details.sourceId), line: details.lineNumber > 0 ? details.lineNumber : undefined,
       })
     } catch {
       // 计数由写者维护；固定的本地提示不能再次依赖同一个失败的写入通道。

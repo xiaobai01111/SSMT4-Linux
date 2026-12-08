@@ -96,7 +96,9 @@ impl super::Host {
     pub(super) fn scan(&self, operation: &str) -> io::Result<Inventory> {
         use crate::server::filesystem::{UserDirs, locations};
         let _layout = locations::storage_session(false)?;
-        let data = UserDirs::current()?.data_dir();
+        let dirs = UserDirs::current()?;
+        dirs.open_data_dir()?;
+        let data = dirs.data_dir();
         // 恢复只处理本程序留下的单叶事务，原名已被占用等情况作为扫描缺口保留。
         let restored = recovery_issues(operation);
         let mut inventory = Inventory::scan_at(&data, |count| self.mark_processed(count))?;
@@ -151,16 +153,15 @@ mod tests {
     #[test]
     fn resource_cache_error_is_scoped_and_other_tasks_are_still_visited() -> io::Result<()> {
         let data = tempfile::tempdir()?;
-        let cache = data.path().join("cache");
-        std::fs::create_dir_all(cache.join("1"))?;
+        std::fs::create_dir_all(data.path().join("cache/1"))?;
         let outside = tempfile::tempdir()?;
         // 让登记目录指向盘外。资源错误应单列，宿主仍有机会盘点其他来源。
-        std::os::unix::fs::symlink(outside.path(), cache.join("resource"))?;
+        std::os::unix::fs::symlink(outside.path(), data.path().join("cache/resource"))?;
         let mut visited = Vec::new();
         let scan = Inventory::scan_at(data.path(), |count| visited.push(count))?;
         assert_eq!(visited, [1]);
         assert!(scan.issues.iter().any(|issue| issue.contains("资源")));
-        assert!(std::fs::read_dir(outside.path())?.next().is_none());
+        assert!(std::fs::read_dir(outside.path())?.next().is_none(), "未获准的资源目录不能被盘点修改");
         Ok(())
     }
 

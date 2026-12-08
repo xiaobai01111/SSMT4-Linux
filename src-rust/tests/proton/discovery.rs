@@ -1,6 +1,6 @@
 //! 构造不同启动器和挂载盘的最小布局，验证真实助手在标准入口找到各自的版本。
 
-use super::{fixture, helper, json};
+use super::{fixture, helper, json, migrate_database};
 use std::{
     fs, io,
     os::unix::fs::{MetadataExt, PermissionsExt, symlink},
@@ -20,6 +20,7 @@ pub(super) fn tool(path: &Path) -> io::Result<()> {
 fn finds_packaged_launchers_and_secondary_steam_libraries() -> io::Result<()> {
     let user = tempdir()?;
     let home = user.path();
+    migrate_database(home)?;
     // Flatpak 的配置和数据分别挂载，原生 Heroic 则必须服从另设的 XDG_CONFIG_HOME。
     let fixtures = [
         ("snap/steam/common/.local/share/Steam/steamapps/common/Official", "Steam"),
@@ -69,6 +70,7 @@ fn finds_packaged_launchers_and_secondary_steam_libraries() -> io::Result<()> {
 fn inaccessible_legacy_root_does_not_hide_the_committed_library() -> io::Result<()> {
     let temp = tempdir()?;
     let home = temp.path();
+    migrate_database(home)?;
     let data = home.join(".SSMT4-Linux");
     let work = data.join("proton");
     let saved = "id='old.1.2'\nfamily='Retired'\nversion='v1'";
@@ -108,6 +110,7 @@ fn inaccessible_legacy_root_does_not_hide_the_committed_library() -> io::Result<
 fn empty_legacy_root_survives_an_external_lock_until_the_next_local_scan() -> io::Result<()> {
     let temp = tempdir()?;
     let home = temp.path();
+    migrate_database(home)?;
     let old = home.join(".SSMT4-Linux/proton");
     fs::create_dir_all(&old)?;
     let held = fs::File::open(&old)?;
@@ -125,6 +128,7 @@ fn empty_legacy_root_survives_an_external_lock_until_the_next_local_scan() -> io
 fn linked_publication_root_refuses_import_but_a_disused_work_link_is_ignored() -> io::Result<()> {
     let temp = tempdir()?;
     let home = temp.path();
+    migrate_database(home)?;
     let data = home.join(".SSMT4-Linux");
     let old = data.join("proton/owned");
     tool(&old)?;

@@ -7,3 +7,7 @@ export const dialog = {
 export const shell = {
   openPath: () => assert.fail('系统路径没有预期回执'),
 }
+// 查询依赖或打开路径不应读取主屏；分辨率仅属于实际启动。
+export const screen = {
+  getPrimaryDisplay: () => assert.fail('此操作不应读取显示器'),
+}

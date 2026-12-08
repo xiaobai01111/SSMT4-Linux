@@ -20,6 +20,8 @@ pub(crate) struct Options {
     pub executable: String,
     pub package_directory: String,
     pub library_directory: String,
+    #[serde(default, deserialize_with = "optional_path", skip_serializing_if = "Option::is_none")]
+    pub dx12_library: Option<String>,
     pub arguments: String,
     pub method: String,
     pub priority: String,
@@ -41,6 +43,7 @@ impl Default for Options {
             executable: String::new(),
             package_directory: String::new(),
             library_directory: String::new(),
+            dx12_library: None,
             arguments: String::new(),
             method: "direct".into(),
             priority: "normal".into(),
@@ -80,6 +83,12 @@ impl Options {
         for path in [&self.executable, &self.package_directory, &self.library_directory] {
             validate_path(path)?;
         }
+        if let Some(path) = &self.dx12_library {
+            if path.is_empty() {
+                return Err(invalid("ProjectBunny DLL 必须使用有效的绝对路径。"));
+            }
+            validate_path(path)?;
+        }
         // 参数保留原样，由 Bridge 解释，但不能让 NUL 截断传递给进程的内容。
         if self.arguments.contains('\0') {
             return Err(invalid("3DMigoto Bridge 参数不能含有 NUL 字符。"));
@@ -114,6 +123,11 @@ fn validate_path(path: &str) -> io::Result<()> {
         return Err(invalid("3DMigoto 文件或目录必须使用有效的绝对路径。"));
     }
     Ok(())
+}
+
+// 缺省表示清除路径；显式 null 或其他类型不是有效的路径。
+fn optional_path<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(input).map(Some)
 }
 
 // 全局开关和导入器设置互斥，避免将同一个请求解释为两类写入。

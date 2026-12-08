@@ -43,11 +43,12 @@ test('游戏库选中及移除后的按压状态以宿主回执为准，并回�
 
   // 拒绝写盘保留旧工作区，只有宿主成功回执才改变 Dock。
   const other = getSelect('Boreal')!
-  homeGames.mockResolvedValueOnce({ error: 'read-only dock' })
+  homeGames.mockResolvedValueOnce({ error: 'read-only dock', errorCode: 'CONFIG_READ_ONLY', operationId: 'cafe-1-2' })
   other.click()
-  await notice(t('game.home.saveFailed'))
+  await notice(`${t('configSave.readOnly')} [诊断 cafe-1-2]`)
   expect(first.getAttribute('aria-pressed')).toBe('true')
   expect(other.getAttribute('aria-pressed')).toBe('false')
+  expect(homeGames.mock.calls).toEqual([[], ['select', 'boreal']])
   homeGames.mockResolvedValueOnce({ ids: ['atlas', 'boreal'], selected: 'boreal' })
   other.click()
   await vi.waitFor(() => expect(other.getAttribute('aria-pressed')).toBe('true'))
@@ -62,6 +63,27 @@ test('游戏库选中及移除后的按压状态以宿主回执为准，并回�
   await vi.waitFor(() => expect(card.querySelector('button.remove')).toBeNull())
   expect(homeGames).toHaveBeenLastCalledWith('remove', 'atlas')
   expect(other.getAttribute('aria-pressed')).toBe('true')
+})
+
+test('Dock 发布后从只读快照更新所选游戏，并保留持久化警告', async () => {
+  const homeGames = vi.fn<(...args: [] | ['select' | 'remove', string]) => Promise<HomeGames | IpcFailure>>()
+    .mockResolvedValueOnce({ ids: ['atlas'], selected: 'atlas' })
+    .mockResolvedValueOnce({ error: '发布后无法同步目录', errorCode: 'CONFIG_PUBLISHED_UNSYNCED', operationId: 'aa-42-01' })
+    // 读回包含另一窗口的变更；不能用点击时仅有 Atlas 的列表推断结果。
+    .mockResolvedValueOnce({ ids: ['atlas', 'boreal'], selected: 'boreal' })
+  const { root } = await mountSurface(GameLibraryView, { path: '/library', globals: { ssmt4Desktop: {
+    homeGames, gameResources: { list: async () => [atlas, boreal], artwork: async () => null },
+  } } })
+  const select = await vi.waitFor(() => {
+    const control = root.querySelector<HTMLButtonElement>(`button[aria-label="${t('game.library.selectNamed', { name: 'Boreal' })}"]`)
+    expect(control).not.toBeNull()
+    return control!
+  })
+  select.click()
+  await notice(`${t('configSave.unsynced')} [诊断 aa-42-01]`)
+  // 按压状态来自复读，后续调用只能查询，不能重放选择指令。
+  expect(select.getAttribute('aria-pressed')).toBe('true')
+  expect(homeGames.mock.calls).toEqual([[], ['select', 'boreal'], []])
 })
 
 test('初次读取与空库是不同状态，刷新失败可从通知重试', async () => {

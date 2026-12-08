@@ -53,6 +53,7 @@ pub(super) fn sensitive_arguments(text: &str) -> bool {
 fn secret_field(key: &str, value: &Value) -> bool {
     // 数组内若混有秘密，整字段保留在现场，避免重排未知扩展的记录。
     credential_name(key)
+        || authenticated_url(key)
         || match value {
             Value::String(text) => authenticated_url(text),
             Value::Array(values) => values.iter().any(|v| secret_field("", v)),

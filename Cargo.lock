@@ -1017,6 +1017,7 @@ dependencies = [
  "prost",
  "refinery-core",
  "regex",
+ "ring",
  "rusqlite",
  "rustix",
  "semver",

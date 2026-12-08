@@ -12,6 +12,7 @@ test('双语反馈保留业务语义，但不重复编号故障或落盘用户�
   // 不同语言的原生编号可能藏在组合通知中，也可能就在文案末尾。
   showNotification('error', title, `${failed} [Diagnostic aa2c81ec-c245-49cb-bd11-132a976c9704] · ${secret}`)
   showNotification('warning', title, `${secret} [诊断 1-18e-aa]`)
+  showNotification('error', title, { logKey: false, text: `${failed} · ${secret}` })
   showMessage('info', translate('en', 'game.settings.saving'))
   expect(write).not.toHaveBeenCalled()
 

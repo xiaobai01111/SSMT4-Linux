@@ -66,10 +66,28 @@ test('Nexus 密钥保存与清除只改变附件权限，不重跑目录查询',
   expect(token.value).toBe('')
   expect(choose.disabled).toBe(true)
 
+  host.remoteMods.nexusToken.mockResolvedValueOnce({
+    error: 'native token refusal', operationId: diagnosticId, errorCode: 'CONFIG_READ_ONLY',
+  })
+  const sourceReads = host.remoteMods.sources.mock.calls.length
   await enter(token, 'sample-token')
+  save.click()
+  await vi.waitFor(() => expect(notifications(`${t('configSave.readOnly')} [诊断 ${diagnosticId}]`)).toHaveLength(1))
+  expect(token.value).toBe('sample-token')
+  expect(choose.disabled).toBe(true)
+  expect(host.remoteMods.sources).toHaveBeenCalledTimes(sourceReads)
+
+  // 这次没有成功回执；只读账号状态已更新，浏览目录不要随之重载。
+  host.remoteMods.nexusToken.mockResolvedValueOnce({
+    error: '密钥已发布', operationId: diagnosticId, errorCode: 'CONFIG_PUBLISHED_UNSYNCED',
+  })
+  host.remoteMods.sources.mockResolvedValueOnce({ ...sites, nexus: { configured: true, accountUrl } })
   save.click()
   await vi.waitFor(() => expect(choose.disabled).toBe(false))
   expect(panel.textContent).toContain(t('mods.remote.nexusTokenConfigured'))
+  expect(notifications(t('configSave.unsynced'))).toHaveLength(1)
+  expect(token.value).toBe('')
+  expect(host.remoteMods.nexusToken.mock.calls).toEqual(Array.from({ length: 3 }, () => [game.id, 'sample-token']))
   expect(panel.querySelector('[role="alert"]')).toBeNull()
   element<HTMLAnchorElement>(panel, `a[href="${accountUrl}"]`).click()
   expect(host.openWebLink).toHaveBeenLastCalledWith(accountUrl)
@@ -198,4 +216,27 @@ test('当前工作区只在同一游戏和安装任务真正完成时刷新', as
   await jobs.refresh()
   expect(host.migoto.mods).toHaveBeenCalledTimes(initialScans + 2)
   expect(notifications(t('download.remoteMod.imported')).filter(node => node.textContent?.includes(remoteItem.name))).toHaveLength(1)
+})
+
+test('发布冲突在下载通知和历史中显示失败，不触发导入成功', async () => {
+  const host = remoteHost()
+  const pending = remoteJob('49', remoteItem.name, `${game.id}:${taskId}:gamebanana:47:13`)
+  host.active.push(pending)
+  const { root, pinia, router } = await mountRemoteJobs(host)
+  const jobs = useVersionJobsStore(pinia)
+  await vi.waitFor(() => expect(jobs.active[0]?.jobId).toBe(pending.jobId))
+  await router.push({ name: 'downloads' })
+  await vi.waitFor(() => expect(jobs.loading).toBe(false))
+  host.active.pop()
+  host.history.items.push({ ...pending, phase: 'failed', error: 'MOD_WORKSPACE_BODY_CONFLICT' })
+  await jobs.refresh()
+  const explanation = t('download.remoteMod.bodyConflict')
+  const row = await vi.waitFor(() => element(root, '#download-49[data-outcome="error"]'))
+  const details = element(row, 'details')
+  element(details, 'summary').click()
+  expect(details.textContent).toContain(explanation)
+  expect(details.textContent).toContain(t('download.job.reference', { id: '49' }))
+  expect(details.textContent).not.toContain('MOD_WORKSPACE_BODY_CONFLICT')
+  expect(notifications(explanation)).toHaveLength(1)
+  expect(notifications(t('download.remoteMod.imported'))).toHaveLength(0)
 })

@@ -39,7 +39,8 @@ test('恢复前只提供核对目录和全量拉取，收到恢复回执才重�
   expect(root.querySelector('table')).toBeNull()
   // 清单仅随确认完成的回执恢复，而不是点击时抢先渲染。
   restore.resolve({ ...missing, missing: false, changed: true, local: { resource: '1.0.0' } })
-  await vi.waitFor(() => expect(root.querySelector('tbody td')?.textContent).toBe('1.0.0'))
+  await vi.waitFor(() => expect(root.querySelector('.index-entry dd')?.textContent).toBe('1.0.0'))
+  expect(root.querySelector('details')).toBeNull()
   expect(root.querySelector('code')).toBeNull()
   expect(button(root, '检测资源').disabled).toBe(false)
 })

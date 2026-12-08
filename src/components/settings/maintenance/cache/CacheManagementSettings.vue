@@ -57,6 +57,7 @@ function updateVisibility() {
   visible.value = Boolean(bridge) && document.visibilityState === 'visible'
   store.setCachePageVisible(visible.value)
 }
+useInitialPageLoad(() => Boolean(bridge) && phase.value === 'scanning' && !summary.value)
 onMounted(() => {
   if (!bridge) {
     showNotification('info', title(), t('cache.desktopOnly'))
@@ -148,7 +149,11 @@ onBeforeUnmount(() => {
 [data-kind='safe'] .stat-value { color: var(--color-success); }
 [data-kind='inUse'] .stat-value { color: var(--color-info); }
 [data-kind='unknown'] .stat-value { color: var(--appearance-muted); }
-.cache-panels { display: grid; grid-template-columns: minmax(12rem, 1fr) minmax(0, 2.5fr); gap: 0.875rem; }
+/* 分类与扫描项目占满页面剩余高度：扫描结果区随窗口伸展，底部不留空白。 */
+.cache-panels { display: grid; grid-template-columns: minmax(12rem, 1fr) minmax(0, 2.5fr); gap: 0.875rem; flex: 1; min-block-size: 0; }
+.cache-panels > .cache-panel, .cache-panels > :deep(.results) { min-block-size: 0; }
+.cache-panel { display: flex; flex-direction: column; }
+.cache-panel .card-body { flex: 1; }
 .card-body { padding: 1rem; }
 .card-title { margin: 0; font-size: 1rem; }
 .cache-categories { display: grid; gap: 0.25rem; margin: 0.5rem 0 0; padding: 0; list-style: none; }

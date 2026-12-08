@@ -1,6 +1,6 @@
 //! 通过真实助手验证外部 Proton 的登记、离线恢复和卸载权限。
 
-use super::{discovery::tool, fixture, helper, json};
+use super::{discovery::tool, fixture, helper, json, migrate_database};
 use serde_json::Value;
 use std::{fs, io, os::unix::fs::symlink, path::Path};
 use tempfile::tempdir;
@@ -20,6 +20,7 @@ fn local(home: &Path, path: &Path) -> io::Result<Vec<Value>> {
 fn register_and_forget_preserve_an_external_installation() -> io::Result<()> {
     let user = tempdir()?;
     let home = user.path();
+    migrate_database(home)?;
     let original = home.join("外接盘/GE-Proton");
     let alias = home.join("快捷方式");
     tool(&original)?;
@@ -55,6 +56,7 @@ fn register_and_forget_preserve_an_external_installation() -> io::Result<()> {
 fn rejects_invalid_roots_and_locates_existing_steam_tools() -> io::Result<()> {
     let user = tempdir()?;
     let home = user.path();
+    migrate_database(home)?;
     let steam = home.join(".steam/root/steamapps/common/Proton Experimental");
     tool(&steam)?;
     // Steam 已发现的目录保持其来源，不增加一份手动登记。

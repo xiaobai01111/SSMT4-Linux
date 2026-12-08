@@ -4,8 +4,8 @@
 use super::{
     Attachment, Details,
     api::{client, decimal, get},
-    config::{Config, check_game, endpoint},
-    invalid,
+    config::{Config, check_game},
+    endpoint, invalid,
 };
 use serde::Deserialize;
 use std::io;

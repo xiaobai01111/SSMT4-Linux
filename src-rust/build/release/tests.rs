@@ -1,159 +1,91 @@
-//! 使用隔离的 Git 仓库验证构建元数据，不依赖项目的资源检出。
+//! 在隔离目录中验证软件版本、标签和更新说明，不依赖资源检出。
 
 use super::*;
-use std::path::PathBuf;
-use tempfile::{TempDir, tempdir};
+use tempfile::tempdir;
 
 const VERSION: &str = "1.10.0-rc.2+linux.9";
-const MARKDOWN: &str = "  # 发布\n\n- 修复\n  ";
-// 缩进、空行与末尾空格都是正文；只允许解析 TOML 时去掉分隔符。
-const SNAPSHOT: &str = r#"version = "1.10.0-rc.2+linux.9"
-[Release.Notes]
-body = """
-  # 发布
-
-- 修复
-  """
-"#;
+const TAG: &str = "v1.10.0-rc.2+linux.9";
+const CONFIG: &str = "resource/SSMT4-Linux/sources.toml";
+// 有意颠倒 JSON 键序、留空一组，并保留一项内部的换行和 Markdown。
+const NOTES_JSON: &str =
+    r#"{"removed":[],"fixed":["修复路径"],"version":"1.10.0-rc.2+linux.9","added":["支持 `离线` 查看","第一行\n第二行"]}"#;
+const MARKDOWN: &str = "## 新增\n\n- 支持 `离线` 查看\n- 第一行\n  第二行\n\n## 修复\n\n- 修复路径\n";
 
 #[test]
-fn accepts_strict_semver_and_preserves_markdown() -> io::Result<()> {
-    let manifest = parse_manifest(SNAPSHOT.as_bytes(), None)?;
-    assert_eq!(manifest.version, VERSION);
-    assert_eq!(manifest.release.notes.body, MARKDOWN);
-    Ok(())
-}
-
-#[test]
-fn rejects_malformed_or_non_string_versions() {
-    // 版本无效时，说明仍有效，避免夹具因缺少说明而误通过。
-    for value in ["1", r#""1.2""#, r#""v1.2.3""#, r#""01.2.3""#, r#""1.2.3 ""#, r#""1.2.3-01""#] {
-        let input = format!("version = {value}\n[Release.Notes]\nbody = \"# 说明\"\n");
-        assert!(parse_manifest(input.as_bytes(), None).is_err(), "{value}");
-    }
-}
-
-#[test]
-fn rejects_missing_empty_or_blank_notes() {
-    // 版本有效时，缺失字段、空串和解析后全是空白的正文分别失败。
-    for input in ["", "\n[Release.Notes]\nbody = \"\"", "\n[Release.Notes]\nbody = \" \\t\\n\""] {
-        let input = format!("version = \"1.2.3\"\n{input}");
-        assert!(parse_manifest(input.as_bytes(), None).is_err(), "{input:?}");
-    }
-}
-
-#[test]
-fn optional_tag_must_match_the_complete_version() -> io::Result<()> {
-    parse_manifest(SNAPSHOT.as_bytes(), Some(OsStr::new("v1.10.0-rc.2+linux.9")))?;
-    // SemVer 比较优先级时忽略构建元数据，而发布标签必须逐字一致。
-    for tag in [VERSION, "", "V1.10.0-rc.2+linux.9", "v1.10.0-rc.2", "v1.10.0-rc.2+linux.8"] {
-        assert!(parse_manifest(SNAPSHOT.as_bytes(), Some(OsStr::new(tag))).is_err(), "{tag:?}");
-    }
-    Ok(())
-}
-
-#[test]
-fn pin_accepts_only_a_full_lowercase_sha() -> io::Result<()> {
-    let sha = "abcdef0123456789abcdef0123456789abcdef01";
-    assert_eq!(parse_pin(sha)?, sha);
-    assert_eq!(parse_pin(&format!("{sha}\n"))?, sha);
-    // 与检出工作流约定一致：不能接受空格、NUL 或额外的行。
-    for pin in ["HEAD", &sha[..39], &sha.to_uppercase(), &format!("{sha}\n\n"), &format!(" {sha}"), &format!("{sha}\0")] {
-        assert!(parse_pin(pin).is_err(), "{pin:?}");
-    }
-    Ok(())
-}
-
-// 使用与构建相同的 Git 隔离环境，并为测试提交提供独立身份。
-fn fixture_git(repo: &Path, args: &[&str]) -> io::Result<String> {
-    let output = git_command()
-        .current_dir(repo)
-        .args(["-c", "user.name=Release Test", "-c", "user.email=release@test.invalid"])
-        .args(args)
-        .output()?;
-    assert!(output.status.success(), "Git 夹具命令失败 {args:?}: {}", String::from_utf8_lossy(&output.stderr));
-    String::from_utf8(output.stdout).map_err(io::Error::other)
-}
-
-// 显式移动分支并返回新提交，测试不会把暂存状态当成 Git 对象快照。
-fn record_snapshot(repo: &Path) -> io::Result<String> {
-    fixture_git(repo, &["add", "--all"])?;
-    fixture_git(repo, &["commit", "-qm", "发布快照"])?;
-    fixture_git(repo, &["rev-parse", "HEAD"])
-}
-
-// 保留 TempDir 所有权，让每个测试结束后清理自己的工作树和对象库。
-fn checkout() -> io::Result<(TempDir, PathBuf)> {
+fn rejects_malformed_or_non_string_versions() -> io::Result<()> {
     let root = tempdir()?;
-    let repo = root.path().join("resource");
-    fs::create_dir_all(repo.join("SSMT4-Linux"))?;
-    // 固定 Git 对象格式和模板，避免继承开发环境或执行用户钩子。
-    fixture_git(&repo, &["init", "-q", "--template=", "--object-format=sha1"])?;
-    write_file(&repo.join(MANIFEST), SNAPSHOT)?;
-    set_pin(root.path(), &record_snapshot(&repo)?)?;
-    Ok((root, repo))
-}
-
-fn set_pin(root: &Path, revision: &str) -> io::Result<()> {
-    // 始终写应用根目录里的 pin，不在模拟仓库里创建 Git 引用。
-    write_file(&root.join(PIN), revision)
-}
-
-fn remove_manifest(path: &Path) -> io::Result<()> {
-    let removed = fs::remove_file(path);
-    removed.map_err(|error| io::Error::new(error.kind(), format!("无法移除测试清单 {}：{error}", path.display())))
-}
-
-#[test]
-fn emits_notes_from_pin_despite_head_and_worktree_changes() -> io::Result<()> {
-    let (temp, repo) = checkout()?;
-    let root = temp.path();
-    let pin = fs::read_to_string(root.join(PIN))?;
-    write_file(&repo.join(MANIFEST), "version = \"2.0.0\"\n[Release.Notes]\nbody = \"# 后续发布\"\n")?;
-    let next = record_snapshot(&repo)?;
-    // 分支已前移；替换引用和未提交的删除都不能覆盖固定提交。
-    fixture_git(&repo, &["replace", pin.trim_end(), "HEAD"])?;
-    remove_manifest(&repo.join(MANIFEST))?;
-    // 模拟 Cargo 的独立输出目录，不把生成的说明误当成资源工作树文件。
-    let out = tempdir()?;
-    emit(root, out.path(), Some(OsStr::new("v1.10.0-rc.2+linux.9")))?;
-    assert_eq!(fs::read_to_string(out.path().join("release-notes.md"))?, MARKDOWN);
-    // 同一个检出仍可切换 pin，不能把旧的快照版本固定在程序实现中。
-    set_pin(root, &next)?;
-    assert_eq!(read_release(root, None)?.version, "2.0.0");
-    Ok(())
-}
-
-#[test]
-fn rejects_missing_objects_and_non_commit_object_ids() -> io::Result<()> {
-    let (temp, repo) = checkout()?;
-    let root = temp.path();
-    fixture_git(&repo, &["tag", "-am", "发布标签", "fixture"])?;
-    // 标签能解引用为有效提交、blob 也存在，但它们不是提交对象 ID。
-    let blob = fixture_git(&repo, &["rev-parse", &format!("HEAD:{MANIFEST}")])?;
-    let tag = fixture_git(&repo, &["rev-parse", "refs/tags/fixture"])?;
-    // 全零值格式正确，但该对象不存在。
-    for pin in ["0".repeat(40), blob, tag] {
-        set_pin(root, &pin)?;
-        assert!(read_release(root, None).is_err(), "{pin:?}");
+    let path = root.path().join(VERSION_FILE);
+    // 资源清单不参与校验；版本必须是项目文件里的严格 SemVer 字符串。
+    for value in ["1", r#""1.2""#, r#""v1.2.3""#, r#""01.2.3""#, r#""1.2.3 ""#, r#""1.2.3-01""#] {
+        write_file(&path, &format!(r#"{{"version":{value},"added":["新增条目"],"fixed":[],"removed":[]}}"#))?;
+        assert!(read_release(root.path(), None, None).is_err(), "{value}");
     }
     Ok(())
 }
 
 #[test]
-fn never_uses_parent_git_or_uncommitted_manifest() -> io::Result<()> {
-    let (temp, repo) = checkout()?;
-    let root = temp.path();
-    let manifest = repo.join(MANIFEST);
-    remove_manifest(&manifest)?;
-    set_pin(root, &record_snapshot(&repo)?)?;
-    // 恢复工作树文件但不提交，pin 仍然指向不含清单的提交。
-    write_file(&manifest, SNAPSHOT)?;
-    assert!(read_release(root, None).is_err());
-    // 父仓库含同一提交；如果 Git 向上查找，读取就会错误地成功。
-    set_pin(root, &fixture_git(&repo, &["rev-parse", "HEAD^"])?)?;
-    let moved = fs::rename(root.join(GIT_DIR), root.join(".git"));
-    moved.map_err(|error| io::Error::new(error.kind(), format!("无法在 {} 模拟父仓库：{error}", root.display())))?;
-    assert!(read_release(root, None).is_err());
+fn invalid_project_metadata_never_falls_back_to_resource() -> io::Result<()> {
+    let root = tempdir()?;
+    let config = root.path().join(CONFIG);
+    fs::create_dir_all(config.parent().unwrap())?;
+    write_file(&config, "version = \"1.0.0\"\n[Release.Notes]\nbody = \"旧说明\"\n")?;
+    let out = tempdir()?;
+    let emit = || read_release(root.path(), None, None).and_then(|release| release.emit(out.path()));
+    // 缺文件与内容无效必须可区分，不能用可读的旧配置把两种错误掩盖。
+    let missing = emit().unwrap_err();
+    assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    assert!(missing.to_string().contains(VERSION_FILE));
+    // 即使资源里有版本和旧说明，项目文件缺字段、类型不符或没有实质条目都不能发布。
+    for input in [
+        "{",
+        r#"{"added":["修复路径"],"fixed":[],"removed":[]}"#,
+        r#"{"version":"1.0.0","added":["修复路径"],"fixed":[]}"#,
+        r#"{"version":"1.0.0","added":"新功能","fixed":[],"removed":[]}"#,
+        r#"{"version":"1.0.0","added":[],"fixed":[],"removed":[]}"#,
+        r#"{"version":"1.0.0","added":[" \t"],"fixed":["其他修复"],"removed":[]}"#,
+    ] {
+        write_file(&root.path().join(VERSION_FILE), input)?;
+        let error = emit().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{input}");
+        assert!(error.to_string().contains(VERSION_FILE));
+    }
+    // 上述校验均发生在写出正文之前，不能留下可被误发布的文件。
+    assert!(!out.path().join("release-notes.md").try_exists()?);
+    Ok(())
+}
+
+#[test]
+fn cargo_release_and_both_packagers_ignore_the_resource_version() -> io::Result<()> {
+    let root = tempdir()?;
+    let out = tempdir()?;
+    write_file(&root.path().join(VERSION_FILE), NOTES_JSON)?;
+    // 不检出资源即可编译本机发行二进制；打包时也不接受配置版本覆盖软件版本。
+    assert_eq!(read_release(root.path(), None, None)?.version.to_string(), VERSION);
+    let config = root.path().join(CONFIG);
+    fs::create_dir_all(config.parent().unwrap())?;
+    write_file(&config, "version = \"99.0.0\"\n")?;
+    let tag = Some(OsStr::new(TAG));
+    for (release_tag, local_tag) in [(tag, None), (None, tag)] {
+        let release = read_release(root.path(), release_tag, local_tag)?;
+        assert_eq!(release.version.to_string(), VERSION);
+        release.emit(out.path())?;
+        assert_eq!(fs::read_to_string(out.path().join("release-notes.md"))?, MARKDOWN);
+    }
+    Ok(())
+}
+
+#[test]
+fn optional_tags_must_match_the_complete_project_version() -> io::Result<()> {
+    let root = tempdir()?;
+    write_file(&root.path().join(VERSION_FILE), NOTES_JSON)?;
+    // SemVer 比较优先级时忽略构建元数据，而两种发布标签都必须逐字一致。
+    for tag in ["", VERSION, "V1.10.0-rc.2+linux.9", "v1.10.0-rc.2", "v1.10.0-rc.2+linux.8"] {
+        let tag = Some(OsStr::new(tag));
+        assert!(read_release(root.path(), tag, None).is_err(), "{tag:?}");
+        assert!(read_release(root.path(), None, tag).is_err(), "{tag:?}");
+    }
+    // 不能让两个打包模式同时接管发布，即使传入的是同一个正确标签。
+    let tag = Some(OsStr::new(TAG));
+    assert!(read_release(root.path(), tag, tag).is_err());
     Ok(())
 }

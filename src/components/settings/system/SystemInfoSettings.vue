@@ -6,6 +6,7 @@ import 'daisyui/components/card.css'
 import type { SystemInfo } from '@/desktop/bridge'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
+import SettingsPageSkeleton from '@/components/settings/shared/SettingsPageSkeleton.vue'
 import SystemAdapterCard from '@/components/settings/system/SystemAdapterCard.vue'
 
 const desktop = import.meta.client ? window.ssmt4Desktop : undefined
@@ -70,6 +71,7 @@ async function refresh() {
     busy.value = false
   }
 }
+useInitialPageLoad(() => busy.value)
 onMounted(refresh)
 </script>
 
@@ -78,7 +80,8 @@ onMounted(refresh)
     <template #action>
       <button v-if="desktop" class="btn btn-ghost refresh" type="button" :disabled="busy" @click="refresh"><AppIcon name="refresh" />{{ t('settings.system.refresh') }}</button>
     </template>
-    <p v-if="busy" role="status">{{ t('settings.system.checking') }}</p>
+    <p v-if="busy" :class="{ 'initial-loading-hint': !report }" role="status">{{ t('settings.system.checking') }}</p>
+    <SettingsPageSkeleton v-if="!report && busy" inline :rows="2" />
     <template v-if="report">
       <section aria-labelledby="system-host">
         <h3 id="system-host">{{ t('settings.system.hostSession') }}</h3>

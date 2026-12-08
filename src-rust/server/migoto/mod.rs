@@ -5,6 +5,8 @@ mod catalog_image;
 mod deploy;
 mod deployment;
 pub(crate) mod downloads;
+mod dx12_deployment;
+mod endpoint;
 mod gamebanana;
 pub(crate) mod local_mods;
 mod mod_files;
@@ -12,6 +14,7 @@ pub(crate) mod mod_sources;
 mod nexus;
 mod nxm;
 mod options;
+mod ownership;
 pub(crate) mod packages;
 pub(crate) mod remote_mods;
 mod sources;
@@ -26,17 +29,18 @@ use super::{
 };
 // 两个站点的图片都按条目网页校验，不能沿用附件下载或密钥请求的授权范围。
 use catalog_image::CatalogImage;
-pub(crate) use deployment::Cleanup;
+pub(crate) use deployment::{Cleanup, require_dx11};
+pub(crate) use dx12_deployment::{Mode as MigotoMode, load as deployed_dx12};
 pub(crate) use options::Options;
 use options::{Change, requested_change};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Serialize;
-pub(crate) use sources::Importer;
 use sources::importers;
+pub(crate) use sources::{Importer, validate_sources};
 use std::{
     ffi::OsString,
     io::{self, Read, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 fn invalid(message: impl Into<String>) -> io::Error {
@@ -61,10 +65,14 @@ fn configured_game(
     if !enabled(db)? {
         return Ok(None);
     }
-    let importer = importers(&data_dir()?)?
-        .into_iter()
-        .find(|source| source.game_id == game_id)
-        .ok_or_else(|| invalid("当前游戏没有已登记的 3DMigoto 导入器，请先同步资源。"))?;
+    for_check((db, game_id), &data_dir()?)?.map(Some).ok_or_else(|| invalid("当前游戏没有已登记的 3DMigoto 导入器，请先同步资源。"))
+}
+
+/// 检查读取当前资源及已保存选项，不受开关控制，也不要求游戏已安装。
+pub(crate) fn for_check((db, game_id): (&Connection, &str), data_dir: &Path) -> io::Result<Option<(Importer, Options)>> {
+    let Some(importer) = importers(data_dir)?.into_iter().find(|source| source.game_id == game_id) else {
+        return Ok(None);
+    };
     // 关联可以随资源同步改变，选项始终跟随稳定的导入器 ID。
     let stored = db
         .query_row("SELECT options FROM migoto_importer_options WHERE importer_id=?1", [&importer.id], first_column)
@@ -76,17 +84,19 @@ fn configured_game(
 fn save(db: &Connection, importers: &[Importer], change: Change) -> io::Result<Receipt> {
     match change {
         Change::Global { enabled } => {
-            let (_, receipt) = personal::change(db, RowChange::MigotoGlobal, || {
-                let rows = db.execute("UPDATE migoto_global SET enabled=?1 WHERE id=1", [enabled]).map_err(io::Error::other)?;
-                if rows != 1 {
-                    return Err(invalid("3DMigoto 全局开关登记缺失。"));
-                }
-                Ok(())
-            })?;
+            let (_, receipt) = personal::change(db, RowChange::MigotoGlobal, || save_global(db, enabled))?;
             Ok(receipt)
         }
         Change::Importer { importer, settings } => save_importer(db, importers, (&importer, &settings)),
     }
+}
+
+fn save_global(db: &Connection, enabled: bool) -> io::Result<()> {
+    let rows = db.execute("UPDATE migoto_global SET enabled=?1 WHERE id=1", [enabled]).map_err(io::Error::other)?;
+    if rows != 1 {
+        return Err(invalid("3DMigoto 全局开关登记缺失。"));
+    }
+    Ok(())
 }
 
 fn save_importer(db: &Connection, importers: &[Importer], (importer, settings): (&str, &Options)) -> io::Result<Receipt> {
@@ -122,6 +132,8 @@ struct ImporterStatus {
     task_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     deployment: Option<deploy::Versions>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    dx12_deployments: Vec<MigotoMode>,
 }
 
 #[derive(Serialize)]
@@ -144,6 +156,7 @@ fn snapshot(db: &Connection, data_dir: PathBuf, importers: Vec<Importer>) -> io:
                       (SELECT name FROM game_resources WHERE id=?2 AND ?3)";
     let mut rows = db.prepare(sql).map_err(io::Error::other)?;
     let deployment_root = deployment::status_root(&data_dir)?;
+    let dx12_root = dx12_deployment::root(deployment_root.as_ref())?;
     let importers = importers
         .into_iter()
         .map(|importer| {
@@ -160,7 +173,8 @@ fn snapshot(db: &Connection, data_dir: PathBuf, importers: Vec<Importer>) -> io:
                 None => active_name,
             };
             let deployment = deployment::status(deployment_root.as_ref(), task_id.as_deref())?;
-            Ok(ImporterStatus { importer, game_name, options: Options::from_stored(stored)?, task_id, deployment })
+            let dx12_deployments = dx12_deployment::status(dx12_root.as_ref(), task_id.as_deref())?;
+            Ok(ImporterStatus { importer, game_name, options: Options::from_stored(stored)?, task_id, deployment, dx12_deployments })
         })
         .collect::<io::Result<_>>()?;
     Ok(Snapshot { enabled: enabled(db)?, data_dir, importers })
@@ -169,6 +183,10 @@ fn snapshot(db: &Connection, data_dir: PathBuf, importers: Vec<Importer>) -> io:
 fn settings(args: &[OsString], input: impl Read) -> io::Result<Snapshot> {
     // 非法操作不打开数据库，避免在检查载荷之前触发存储迁移。
     let change = requested_change(args, input)?;
+    let turning_off = matches!(&change, Some(Change::Global { enabled: false }));
+    if turning_off {
+        UserDirs::current()?.open_data_dir()?;
+    }
     let data_dir = UserDirs::current()?.data_dir();
     let importers = importers(&data_dir)?;
     let mut db = database::for_user()?;
@@ -176,25 +194,28 @@ fn settings(args: &[OsString], input: impl Read) -> io::Result<Snapshot> {
     let behavior = if change.is_some() { TransactionBehavior::Immediate } else { TransactionBehavior::Deferred };
     let tx = connection.transaction_with_behavior(behavior).map_err(io::Error::other)?;
     // 先冻结旧开关的启动资格并取得租约，避免 Bridge 在关闭时才写入新部署。
-    let cleanup = matches!(&change, Some(Change::Global { enabled: false })).then(|| Cleanup::plan(&tx, None)).transpose()?;
+    let cleanup = if turning_off { Some(Cleanup::plan(&tx, None)?) } else { None };
     // 写入与快照在同一事务中；无效的快照不会把新设置留在库里。
     let receipt = change.map(|change| save(&tx, &importers, change)).transpose()?;
     // 仍持有写锁，读取到的快照不会混入另一窗口刚保存的导入器选项。
     let mut snapshot = snapshot(&tx, data_dir, importers)?;
-    if let Some(cleanup) = &cleanup {
-        cleanup.prune()?;
-        for importer in &mut snapshot.importers {
-            importer.deployment = None;
-        }
-    }
-    // 只有提交成功才写 stdout，未保存的改动不能成为成功回执。
-    let committed = tx.commit();
-    committed.map_err(io::Error::other)?;
-    // 数据库已发布；若恢复回执失败，不能再执行同一次清理或写入。
-    if let Some(receipt) = receipt {
-        receipt.finish()?;
-    }
+    snapshot.after_cleanup(cleanup.as_ref())?;
+    // 文件已清理时，设置提交和可信回执必须都成功才能显示完成。
+    let committed = tx.commit().map_err(io::Error::other).and_then(|()| receipt.map_or(Ok(()), Receipt::finish));
+    Cleanup::after_prune(cleanup.as_ref(), committed)?;
     Ok(snapshot)
+}
+
+impl Snapshot {
+    fn after_cleanup(&mut self, cleanup: Option<&Cleanup>) -> io::Result<()> {
+        let Some(cleanup) = cleanup else { return Ok(()) };
+        cleanup.prune()?;
+        for importer in &mut self.importers {
+            importer.deployment = None;
+            importer.dx12_deployments.clear();
+        }
+        Ok(())
+    }
 }
 
 /// 桌面助手只接收动作和受控标识符，不接收安装目录或网络地址。
@@ -205,7 +226,9 @@ pub fn ui_migoto(args: &[OsString], input: impl Read, out: impl Write) -> io::Re
         _ => None,
     };
     let state = match action {
-        Some(action @ ("mods" | "remote-mods" | "mod-folder")) => return mod_action(action, input, out),
+        Some(action @ ("mods" | "remote-mods" | "mod-folder" | "inspect-mod-assets" | "open-mod-assets")) => {
+            return mod_action(action, input, out);
+        }
         Some(action @ ("local" | "releases")) => return packages::package_action(action, input, out),
         Some(action @ ("deploy" | "undeploy")) => deploy::change(action, input)?,
         _ => settings(args, input)?,
@@ -217,6 +240,7 @@ fn mod_action(action: &str, input: impl Read, out: impl Write) -> io::Result<()>
     match action {
         "mods" => local_mods::run(input, out),
         "mod-folder" => local_mods::folder::run(input, out),
+        "inspect-mod-assets" | "open-mod-assets" => local_mods::assets::run(action == "open-mod-assets", input, out),
         _ => remote_mods::run(input, out),
     }
 }

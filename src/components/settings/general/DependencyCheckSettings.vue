@@ -40,26 +40,30 @@ async function refresh() {
   }
   phase.value = snapshot.value ? 'complete' : 'failed'
 }
+useInitialPageLoad(() => phase.value === 'checking')
 onMounted(refresh)
 </script>
 
 <template>
-  <SettingsForm :title="t('settings.dependencies.title')" :subtitle="t('settings.dependencies.description')">
+  <!-- maintenance-settings 提供状态徽标依赖的语义色；缺少它时所有徽标都退回中性灰。 -->
+  <SettingsForm class="maintenance-settings" :title="t('settings.dependencies.title')" :subtitle="t('settings.dependencies.description')">
     <template #action>
-      <button v-if="canCheck" type="button" class="btn" :disabled="phase === 'checking'" @click="refresh">
+      <button v-if="canCheck" type="button" class="btn btn-sm" :disabled="phase === 'checking'" @click="refresh">
         {{ t('settings.system.refresh') }}
       </button>
     </template>
-    <p class="dependency-message" role="status">{{ phase === 'idle' ? '' : t(`settings.dependencies.${phase}`) }}</p>
+    <p class="dependency-message" :class="{ 'initial-loading-hint': !snapshot && phase === 'checking' }" role="status">{{ phase === 'idle' ? '' : t(`settings.dependencies.${phase}`) }}</p>
+    <!-- 前两组项少并排一行，项多的「特定功能需要」跨满整行并内部再分两列。 -->
     <div class="dependency-groups" :aria-busy="phase === 'checking'">
-      <AppearanceGroup v-for="{ group, rows } in results" :key="group" :title="t(`settings.dependencies.${group}`)">
+      <AppearanceGroup v-for="{ group, rows } in results" :key="group" :title="t(`settings.dependencies.${group}`)"
+        class="dependency-group" :class="`dependency-group--${group}`">
         <ul class="list dependency-list">
-          <li v-for="{ key, name, status } in rows" :key="key" class="list-row">
+          <li v-for="{ key, name, status } in rows" :key="key" class="list-row" :data-status="status">
             <div class="list-col-grow dependency-detail">
               <strong>{{ name }}</strong>
               <p>{{ t(`settings.dependencies.${key}`) }}</p>
             </div>
-            <span class="badge badge-soft" :class="tones[status]">{{ t(`settings.dependencies.${status}`) }}</span>
+            <span class="badge badge-sm badge-soft" :class="tones[status]">{{ t(`settings.dependencies.${status}`) }}</span>
           </li>
         </ul>
       </AppearanceGroup>
@@ -68,9 +72,19 @@ onMounted(refresh)
 </template>
 
 <style scoped>
+/* 宽屏固定两列；前两组各占一列，项多的「特定功能需要」跨满整行。 */
 .dependency-groups {
   display: grid;
-  gap: inherit;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1rem;
+}
+
+.dependency-group--features { grid-column: 1 / -1; }
+
+/* 同一行的分组等高：标题行固定，内容区吸收剩余高度。 */
+.dependency-group {
+  display: grid;
+  grid-template-rows: auto minmax(0, 1fr);
 }
 
 .dependency-list,
@@ -79,19 +93,67 @@ onMounted(refresh)
   padding: 0;
 }
 
+.dependency-message {
+  min-block-size: 1.5em;
+  color: var(--appearance-muted);
+  font-size: 0.875rem;
+}
+
+.dependency-group :deep(.appearance-group__body) {
+  padding: 0.25rem var(--group-inset);
+  align-content: start;
+}
+
+/* 只有跨满整行的分组内部再分两列；半幅宽的分组保持单列，说明才不会被挤成窄条。 */
+.dependency-group--features .dependency-list {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0 1.5rem;
+}
+
+/* 窄屏退回单列。 */
+@container (max-width: 52rem) {
+  .dependency-groups,
+  .dependency-group--features .dependency-list { grid-template-columns: minmax(0, 1fr); }
+}
+
 .list-row {
   align-items: start;
-  padding-inline: 0;
+  gap: 0.75rem;
+  padding: 0.625rem 0;
+  border-block-start: 1px solid var(--appearance-border);
 }
+
+.list-row:first-child { border-block-start: 0; }
 
 .dependency-detail {
   min-inline-size: 0;
   overflow-wrap: anywhere;
 }
 
+.dependency-detail strong {
+  font-size: 0.9375rem;
+  font-weight: 600;
+}
+
 .dependency-detail p {
-  margin: 0.25rem 0 0;
+  margin: 0.1875rem 0 0;
   color: var(--appearance-muted);
-  font-size: 0.9rem;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
+/* 状态徽标固定在行尾并靠右，不再随说明长度漂移。 */
+.list-row .badge {
+  flex: none;
+  align-self: start;
+  white-space: nowrap;
+  transition: background-color 180ms ease, color 180ms ease, border-color 180ms ease;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .list-row .badge {
+    transition: none;
+  }
 }
 </style>

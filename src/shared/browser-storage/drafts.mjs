@@ -3,7 +3,7 @@ export function browserDraftRecords(runtime, { object, invalid, sensitive, crede
   // 结构样例只验证已有字段的形状，不用来补齐部分旧草稿。
   const shape = {
     info: { configName: '', displayName: '', icon: '', cover: '', backgroundType: '', image: '', video: '', fit: '', loop: true, muted: true },
-    launch: { executable: '', args: '', cwd: '', preScript: '', postScript: '', prefix: '', systemPicker: true, migotoEnabled: false, env: [] },
+    launch: { executable: '', args: '', cwd: '', preScript: '', postScript: '', prefix: '', systemPicker: true, migotoEnabled: false, migotoMode: 'dx11', env: [] },
     runtime,
   }
 
@@ -81,6 +81,8 @@ export function browserDraftRecords(runtime, { object, invalid, sensitive, crede
   function draft(text) {
     const input = object(JSON.parse(text))
     validateImageInfo(input.info)
+    const mode = input.launch?.migotoMode
+    if (mode !== undefined && !['dx11', 'dx12', 'zzmidx12', 'wwmi-dx12'].includes(mode)) throw invalid()
     const roles = new Set()
     const { safe, hidden } = fields(input, shape, { roles })
     const value = { formatVersion: 1, draft: safe }

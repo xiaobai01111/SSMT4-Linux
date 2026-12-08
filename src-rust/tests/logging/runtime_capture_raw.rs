@@ -22,6 +22,9 @@ fn run(home: &Path, raw: Option<&str>) -> Result<Value, Box<dyn std::error::Erro
     }
     let output = command.args(["ui-game-profile", "launch", GAME]).output()?;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let logs = String::from_utf8_lossy(&output.stderr);
+    assert!(logs.contains("INFO [application.stderr] [REDACTED]"), "{logs}");
+    assert!(!logs.contains("fixture-bare-raw-value"), "{logs}");
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 
@@ -34,7 +37,7 @@ fn verify_files(directory: &Path) -> TestResult {
     assert!(stem.starts_with("raw-app-"));
     assert_eq!(stderr.to_str(), Some(format!("{stem}.stderr.log").as_str()));
     let errors = fs::read(directory.join(stderr))?;
-    assert_eq!(errors, b"raw-stderr\n");
+    assert_eq!(errors, b"raw-stderr\nfixture-bare-raw-value\n");
     let bytes = fs::read(directory.join(stdout))?;
     assert_eq!(bytes.len(), CAPACITY);
     assert!(bytes.iter().all(|&byte| byte == 0));
@@ -52,7 +55,10 @@ fn raw_game_capture_is_opt_in_bounded_and_does_not_follow_redirected_storage() -
     let db = fixture_database(home)?;
     let exe = home.join("raw-game");
     // 宿主开关不能进入游戏。可见文本和二进制输出分别验证两条管道及容量边界。
-    executable(&exe, "#!/bin/sh\n[ -z \"${SSMT4_RAW_GAME_LOG+x}\" ] || exit 41\nhead -c 4194305 /dev/zero\nprintf 'raw-stderr\\n' >&2\n")?;
+    executable(
+        &exe,
+        "#!/bin/sh\n[ -z \"${SSMT4_RAW_GAME_LOG+x}\" ] || exit 41\nhead -c 4194305 /dev/zero\nprintf 'raw-stderr\\nfixture-bare-raw-value\\n' >&2\n",
+    )?;
     save_launch((home, &db), GAME, &json!({"runtime":{"mode":"native"},"launch":{"executable":exe,"cwd":home}}))?;
     let raw = home.join(".SSMT4-Linux/logs/game-raw");
     // 未设置和显式的非开启值都不能在用户日志目录留下文件夹。

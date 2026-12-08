@@ -56,7 +56,7 @@ async function snapshot(store: IDBObjectStore, change?: BookmarkChange): Promise
 }
 
 export async function accessBookmarks(change?: BookmarkChange): Promise<Bookmark[]> {
-  const bridge = browserStorageBridge()
+  const bridge = browserStorageBridge(!!change)
   if (bridge) {
     // 桌面读取保留“不存在”的状态，只有实际写事务才可创建库。
     if (!change) return (await browserRecords.idbAccess(indexedDB, 'readonly', (store: IDBObjectStore) => snapshot(store))) ?? []

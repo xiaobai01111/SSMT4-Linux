@@ -1,14 +1,17 @@
 //! 所有可写对象绑定私有目录句柄。外部的标识同时核对目录、索引和协议身份。
-use super::{invalid, sql};
+use super::{
+    invalid, objects, sql,
+    witness::{Marker, ObjectDirectory},
+};
 use crate::server::filesystem::{
-    descriptor, fixed_logs_path, locations::open_control, open_child, open_existing, storage_base, write_new_at,
+    descriptor, fixed_logs_path, locations::open_control, mount_id, open_child, open_existing, storage_base, storage_volume, volume,
+    write_at, write_new_at,
 };
 use rusqlite::{Connection, OpenFlags};
 use rustix::fs::{Mode, OFlags, RenameFlags, openat, renameat_with};
-use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read},
     os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -70,20 +73,6 @@ fn pin_leaf(parent: &File, name: &str) -> io::Result<File> {
     Ok(pin)
 }
 
-// 控制目录中的见证不随活动数据根迁移；同名替换的目录或数据库不是原库。
-#[derive(Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
-struct Marker {
-    version: u32,
-    id: String,
-    directory: (u64, u64),
-    index: (u64, u64),
-}
-fn identity(f: &File) -> io::Result<(u64, u64)> {
-    let m = f.metadata()?;
-    Ok((m.dev(), m.ino()))
-}
-
 fn absent_ok<T>(opened: io::Result<T>) -> io::Result<Option<T>> {
     match opened {
         Ok(value) => Ok(Some(value)),
@@ -93,16 +82,58 @@ fn absent_ok<T>(opened: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
-fn marker(home: &File) -> io::Result<Option<Marker>> {
-    let found = open_control(home).and_then(|c| leaf(&c, MARK));
-    absent_ok(found)?.map(|file| serde_json::from_reader(file.take(2048)).map_err(Into::into)).transpose()
+fn read_marker(control: &File) -> io::Result<Option<Marker>> {
+    absent_ok(leaf(control, MARK))?.map(|file| serde_json::from_reader(file.take(2048)).map_err(Into::into)).transpose()
+}
+
+fn marker(home: &File) -> io::Result<Option<(File, Marker)>> {
+    let Some(control) = absent_ok(open_control(home))? else { return Ok(None) };
+    Ok(read_marker(&control)?.map(|mark| (control, mark)))
+}
+
+// 只有相同布局根上已经认证的恢复库才能为升级前的任务提供原设备号。
+pub(crate) fn registered_download_device(data: &Path, root: &File) -> io::Result<Option<u64>> {
+    if path()?.parent() != Some(data) {
+        return Ok(None);
+    }
+    let Some((_, mark)) = marker(&home()?)? else { return Ok(None) };
+    if mark.legacy() {
+        return Ok(None);
+    }
+    let dir = sub(root, "Metadata", true)?;
+    if mount_id(&dir)? != mount_id(root)? {
+        return Ok(None);
+    }
+    mark.verify(&dir, &pin_leaf(&dir, INDEX)?, false)?;
+    Ok(Some(mark.registered_device()))
+}
+
+enum Upgrade {
+    None,
+    Observed,
+    Original(uuid::Uuid),
+}
+
+impl Upgrade {
+    fn proved(self, mark: &Marker, directory: &File) -> io::Result<bool> {
+        match self {
+            Self::Original(uuid) => volume::verify_original(directory, uuid).map(|()| true),
+            Self::Observed if mark.legacy() => {
+                let mut data = path()?;
+                data.pop();
+                storage_volume::proves_renumbering(data, directory, mark.registered_device())
+            }
+            _ => Ok(false),
+        }
+    }
 }
 
 pub(super) struct Store {
     pub db: Connection,
-    pub objects: File,
+    pub objects: ObjectDirectory,
     _directory: File,
 }
+
 impl Store {
     /// 目录锁跨越对象发布与索引提交；每次进入前应已持有所属业务或布局锁。
     pub fn with_objects<T>(&mut self, f: impl FnOnce(&mut Self) -> io::Result<T>) -> io::Result<T> {
@@ -115,6 +146,29 @@ impl Store {
 
     /// 不创建缺失的标识/索引。标识缺失但存在目录同样是冲突，不接管其内容。
     pub fn existing() -> io::Result<Option<Self>> {
+        Self::load(Upgrade::None, false)
+    }
+
+    pub(super) fn existing_read_only() -> io::Result<Option<Self>> {
+        Self::load(Upgrade::Observed, true)
+    }
+
+    /// 导出既不升级旧卷见证，也不读取对象来验证新见证。
+    pub(super) fn existing_cached() -> io::Result<Option<Self>> {
+        Self::load(Upgrade::None, true)
+    }
+
+    // 自动迁移仅从持有独占布局租约的启动入口使用已经存在的卷见证。
+    pub(super) fn existing_for_startup() -> io::Result<Option<Self>> {
+        Self::load(Upgrade::Observed, false)
+    }
+
+    // 旧版不能用当前设备号签发永久卷身份；离线命令可以提供独立核实的 UUID。
+    pub(super) fn checked_for_upgrade(original: uuid::Uuid) -> io::Result<Option<Self>> {
+        Self::load(Upgrade::Original(original), false)
+    }
+
+    fn load(upgrade: Upgrade, read_only: bool) -> io::Result<Option<Self>> {
         let home = home()?;
         let mark = marker(&home)?;
         let root = sub(&home, ".SSMT4-Linux", false).and_then(|p| sub(&p, "Metadata", true));
@@ -122,22 +176,41 @@ impl Store {
             (None, Err(e)) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             (None, Ok(_)) => Err(invalid("固定 Metadata 已存在但无初始化标识")),
             (_, Err(e)) => Err(io::Error::new(e.kind(), format!("固定恢复库不可访问：{e}"))),
-            (Some(mark), Ok(dir)) => Self::open_index(dir, &mark).map(Some),
+            (Some((control, mark)), Ok(dir)) => Self::open_index(dir, (&control, mark), (upgrade, read_only)).map(Some),
         }
     }
 
-    fn open_index(dir: File, mark: &Marker) -> io::Result<Self> {
+    fn open_index(dir: File, (control, mark): (&File, Marker), (upgrade, read_only): (Upgrade, bool)) -> io::Result<Self> {
         let index = pin_leaf(&dir, INDEX)?;
-        mark.verify(&dir, &index)?;
+        let attested = upgrade.proved(&mark, &dir)?;
+        mark.verify(&dir, &index, attested)?;
         check_sidecars(&dir)?;
-        let objects = sub(&dir, "objects", true)?;
+        let objects = mark.objects(&dir, sub(&dir, "objects", true)?)?;
         // 不带 CREATE。索引失去原名字时绝不能用新的空数据库代替。
-        let db =
-            Connection::open_with_flags(descriptor(&dir).join(INDEX), OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-                .map_err(sql)?;
-        configure(&db)?;
+        let mode = if read_only { OpenFlags::SQLITE_OPEN_READ_ONLY } else { OpenFlags::SQLITE_OPEN_READ_WRITE };
+        let db = Connection::open_with_flags(descriptor(&dir).join(INDEX), mode | OpenFlags::SQLITE_OPEN_NO_MUTEX).map_err(sql)?;
+        if !read_only {
+            configure(&db)?;
+        }
         mark.check_protocol(&db)?;
-        Ok(Self { db, objects, _directory: dir })
+        let store = Self { db, objects, _directory: dir };
+        if !attested {
+            return Ok(store);
+        }
+        objects::check(&store)?;
+        if mark.legacy() && !read_only {
+            store.upgrade_marker(control, mark)?;
+        }
+        Ok(store)
+    }
+
+    fn upgrade_marker(&self, control: &File, mark: Marker) -> io::Result<()> {
+        // 事务头、外键、对象摘要和 inode 全部通过才升级；不改任何旧索引行。
+        if read_marker(control)?.as_ref() != Some(&mark) {
+            return Err(invalid("恢复库标记在迁移期间已改变"));
+        }
+        let stable = mark.upgrade(&self._directory)?;
+        write_at(control, MARK.as_ref(), |f| serde_json::to_writer(f, &stable).map_err(Into::into))
     }
 
     /// 只在布局独占区首次建立；先填充并同步私有暂存库，再无替换发布，标识最后写。
@@ -160,9 +233,10 @@ impl Store {
         let db = Connection::open_with_flags(tmp.path().join(INDEX), OpenFlags::SQLITE_OPEN_READ_WRITE).map_err(sql)?;
         configure(&db)?;
         db.execute_batch(include_str!("index.sql")).map_err(sql)?;
-        let mark = Marker { version: 1, id: uuid::Uuid::new_v4().to_string(), directory: identity(&dir)?, index: identity(&index)? };
+        let mark = Marker::new(&dir, &index)?;
         let identified = db.execute("INSERT INTO identity VALUES(?)", [&mark.id]);
         identified.map_err(sql)?;
+        let objects = mark.objects(&dir, objects)?;
         let mut store = Self { db, objects, _directory: dir };
         fill(&mut store)?;
         // 库文件与目录条目都先同步，再释放 SQLite 文件锁并发布目录名字。
@@ -175,26 +249,7 @@ impl Store {
         tmp.disable_cleanup(true);
         data.sync_all()?;
         // 标识是完成信号；如果在发布后中断，下次停在冲突态而非接管未知目录。
-        write_new_at(&control, MARK.as_ref(), |f| f.write_all(&serde_json::to_vec(&mark)?))
-    }
-}
-
-impl Marker {
-    fn verify(&self, directory: &File, index: &File) -> io::Result<()> {
-        if self.version != 1 || self.directory != identity(directory)? || self.index != identity(index)? {
-            return Err(invalid("恢复库标识或版本不符"));
-        }
-        Ok(())
-    }
-
-    fn check_protocol(&self, db: &Connection) -> io::Result<()> {
-        let protocol = "SELECT id FROM identity WHERE (SELECT user_version FROM pragma_user_version)=1
-             AND (SELECT application_id FROM pragma_application_id)=1397576756";
-        let id: String = db.query_row(protocol, [], |row| row.get(0)).map_err(sql)?;
-        if id != self.id {
-            return Err(invalid("恢复库身份不符"));
-        }
-        Ok(())
+        write_new_at(&control, MARK.as_ref(), |f| serde_json::to_writer(f, &mark).map_err(Into::into))
     }
 }
 
@@ -217,5 +272,5 @@ pub(crate) fn is_managed_fixed(target: &Path) -> io::Result<bool> {
     if target != path()? {
         return Ok(false);
     }
-    Store::existing().map(|s| s.is_some())
+    Store::existing_read_only().map(|s| s.is_some())
 }

@@ -1,12 +1,34 @@
-import type { MetadataItem } from '@/desktop/bridge'
+import type { MetadataItem, MetadataStatus } from '@/desktop/bridge'
+import { isResourceBusy } from '@/shared/metadata-status'
 
 export type RecoveryGroupId = 'core' | 'config' | 'games' | 'components' | 'browser' | 'other'
 export type RecoveryIcon = 'shield' | 'settings' | 'grid' | 'cpu' | 'link' | 'box'
+export type ConsistencyState = 'healthy' | 'attention' | 'waiting' | 'pendingPlan' | 'partialPrivate' | 'empty'
+
+export interface RecoveryHealthSummary {
+  totalCount: number
+  protectedCount: number
+  consistentCount: number
+  attentionCount: number
+  waitingCount: number
+  excludedCount: number
+  consistency: ConsistencyState
+  latestCheckAt: number | null
+  latestCheckSource: 'started' | 'closed' | null
+}
+
+export interface RecoveryAttentionEntry {
+  item: MetadataItem
+  groupId: RecoveryGroupId
+  groupTitleKey: string
+  severity: number
+}
 
 export interface RecoveryKindCluster {
   kind: string
   items: MetadataItem[]
   attentionCount: number
+  waitingCount: number
 }
 
 export interface RecoveryGroup {
@@ -16,6 +38,7 @@ export interface RecoveryGroup {
   items: MetadataItem[]
   clusters: RecoveryKindCluster[]
   attentionCount: number
+  waitingCount: number
 }
 
 interface GroupSpec {
@@ -53,6 +76,9 @@ const kindToGroup: Record<string, RecoveryGroupId> = {
   // 游戏安装本体、配置、启动方案与维护档案。
   installedGame: 'games',
   configGame: 'games',
+  configHomeGames: 'games',
+  gameConfigFile: 'games',
+  gameDirectoryImports: 'games',
   gameLaunchProfiles: 'games',
   localGamePackage: 'games',
   maintenanceHistory: 'games',
@@ -75,9 +101,9 @@ export function normalizeRecoveryKind(kind: string) {
   return kind.replace(/[-_]([a-z])/g, (_, char: string) => char.toUpperCase())
 }
 
-// 仅“一致”视为无需关注，其余差异、缺失、不可用或挂起项均默认展开。
+// 资源锁另行计数，不纳入恢复的项目只展示说明。
 export function itemNeedsAttention(item: MetadataItem) {
-  return item.state !== 'consistent'
+  return !!item.receiptState || (item.state !== 'consistent' && item.state !== 'excluded' && !isResourceBusy(item))
 }
 
 // 未登记的新类别归入“其他项目”，保证新协议字段不会在界面丢失。
@@ -92,45 +118,122 @@ function clusterByKind(items: MetadataItem[]): RecoveryKindCluster[] {
   for (const item of items) {
     let cluster = buckets.find(entry => entry.kind === item.kind)
     if (!cluster) {
-      cluster = { kind: item.kind, items: [], attentionCount: 0 }
+      cluster = { kind: item.kind, items: [], attentionCount: 0, waitingCount: 0 }
       buckets.push(cluster)
     }
     cluster.items.push(item)
-    if (itemNeedsAttention(item)) cluster.attentionCount += 1
+    if (isResourceBusy(item)) cluster.waitingCount += 1
+    else if (itemNeedsAttention(item)) cluster.attentionCount += 1
   }
   // 类内将含异常的子类型排在前面，全一致的子类型收拢在后方便于折叠查看。
   return buckets.sort((left, right) => Number(right.attentionCount > 0) - Number(left.attentionCount > 0))
 }
 
-// 仅返回包含实际条目的分组，避免空大类占满异常页视野。
-export function buildRecoveryGroups(items: MetadataItem[]): RecoveryGroup[] {
+// 来源级缺测不是受保护的数据项；保留来源标识供诊断，不混入逐项同步清单。
+export function buildRecoveryGroups(items: MetadataItem[]) {
+  const pendingBrowserSources: string[] = []
   const partitioned: Record<RecoveryGroupId, MetadataItem[]> = {
     core: [], config: [], games: [], components: [], browser: [], other: [],
   }
   for (const item of items) {
-    partitioned[resolveGroupId(item.kind)].push(item)
+    if (item.kind === 'browser' && item.state === 'runtime-pending' && item.generation === 0
+      && !item.receiptState && !item.receiptGroup && !item.actions.length) {
+      pendingBrowserSources.push(item.key)
+      continue
+    }
+    // 启动后尚未复查时，缓存报告仍可能把凭据写成「无法校验」。
+    const displayed = item.kind === 'credential' && item.state !== 'excluded'
+      ? { ...item, state: 'excluded', reason: 'dataRecovery.reason.credentialExcluded' }
+      : item
+    partitioned[resolveGroupId(item.kind)].push(displayed)
   }
   const groups: RecoveryGroup[] = []
   for (const spec of groupSpecs) {
     const groupItems = partitioned[spec.id]
     if (!groupItems.length) continue
     const clusters = clusterByKind(groupItems)
-    const attentionCount = groupItems.filter(itemNeedsAttention).length
-    groups.push({ ...spec, items: groupItems, clusters, attentionCount })
+    // 大类计数复用子类分类，同一等待项不会落入关注总数。
+    let attentionCount = 0, waitingCount = 0
+    for (const cluster of clusters) {
+      attentionCount += cluster.attentionCount
+      waitingCount += cluster.waitingCount
+    }
+    groups.push({ ...spec, items: groupItems, clusters, attentionCount, waitingCount })
   }
-  return groups
+  return { groups, pendingBrowserSources }
 }
 
-// 混合分组只展开含异常的子类型；整组全一致时预设子类打开，方便外层一次点击直接查看条目。
+// 默认展开有异常或等待资源的子组；全一致组折叠后可一次打开查看条目。
 export function buildDefaultExpansion(groups: RecoveryGroup[]) {
   const expandedGroups: Record<string, boolean> = {}
   const expandedClusters: Record<string, boolean> = {}
   for (const group of groups) {
-    const hasAttention = group.attentionCount > 0
-    expandedGroups[group.id] = hasAttention
+    const hasUnverified = group.attentionCount + group.waitingCount > 0
+    expandedGroups[group.id] = hasUnverified
     for (const cluster of group.clusters) {
-      expandedClusters[cluster.kind] = hasAttention ? cluster.attentionCount > 0 : true
+      expandedClusters[cluster.kind] = !hasUnverified || cluster.attentionCount + cluster.waitingCount > 0
     }
   }
   return { groups: expandedGroups, clusters: expandedClusters }
+}
+
+const statePriority: Record<string, number> = {
+  corrupted: 4, missing: 4, unavailable: 3, changed: 2, added: 2, 'runtime-pending': 1,
+}
+
+// 按破坏性与待确认优先级排序，让严重损坏、缺失与冲突始终排在异常中心顶部。
+function attentionSeverity(item: MetadataItem) {
+  if (item.receiptState === 'conflict') return 5
+  if (item.receiptState === 'unavailable' || item.receiptState === 'awaitingCheck') return 4
+  return statePriority[item.state] ?? 1
+}
+
+// 提取单个分组内需要用户关注的条目，避免双层循环增加结构复杂度。
+function groupAttentionEntries(group: RecoveryGroup): RecoveryAttentionEntry[] {
+  return group.items
+    .filter(itemNeedsAttention)
+    .map(item => ({ item, groupId: group.id, groupTitleKey: group.titleKey, severity: attentionSeverity(item) }))
+}
+
+// 从已归一化的分组提取待处理异常，保证与受保护项目表的统计口径完全一致。
+export function collectAttentionEntries(groups: RecoveryGroup[]): RecoveryAttentionEntry[] {
+  return groups.flatMap(groupAttentionEntries).sort((left, right) => right.severity - left.severity)
+}
+
+// 宿主启停校验时间以 Unix 秒记录，展示前统一换算为毫秒时间戳。
+function resolveLatestCheck(report: MetadataStatus): Pick<RecoveryHealthSummary, 'latestCheckAt' | 'latestCheckSource'> {
+  const { startedAt, closedAt } = report
+  if (startedAt != null && (closedAt == null || startedAt >= closedAt)) {
+    return { latestCheckAt: startedAt * 1000, latestCheckSource: 'started' }
+  }
+  if (closedAt != null) return { latestCheckAt: closedAt * 1000, latestCheckSource: 'closed' }
+  return { latestCheckAt: null, latestCheckSource: null }
+}
+
+// 待办、重建预览与异常条目都会降低数据健康度，不能仅凭普通运行模式判定一致。
+function resolveConsistency(
+  report: MetadataStatus,
+  metrics: { protectedCount: number, attentionCount: number, waitingCount: number, settledPartial: boolean },
+): ConsistencyState {
+  if (report.pending) return 'pendingPlan'
+  if (metrics.attentionCount > 0 || report.rebuild || report.browserProfileRebuild || report.mode === 'recovery') return 'attention'
+  if (metrics.waitingCount > 0) return 'waiting'
+  if (metrics.settledPartial) return 'partialPrivate'
+  return metrics.protectedCount > 0 ? 'healthy' : 'empty'
+}
+
+// 汇总数据健康指标，严格区分“应用运行模式”与“数据一致性状态”。
+export function summarizeRecoveryHealth(report: MetadataStatus, { groups, pendingBrowserSources }: ReturnType<typeof buildRecoveryGroups>, settledPartial: boolean): RecoveryHealthSummary {
+  const items = groups.flatMap(group => group.items)
+  const excludedCount = items.filter(item => item.state === 'excluded').length
+  const protectedCount = items.length - excludedCount
+  // 排除项不计入正常一致数，避免把“不纳入恢复”误报为已通过校验。
+  const consistentCount = items.filter(item => item.state === 'consistent' && !item.receiptState).length
+  const attentionCount = groups.reduce((sum, group) => sum + group.attentionCount, 0)
+  const waitingCount = groups.reduce((sum, group) => sum + group.waitingCount, pendingBrowserSources.length)
+  const consistency = resolveConsistency(report, { protectedCount, attentionCount, waitingCount, settledPartial })
+  return {
+    totalCount: items.length, protectedCount, consistentCount, attentionCount, waitingCount, excludedCount,
+    consistency, ...resolveLatestCheck(report),
+  }
 }

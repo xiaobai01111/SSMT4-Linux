@@ -1,7 +1,7 @@
-import { cleanDiagnosticText } from './native-events.mjs'
+import { hasCredential } from './public-values.mjs'
 
 const separator = '======================'
-const buildName = /^(?:\d{9,12} )?(?:(?:GE|UMU|ULWGL|Wine)-Proton|dwproton|Proton(?:-CachyOS)?)[ -](?:experimental|hotfix|v?\d[\w.+-]{0,70})$/i
+const buildName = /^(?:\d{9,12} +)?(?:(?:GE|UMU|ULWGL|Wine)-Proton|dwproton|Proton(?:-CachyOS)?)[ -]*(?:experimental|hotfix|v?\d{1,6}(?:[.-]\d{1,6}){0,4}(?:[-+]g[a-f\d]{7,40})?)$/i
 const escapes = { '\\': '\\', "'": "'", '"': '"', a: '\x07', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' }
 
 // Proton 使用 Python repr()；只识别引号内的字符串和 Python 会写出的转义。
@@ -9,6 +9,8 @@ const escapes = { '\\': '\\', "'": "'", '"': '"', a: '\x07', b: '\b', f: '\f', n
 const quoted = /[ \t]*(["'])((?:(?!\1)[^\\\x00-\x1f\x7f]|\\(?:[\\'"abfnrtv]|x[\da-fA-F]{2}|u[\da-fA-F]{4}|U(?:000[\da-fA-F]{5}|0010[\da-fA-F]{4})))*)\1/y
 const listEnd = /^[ \t]*\][ \t]*$/
 const comma = /^[ \t]*,/
+
+export function isProtonBuild(text) { return buildName.test(text) }
 
 function decodeArgument(text) {
   // 由 quoted 校验字符宽度；同一正则不能吞掉十六进制转义后紧随的普通字符。
@@ -41,10 +43,10 @@ function report(item, message, fields) {
     message, fields: { item, ...fields } }
 }
 
-function reportBuild(line) {
+function reportBuild(line, isPrivate) {
   const build = line.slice(8)
   // 只有可辨认的构建标记才是版本证据。
-  if (!buildName.test(build)) return null
+  if (!isProtonBuild(build) || isPrivate(build)) return null
   return report('build', `Proton: ${build}`, { reportedBuild: build })
 }
 
@@ -73,7 +75,7 @@ function readField(line, seen) {
 }
 
 // 只识别受管聚合文件可确定为本次的新头部，不搜索正文或任何后续分隔符。
-export function protonHeader(plan) {
+export function protonHeader(plan, isPrivate = hasCredential) {
   let lineNumber = 0, ended = false
   const seen = new Set()
   return (line, visible, terminated) => {
@@ -86,7 +88,7 @@ export function protonHeader(plan) {
     if (number === 2) {
       ended = !line.startsWith('Proton: ')
       if (ended) return
-      return visible && terminated ? reportBuild(line) : null
+      return visible && terminated ? reportBuild(line, isPrivate) : null
     }
     // 两道边界缺一不可：只允许从文件开头进入头部，也不给异常头部无限行数。
     if (line === separator) { ended = true; return null }
@@ -95,7 +97,6 @@ export function protonHeader(plan) {
     if (!field) return null
     const [item, value] = field
     const comparison = visible && terminated && !line.includes('\ufffd') ? compareField(item, value, plan) : 'unknown'
-    const message = visible ? cleanDiagnosticText(line) : `Proton 启动自报：${item} unknown`
-    return report(item, message, { comparison })
+    return report(item, `Proton 启动自报：${item} ${comparison}`, { comparison })
   }
 }

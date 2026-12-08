@@ -1,20 +1,43 @@
 //! 只通过真实助手与临时 HOME 操作：校验不能先写默认值，计划须在发布前再次核对现场。
 //! 临时目录同样承载真实布局控制文件与活动库；测试不会回退到开发者自己的档案。
+#[path = "metadata/browser_startup.rs"]
+mod browser_startup;
 #[path = "metadata/business_db.rs"]
 mod business_db;
+#[path = "metadata/config_consent.rs"]
+mod config_consent;
+#[path = "metadata/diagnostic_report.rs"]
+mod diagnostic_report;
 #[path = "metadata/history.rs"]
 mod history;
 #[path = "metadata/install_evidence.rs"]
 mod install_evidence;
+#[path = "metadata/packaged_resources/mod.rs"]
+mod packaged_resources;
 #[path = "metadata/personal.rs"]
 mod personal;
+#[path = "metadata/plan_progress.rs"]
+mod plan_progress;
+#[path = "metadata/portable_settings.rs"]
+mod portable_settings;
+#[path = "metadata/previous.rs"]
+mod previous;
+#[path = "metadata/publication.rs"]
+mod publication;
 #[path = "metadata/rebuild.rs"]
 mod rebuild;
 #[path = "metadata/receipts.rs"]
 mod receipts;
+#[path = "metadata/safe_repair.rs"]
+mod safe_repair;
+#[path = "metadata/truncated_config.rs"]
+mod truncated_config;
+#[path = "metadata/volume.rs"]
+mod volume;
 use anyhow::Context;
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::Write,
@@ -25,15 +48,77 @@ use std::{
 use tempfile::TempDir;
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-struct Home(TempDir);
+// 临时目录须活到最后一次独立读回；可执行路径允许场景安装自己的桌面布局。
+struct Home(TempDir, PathBuf);
+
+#[test]
+#[ignore = "需以非 root 用户显式运行，内核须允许私有用户和挂载命名空间"]
+fn read_only_mount_blocks_saves_and_preserves_recovery_phase() -> Result {
+    let work = tempfile::tempdir()?;
+    let output = Command::new("unshare")
+        .args(["--user", "--map-current-user", "--keep-caps", "--mount", "--propagation", "private", "--", "python3", "-IB"])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src-rust/tests/fixtures/support/readonly_mount.py"))
+        .arg(work.path())
+        .arg(env!("CARGO_BIN_EXE_ssmt4-linux"))
+        .arg(fs::read_link("/proc/self/ns/mnt")?)
+        .output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
+#[test]
+#[ignore = "需以非 root 用户显式运行，内核须允许私有用户和挂载命名空间"]
+fn target_space_blocks_mixed_recovery_without_losing_progress() -> Result {
+    let work = tempfile::tempdir()?;
+    let output = Command::new("unshare")
+        .args(["--user", "--map-current-user", "--keep-caps", "--mount", "--propagation", "private", "--", "python3", "-IB"])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src-rust/tests/fixtures/support/target_space_mount.py"))
+        .arg(work.path())
+        .arg(env!("CARGO_BIN_EXE_ssmt4-linux"))
+        .arg(fs::read_link("/proc/self/ns/mnt")?)
+        .output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
+fn ac014_space(case: &str) -> Result {
+    let work = tempfile::tempdir()?;
+    let output = Command::new("unshare")
+        .args(["--user", "--map-current-user", "--keep-caps", "--mount", "--propagation", "private", "--", "python3", "-IB"])
+        .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src-rust/tests/fixtures/support/ac014_space.py"))
+        .arg(work.path())
+        .arg(env!("CARGO_BIN_EXE_ssmt4-linux"))
+        .arg(fs::read_link("/proc/self/ns/mnt")?)
+        .arg(case)
+        .output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
+#[test]
+#[ignore = "需以非 root 用户显式运行，内核须允许私有用户和挂载命名空间"]
+fn resource_volume_space_blocks_mixed_recovery_before_database_commit() -> Result {
+    ac014_space("resources")
+}
+
+#[test]
+#[ignore = "需以非 root 用户显式运行，内核须允许私有用户和挂载命名空间"]
+fn sqlite_full_leaves_whole_database_rebuild_queued_for_retry() -> Result {
+    ac014_space("sqlite")
+}
 
 impl Home {
     fn new() -> Result<Self> {
-        Ok(Self(tempfile::tempdir()?))
+        Ok(Self(tempfile::tempdir()?, PathBuf::from(env!("CARGO_BIN_EXE_ssmt4-linux"))))
+    }
+    // 只建立正式的根身份，不预先播种恢复点；随后可在这个已授权卷上布置历史文件。
+    fn bind_roots(&self) -> Result {
+        self.ok(&["ui-preferences", "github-token"], None).map(drop)
     }
     fn root(&self) -> PathBuf {
         self.0.path().join(".SSMT4-Linux")
     }
+    // 默认配置路径只供未迁卷的场景使用；迁卷场景从布局回执读取活动路径。
     fn conf(&self) -> PathBuf {
         self.root().join("config/global.conf")
     }
@@ -41,13 +126,20 @@ impl Home {
     fn metadata(&self) -> PathBuf {
         self.root().join("Metadata")
     }
-    // 每条命令单独启动，确保断言读取的是已发布状态而非进程内缓存。
-    fn run(&self, args: &[&str], input: Option<&Value>) -> Result<Output> {
+    fn command(&self) -> Command {
         // 只改子进程环境；同一目标内其余用例可以并行运行。
-        let mut child = Command::new(env!("CARGO_BIN_EXE_ssmt4-linux"))
+        let mut command = Command::new(&self.1);
+        command
+            .env_remove("SSMT4_WORKTREE_RESOURCES")
             .env("HOME", self.0.path())
             .env("XDG_CONFIG_HOME", self.0.path().join("xdg"))
-            .current_dir(self.0.path())
+            .current_dir(self.0.path());
+        command
+    }
+    // 每条命令单独启动，确保断言读取的是已发布状态而非进程内缓存。
+    fn run(&self, args: &[&str], input: Option<&Value>) -> Result<Output> {
+        let mut child = self
+            .command()
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -65,12 +157,14 @@ impl Home {
         sent.transpose().with_context(|| format!("助手 {args:?} 未收完请求: {}", String::from_utf8_lossy(&output.stderr)))?;
         Ok(output)
     }
+    // 成功路径保留原始输出，协议夹具需要区分 JSON 回执与标准错误。
     fn ok(&self, args: &[&str], input: Option<&Value>) -> Result<Output> {
         let output = self.run(args, input)?;
         assert!(output.status.success(), "助手 {args:?} 应成功，实际为 {}: {}", output.status, String::from_utf8_lossy(&output.stderr));
         Ok(output)
     }
 
+    // 此夹具只核对退出失败；需要验证特定拒绝原因的场景直接检查 run 的输出。
     fn reject(&self, args: &[&str]) -> Result {
         let output = self.run(args, None)?;
         assert!(!output.status.success(), "助手 {args:?} 应拒绝写入，实际输出: {}", String::from_utf8_lossy(&output.stdout));
@@ -103,6 +197,26 @@ impl Home {
         Ok(index)
     }
 
+    // 检查恢复幂等性时必须同时比较前代、头和代次，不能只看活动摘要。
+    fn head_versions(&self, kind: &str, key: &str) -> Result<(String, Option<String>, i64)> {
+        let sql = "SELECT current,previous,generation FROM heads WHERE kind=? AND key=?";
+        Ok(self.index()?.query_row(sql, (kind, key), |row| row.try_into())?)
+    }
+
+    // 重发同一份用户确认，不根据下一次检查重新生成请求。
+    fn repeat_selection(&self, request: &Value, progress: &Value) -> Result {
+        let output = self.run(&["ui-metadata", "plan"], Some(request))?;
+        if output.status.success() {
+            assert_eq!(serde_json::from_slice::<Value>(&output.stdout)?["planProgress"], *progress);
+        } else {
+            let reason = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{reason}");
+            assert!(reason.contains("已有待办") || reason.contains("报告已过期"), "{reason}");
+        }
+        assert_eq!(self.json(&["ui-metadata", "status"])?["planProgress"], *progress);
+        Ok(())
+    }
+
     // 明确删除的头返回 None；记录缺失仍是查询错误，不能混成删除。
     fn current_digest(&self, kind: &str, key: &str) -> Result<Option<String>> {
         let index = self.index()?;
@@ -131,44 +245,62 @@ fn move_fixture(source: impl AsRef<Path>, target: impl AsRef<Path>) -> Result {
     Ok(moved.with_context(|| format!("移动夹具 {} 到 {}", source.display(), target.display()))?)
 }
 
-fn global(report: &Value) -> &Value {
+fn home_games(report: &Value) -> &Value {
     // 同一配置可能展示可信头与旧备份；检查对象固定为可信头。
     report["items"]
         .as_array()
         .expect("校验报告应包含条目数组")
         .iter()
-        .find(|value| value["kind"] == "config-global" && value["source"] == "trusted")
-        .expect("global.conf 的可信副本")
+        .find(|value| value["kind"] == "config-home-games" && value["source"] == "trusted")
+        .expect("首页游戏的可信关联")
+}
+
+// 注册真实 inode 和内容摘要，模拟升级前已经发布的旧对象。
+fn legacy_object(h: &Home, index: &Connection, value: &Value) -> Result<String> {
+    let bytes = serde_json::to_vec(value)?;
+    let digest = Sha256::digest(&bytes).iter().map(|byte| format!("{byte:02x}")).collect::<String>();
+    let file = h.metadata().join("objects").join(&digest);
+    write_fixture(&file, bytes)?;
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
+    let stat = fs::metadata(file)?;
+    // 与正式对象目录一样，在 SQLite 的有符号整数中保留设备号和 inode 的原始位。
+    let signed = |value: u64| i64::from_ne_bytes(value.to_ne_bytes());
+    let inserted = index.execute("INSERT INTO objects(digest,dev,ino) VALUES(?,?,?)", (&digest, signed(stat.dev()), signed(stat.ino())));
+    assert_eq!(inserted.context("登记旧对象的内容和 inode")?, 1);
+    Ok(digest)
 }
 
 #[test]
 fn writers_advance_one_key_but_external_edits_need_a_direction() -> Result {
     let h = Home::new()?;
     h.ok(&[], None)?;
+    h.json(&["ui-preferences", "home-games", "select", "first"])?;
     h.json(&["ui-preferences", "language", "en"])?;
     let stored = fs::read_to_string(h.conf())?;
-    assert!(stored.contains("language=en"));
+    assert!(stored.contains("home_game_ids=first") && stored.contains("language=en"));
     // 保存返回后立即检查可信头，不通过额外启动或退出补录。
     let first = h.check()?;
-    let head = global(&first)["generation"].clone();
-    assert_eq!(global(&first)["state"], "consistent");
+    let head = home_games(&first)["generation"].clone();
+    assert_eq!(home_games(&first)["state"], "consistent");
     // 重复检查不属于业务保存，不能生成新代次。
-    assert_eq!(global(&h.check()?)["generation"], head);
-    write_fixture(h.conf(), stored.replace("language=en", "language=zh-CN"))?;
+    assert_eq!(home_games(&h.check()?)["generation"], head);
+    let changed = stored.replace("=first", "=second").replace("language=en", "language=zh-CN");
+    write_fixture(h.conf(), &changed)?;
     let r = h.check()?;
-    let row = global(&r);
+    let row = home_games(&r);
     assert_eq!(row["state"], "changed");
     // 同一个外部修改分别选择两种方向，回读时仍走业务入口。
     h.choose_item(&r, row, "restore")?;
     h.json(&["ui-metadata", "apply"])?;
-    assert_eq!(h.json(&["ui-preferences"])?["language"], "en");
-    write_fixture(h.conf(), stored.replace("language=en", "language=zh-CN"))?;
-    let r = h.check()?;
-    h.choose_item(&r, global(&r), "accept")?;
-    h.json(&["ui-metadata", "apply"])?;
+    assert_eq!(h.json(&["ui-preferences", "home-games"])?["selected"], "first");
     assert_eq!(h.json(&["ui-preferences"])?["language"], "zh-CN");
+    write_fixture(h.conf(), &changed)?;
+    let r = h.check()?;
+    h.choose_item(&r, home_games(&r), "accept")?;
+    h.json(&["ui-metadata", "apply"])?;
+    assert_eq!(h.json(&["ui-preferences", "home-games"])?["selected"], "second");
     // 接受当前值应产生一致的新基线，而不是仅改变活动配置。
-    assert_eq!(global(&h.check()?)["state"], "consistent");
+    assert_eq!(home_games(&h.check()?)["state"], "consistent");
     Ok(())
 }
 
@@ -176,24 +308,47 @@ fn writers_advance_one_key_but_external_edits_need_a_direction() -> Result {
 fn stale_plans_refuse_third_values_and_damaged_objects_do_not_reinitialize() -> Result {
     let h = Home::new()?;
     h.ok(&[], None)?;
-    h.json(&["ui-preferences", "theme", "light"])?;
+    h.json(&["ui-preferences", "home-games", "select", "first"])?;
     let v = fs::read_to_string(h.conf())?;
-    write_fixture(h.conf(), v.replace("theme=light", "theme=dark"))?;
+    write_fixture(h.conf(), v.replace("=first", "=second"))?;
     let r = h.check()?;
-    h.choose_item(&r, global(&r), "restore")?;
-    let third = v.replace("theme=light", "theme=system");
+    h.choose_item(&r, home_games(&r), "restore")?;
+    let third = v.replace("=first", "=third");
     // 报告之后又写入第三值，即使仍是合法配置也不能发布旧计划。
     write_fixture(h.conf(), &third)?;
     h.reject(&["ui-metadata", "apply"])?;
     assert_eq!(fs::read_to_string(h.conf())?, third);
     h.json(&["ui-metadata", "cancel"])?;
     // 直接损坏索引当前指向的对象，区别于活动配置冲突。
-    let digest = h.current_digest("config-global", "global")?.context("损坏测试需要先保存一份全局配置")?;
+    let digest = h.current_digest("config-home-games", "global")?.context("损坏测试需要可信游戏关联")?;
     let file = h.metadata().join("objects").join(digest);
     write_fixture(&file, b"damaged")?;
     assert_eq!(h.check()?["mode"], "recovery");
-    h.reject(&[])?;
+    h.ok(&[], None)?;
     assert_eq!(read_fixture(file)?, b"damaged");
+    Ok(())
+}
+
+#[test]
+fn retired_preferences_are_not_seeded_or_compared_and_save_without_metadata() -> Result {
+    let h = Home::new()?;
+    h.bind_roots()?;
+    write_fixture(h.conf(), "version=2\nlanguage=en\ntheme=dark\n")?;
+    let policy = h.root().join("config/log-storage.json");
+    write_fixture(&policy, b"{")?;
+    h.ok(&[], None)?;
+    let count: i64 = h.index()?.query_row("SELECT count(*) FROM heads WHERE kind IN ('config-global','log-storage')", [], |r| r.get(0))?;
+    assert_eq!(count, 0);
+    // 损坏的普通策略文件不是恢复项，校验也不会替日志写者重写它。
+    let ready = h.check()?;
+    assert_eq!(ready["mode"], "normal");
+    let items = ready["items"].as_array().context("校验报告缺少条目")?;
+    assert!(items.iter().all(|r| r["kind"] != "config-global" && r["kind"] != "log-storage"));
+    // 标记仍在但恢复库已失联；只改普通偏好仍须发布到原业务文件。
+    move_fixture(h.metadata(), h.0.path().join("old-meta"))?;
+    assert_eq!(h.json(&["ui-preferences", "theme", "light"])?["theme"], "light");
+    assert!(!h.metadata().exists());
+    assert_eq!(read_fixture(policy)?, b"{");
     Ok(())
 }
 
@@ -206,9 +361,13 @@ fn missing_marker_target_and_unmanaged_names_never_get_adopted() -> Result {
     move_fixture(h.metadata(), &saved)?;
     assert_eq!(h.check()?["mode"], "recovery");
     assert!(!h.metadata().exists());
+    h.ok(&[], None)?;
+    assert!(!h.metadata().exists());
     // 原目录仍存在不代表可以经由固定位置的替代链接访问。
     symlink(&saved, h.metadata())?;
     assert_eq!(h.check()?["mode"], "recovery");
+    h.ok(&[], None)?;
+    assert!(fs::symlink_metadata(h.metadata())?.is_symlink());
     // 另起一个没有标识的 HOME，遇到用户自有目录也不能接管。
     let h = Home::new()?;
     fs::create_dir_all(h.metadata())?;
@@ -222,8 +381,8 @@ fn missing_marker_target_and_unmanaged_names_never_get_adopted() -> Result {
 #[test]
 fn baseline_excludes_credentials_external_links_and_game_body() -> Result {
     let h = Home::new()?;
+    h.bind_roots()?;
     let c = h.root().join("config");
-    fs::create_dir_all(&c)?;
     // 密钥文件虽与受管配置同目录，也不应随着配置进入对象库。
     for name in ["github.token", "nexus.token"] {
         write_fixture(c.join(name), "secret-fixture-not-an-auth-token")?;
@@ -238,6 +397,14 @@ fn baseline_excludes_credentials_external_links_and_game_body() -> Result {
     // 链接不授予对象库读取或认领其目标的权限。
     symlink(&body, h.root().join("outside"))?;
     h.ok(&[], None)?;
+    let report = h.check()?;
+    assert_eq!(report["mode"], "normal", "已有密钥不应导致启动告警");
+    let rows = report["items"].as_array().context("缺少异常处理报告项目")?;
+    for key in ["GitHub token", "Nexus API key"] {
+        let row = rows.iter().find(|row| row["kind"] == "credential" && row["key"] == key).context("缺少凭据排除提示")?;
+        assert_eq!(row["state"], "excluded");
+        assert_eq!(row["actions"], json!([]));
+    }
     // 逐个检查真实内容对象；只检查索引文本会漏掉二进制正文。
     for file in fs::read_dir(h.metadata().join("objects"))? {
         let file = file?;

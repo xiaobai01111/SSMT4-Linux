@@ -20,7 +20,7 @@ const BAD_RECORD: &str = "Chromium 用户数据格式无法完整校验，原件
 const NEEDS_URL: &str = "书签包含带凭据的地址；需重新配置，原件未修改";
 
 /// 完整读数包含已校验值、无法读取的角色以及需要重配的凭据标签。
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Records {
     pub records: BTreeMap<String, Value>,

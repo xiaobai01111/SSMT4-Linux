@@ -6,8 +6,8 @@ mod release;
 #[cfg(test)]
 mod tests;
 
-use crate::server::{database, download::object_identity, task_cache};
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::server::{database, filesystem::storage_volume, task_cache};
+use rusqlite::{Connection, OptionalExtension};
 use std::{fs::File, io, path::Path};
 
 fn invalid() -> io::Error {
@@ -52,16 +52,19 @@ pub(super) fn finished(db: &Connection, id: i64) -> io::Result<bool> {
 
 // 介质和持久校验源均已提交；独占的任务写者已排空所有子工作，数据库行不能跨任务借用。
 fn scope(db: &Connection, id: i64, task: &File) -> io::Result<Option<String>> {
-    let sql = "SELECT json_extract(t.record,'$.attempt') FROM download_tasks t
+    let sql = "SELECT json_extract(t.record,'$.attempt'), s.task_identity, json_extract(t.record,'$.directory')
+        FROM download_tasks t
         JOIN game_installed_metadata m USING(job_id) JOIN game_media_snapshots s USING(job_id)
-        WHERE t.job_id=?1 AND t.kind='game' AND s.task_identity=?2 AND json_extract(t.record,'$.directory')=?3
+        WHERE t.job_id=?1 AND t.kind='game'
         AND json_extract(t.record,'$.phase') IN ('publishing','complete')
         AND json_extract(t.record,'$.plan_sha256')=m.plan_sha256 AND m.stage_name IS NULL
         AND m.plan_sha256=s.plan_sha256 AND m.integrity_sha256 IS s.integrity_sha256";
-    let directory = object_identity(task)?;
-    let args = params![id, directory, serde_json::to_string(&directory)?];
-    let evidence = db.query_row(sql, args, |r| r.get(0));
-    require(evidence, "长期元数据或介质快照与任务不符")
+    let evidence = db.query_row(sql, [id], |row| row.try_into());
+    let (attempt, directory, saved): (Option<String>, [u8; 16], String) = require(evidence, "长期元数据或介质快照与任务不符")?;
+    if serde_json::from_str::<[u8; 16]>(&saved)? != directory || !storage_volume::matches_packed(task, directory)? {
+        return Err(invalid());
+    }
+    Ok(attempt)
 }
 
 // 已完成时不再打开任务目录，换回同名缓存也不能再次授予释放权。

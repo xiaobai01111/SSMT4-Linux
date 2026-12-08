@@ -16,7 +16,7 @@ test('启动提示和日志会话仅来自本次宿主参数', () => {
   assert.equal(defaults.ssmt4Desktop.resourceMissing, false)
   assert.equal(defaults.ssmt4Desktop.rendererSandboxed, false)
   // 页面只得到这些对象，不得到可自行选择通道的通用 IPC 代理。
-  assert.deepEqual(Object.keys(defaults).sort(), ['renderer', 'sent', 'ssmt4BrowserStorage', 'ssmt4Desktop', 'ssmt4Diagnostics', 'ssmt4Logging', 'ssmt4Preferences'])
+  assert.deepEqual(Object.keys(defaults).sort(), ['renderer', 'sent', 'ssmt4Desktop', 'ssmt4Diagnostics', 'ssmt4Logging', 'ssmt4Preferences'])
 })
 
 test('单条日志写入不返回内部信息，批量日志保留写入计数', async () => {

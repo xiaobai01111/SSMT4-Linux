@@ -78,9 +78,6 @@ pub(crate) fn first_database_sidecar(directory: &File) -> io::Result<Option<Cow<
 
 // 直接打开数据库的调用者也必须采用与配置入口相同的文件检查。
 #[cfg(ssmt4_database_dev)]
-pub(crate) fn check_development_database_path(path: &std::path::Path) -> io::Result<()> {
-    let name = path.file_name().ok_or_else(|| io::Error::other("数据库文件名为空"))?;
-    let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-    let directory = super::super::filesystem::open_existing(parent)?;
-    check_files(&directory, name, true).map(drop)
+pub(crate) fn check_development_database_file(directory: &File, name: &OsStr) -> io::Result<()> {
+    check_files(directory, name, true).map(drop)
 }

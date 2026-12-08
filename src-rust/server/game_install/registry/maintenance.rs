@@ -3,12 +3,12 @@
 
 use super::Installed;
 use crate::server::{
-    config, database,
+    database,
     game_install::{deploy, layout::RECEIPT},
 };
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, params};
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Read},
     os::unix::fs::MetadataExt,
     path::Path,
@@ -51,21 +51,7 @@ pub(crate) fn verified_receipt(parent: &File, record: &Installed) -> io::Result<
 }
 
 // 迁移在布局锁内运行，不能通过当前活动布局再次打开配置。旧库也不能因检查而升级。
-pub(crate) fn check_removal_relocation(config_dir: &Path) -> io::Result<()> {
-    let path = config_dir.join(config::DATABASE_FILE);
-    match fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Ok(meta) if !meta.is_file() => return Err(io::Error::other("配置数据库不是普通文件")),
-        meta => {
-            meta?;
-        }
-    }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let db = Connection::open_with_flags(path, flags).map_err(io::Error::other)?;
-    movable(&db)
-}
-
-fn movable(db: &Connection) -> io::Result<()> {
+pub(crate) fn check_removal_relocation(db: &Connection) -> io::Result<()> {
     // 仅空库可跳过；首发 V1 已记录卸载中断，不能凭旧版本门槛放行搬迁。
     if !database::initialized_table(db, "game_removals").map_err(io::Error::other)? {
         return Ok(());

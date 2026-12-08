@@ -1,0 +1,39 @@
+{
+  "release_resource": "https://github.com/xiaobai01111/SSMT4-Linux-resource.git",
+  "electron": {
+    "version": "44.11.1",
+    "url": "https://github.com/electron/electron/releases/download/v{version}/{asset}",
+    "sha256": "83fedb27d97c6bdd09af862cdce2ecaffe490791d8c97312a9be10e0dcb8034d"
+  },
+  "appimage": {
+    "tool": {
+      "asset": "appimagetool-x86_64.AppImage",
+      "metadata_url": "https://api.github.com/repos/AppImage/appimagetool/releases/tags/continuous",
+      "asset_url": "https://github.com/AppImage/appimagetool/releases/download/continuous/{asset}"
+    },
+    "runtime": {
+      "asset": "runtime-x86_64",
+      "metadata_url": "https://api.github.com/repos/AppImage/type2-runtime/releases/tags/continuous",
+      "asset_url": "https://github.com/AppImage/type2-runtime/releases/download/continuous/{asset}"
+    }
+  },
+  "flatpak": {
+    "remote_url": "https://dl.flathub.org/repo/flathub.flatpakrepo",
+    "branch": "25.08",
+    "platform": "org.freedesktop.Platform",
+    "base": "org.electronjs.Electron2.BaseApp",
+    "sdk": "org.freedesktop.Sdk"
+  },
+  "images": {
+    "debian": "debian:12-slim",
+    "rust": "rust:1-bookworm",
+    "rpm": "fedora:44",
+    "arch": "archlinux:base-devel",
+    "snap": "ubuntu:24.04"
+  },
+  "rustup": {
+    "dist_server": "https://static.rust-lang.org",
+    "installer_url": "https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init",
+    "sha256": "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+  }
+}

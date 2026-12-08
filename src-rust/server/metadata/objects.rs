@@ -2,16 +2,18 @@
 use super::{
     fixed::{Store, leaf},
     invalid, sql,
+    witness::ObjectDirectory,
 };
-use crate::server::filesystem::descriptor;
+use crate::server::filesystem::{FileMark, descriptor};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, BufReader, Read, Seek, Write},
-    os::unix::fs::MetadataExt,
 };
+
+mod receipt;
 
 pub(super) fn digest(data: &[u8]) -> String {
     crate::checksum::hex(Sha256::digest(data))
@@ -43,11 +45,6 @@ pub(super) fn verified(dir: &File, id: &str) -> io::Result<File> {
 
 type Identity = (i64, i64);
 
-fn identity(f: &File) -> io::Result<Identity> {
-    let m = f.metadata()?;
-    Ok((m.dev() as i64, m.ino() as i64))
-}
-
 // 索引中的所有权是独立于内容摘要的见证，不能通过扫描目录重建。
 fn indexed(db: &Connection, id: &str) -> io::Result<Option<Identity>> {
     db.query_row("SELECT dev,ino FROM objects WHERE digest=?", [id], decode_identity).optional().map_err(sql)
@@ -60,23 +57,53 @@ fn decode_identity(row: &rusqlite::Row<'_>) -> rusqlite::Result<Identity> {
 }
 
 // SHA 相同也不接管同名替换；GC 和保存都以原来登记的 inode 认领对象。
-fn verify_owned(dir: &File, id: &str, expected: Identity) -> io::Result<()> {
+fn verify_owned(dir: &ObjectDirectory, id: &str, expected: Identity) -> io::Result<File> {
     let f = verified(dir, id)?;
-    if identity(&f)? != expected {
+    if dir.identity(&f)? != expected {
         return Err(invalid("恢复对象被同名替换"));
     }
-    Ok(())
+    Ok(f)
 }
 
-fn record(db: &Connection, dir: &File, id: &str) -> io::Result<()> {
-    let (dev, ino) = identity(&verified(dir, id)?)?;
-    // 在无覆盖发布并同步目录后登记，引用不能领先于实际文件。
+/// 见证已登记原件的损坏或缺失，不接管替换文件，也不解释损坏内容。
+pub(super) fn fault_witness(db: &Connection, dir: &ObjectDirectory, id: &str) -> io::Result<String> {
+    if !valid(id) {
+        return Err(invalid("恢复内容摘要格式无效"));
+    }
+    let identity = indexed(db, id)?.ok_or_else(|| invalid("原件没有对象所有权登记"))?;
+    let observed = match leaf(dir, id) {
+        Ok(file) => Some(observe_fault(dir, (id, identity), file)?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error),
+    };
+    Ok(digest(&serde_json::to_vec(&(identity, observed))?))
+}
+
+fn observe_fault(dir: &ObjectDirectory, (id, identity): (&str, Identity), mut file: File) -> io::Result<(FileMark, String)> {
+    let mark = FileMark::capture(&file)?;
+    if dir.identity(&file)? != identity {
+        return Err(invalid("恢复对象被同名替换"));
+    }
+    let actual = hash(&mut file)?;
+    // 读取后重新打开原名字核对，避免把读到一半发生的替换绑定成原有损坏。
+    if actual == id || FileMark::capture(&leaf(dir, id)?)? != mark {
+        return Err(invalid("已损坏的可信副本发生变化"));
+    }
+    Ok((mark, actual))
+}
+
+pub(super) fn registered(db: &Connection, dir: &ObjectDirectory, id: &str) -> io::Result<File> {
+    let identity = indexed(db, id)?.ok_or_else(|| invalid("原件没有对象所有权登记"))?;
+    verify_owned(dir, id, identity)
+}
+
+fn record(db: &Connection, id: &str, (dev, ino): Identity) -> io::Result<()> {
     let inserted = db.execute("INSERT INTO objects VALUES(?,?,?)", params![id, dev, ino]);
     inserted.map(drop).map_err(sql)
 }
 
 /// 核对已登记原件时，在命名/登记前拒绝不匹配的字节。
-pub(super) fn stream_expected(db: &Connection, dir: &File, (mut reader, expected): (impl Read, &str)) -> io::Result<String> {
+pub(super) fn stream_expected(db: &Connection, dir: &ObjectDirectory, (mut reader, expected): (impl Read, &str)) -> io::Result<String> {
     let mut tmp = tempfile::NamedTempFile::new_in(descriptor(dir))?;
     // 同卷暂存；原件按字节流处理，大文件不进入 JSON 或内存缓冲区。
     io::copy(&mut reader, &mut tmp)?;
@@ -96,11 +123,12 @@ pub(super) fn stream_expected(db: &Connection, dir: &File, (mut reader, expected
 }
 
 // 调用者已核对所有权；未登记但同名的文件绝不覆盖或加入索引。
-fn install(db: &Connection, dir: &File, (tmp, id): (tempfile::NamedTempFile, &str)) -> io::Result<()> {
-    let published = tmp.persist_noclobber(descriptor(dir).join(id));
-    published.map_err(publish_error)?;
+fn install(db: &Connection, dir: &ObjectDirectory, (tmp, id): (tempfile::NamedTempFile, &str)) -> io::Result<()> {
+    let identity = dir.identity(tmp.as_file())?;
+    tmp.persist_noclobber(descriptor(dir).join(id)).map_err(publish_error)?;
     dir.sync_all()?;
-    record(db, dir, id)
+    verify_owned(dir, id, identity)?;
+    record(db, id, identity)
 }
 
 // 无登记的名字可能是用户文件或中断后留下的原件；两者都不在此处接管。
@@ -140,20 +168,14 @@ pub(super) struct Document<'a> {
 }
 
 impl<'a> Document<'a> {
-    pub fn validate(db: &Connection, dir: &File, value: &'a Value) -> io::Result<Self> {
+    pub fn validate(db: &Connection, dir: &ObjectDirectory, value: &'a Value) -> io::Result<Self> {
         check_version(value)?;
-        let mut children = Vec::new();
-        references(value, &mut children)?;
-        // 只要有一个子件损坏，就不能把小对象作为完整的恢复依据。
-        for &id in &children {
-            let identity = indexed(db, id)?.ok_or_else(|| invalid("原件没有对象所有权登记"))?;
-            verify_owned(dir, id, identity)?;
-        }
+        let children = verified_children(db, dir, value)?;
         Ok(Self { bytes: serde_json::to_vec(value)?, children })
     }
 
     /// 非覆盖发布和所有权登记后，同一索引事务才准许建立引用。
-    pub fn publish(self, db: &Connection, dir: &File) -> io::Result<String> {
+    pub fn publish(self, db: &Connection, dir: &ObjectDirectory) -> io::Result<String> {
         let id = digest(&self.bytes);
         if let Some(identity) = indexed(db, &id)? {
             verify_owned(dir, &id, identity)?;
@@ -164,7 +186,11 @@ impl<'a> Document<'a> {
             install(db, dir, (tmp, &id))?;
         }
         // 即使正文已存在，也由本事务确认所有引用边；重复发布不产生额外边。
-        for child in self.children {
+        Self::link(db, id, self.children)
+    }
+
+    fn link(db: &Connection, id: String, children: Vec<&str>) -> io::Result<String> {
+        for child in children {
             add_link(db, (&id, child))?;
         }
         Ok(id)
@@ -176,9 +202,19 @@ fn add_link(db: &Connection, (parent, child): (&str, &str)) -> io::Result<()> {
     inserted.map(drop).map_err(sql)
 }
 
-pub(super) fn store_document(db: &Connection, dir: &File, v: &Value) -> io::Result<String> {
+pub(super) fn store_document(db: &Connection, dir: &ObjectDirectory, v: &Value) -> io::Result<String> {
     let document = Document::validate(db, dir, v)?;
     document.publish(db, dir)
+}
+
+// 只有正文引用的原件都仍在原位，这一项才是完整的恢复候选。
+fn verified_children<'a>(db: &Connection, dir: &ObjectDirectory, value: &'a Value) -> io::Result<Vec<&'a str>> {
+    let mut ids = Vec::new();
+    references(value, &mut ids)?;
+    for id in &ids {
+        registered(db, dir, id)?;
+    }
+    Ok(ids)
 }
 
 fn check_version(v: &Value) -> io::Result<()> {
@@ -189,25 +225,43 @@ fn check_version(v: &Value) -> io::Result<()> {
 }
 
 // 读取端也检查协议版本；字节匹配并不意味着当前版本能够解释正文。
-pub(super) fn value(dir: &File, id: &str) -> io::Result<Value> {
-    let v: Value = serde_json::from_reader(BufReader::new(verified(dir, id)?))?;
+pub(super) fn value(db: &Connection, dir: &ObjectDirectory, id: &str) -> io::Result<Value> {
+    let v: Value = serde_json::from_reader(BufReader::new(registered(db, dir, id)?))?;
     check_version(&v)?;
     Ok(v)
 }
 
-// 除内容外还核对 SQLite 自身的结构与引用；读不到索引不是空库。
-fn check_index(db: &Connection) -> io::Result<()> {
+pub(super) fn complete(db: &Connection, dir: &ObjectDirectory, id: &str) -> io::Result<Value> {
+    let value = value(db, dir, id)?;
+    for child in verified_children(db, dir, &value)? {
+        let linked = db.query_row("SELECT EXISTS(SELECT 1 FROM links WHERE parent=? AND child=?)", [id, child], |r| r.get::<_, bool>(0));
+        if !linked.map_err(sql)? {
+            return Err(invalid("可信副本缺少原件引用登记"));
+        }
+    }
+    Ok(value)
+}
+
+pub(super) fn document(store: &Store, id: &str) -> io::Result<Value> {
+    complete(&store.db, &store.objects, id)
+}
+
+// SQLite 结构坏时不能解释任何键；单条引用缺失则由读取该键的 registered 报告。
+pub(super) fn check_index(db: &Connection) -> io::Result<()> {
     let result: String = db.query_row("PRAGMA integrity_check", [], |row| row.get(0)).map_err(sql)?;
-    let foreign_keys = "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)";
-    let fk: bool = db.query_row(foreign_keys, [], |row| row.get(0)).map_err(sql)?;
-    if result != "ok" || fk {
+    if result != "ok" {
         return Err(invalid("恢复索引一致性校验失败"));
     }
     Ok(())
 }
 
+// 仅认证卷迁移必须逐个证明所有历史对象；日常恢复按业务项核验，不让坏项拖累无关项。
 pub(super) fn check(store: &Store) -> io::Result<()> {
     check_index(&store.db)?;
+    let foreign_keys = "SELECT EXISTS(SELECT 1 FROM pragma_foreign_key_check)";
+    if store.db.query_row(foreign_keys, [], |row| row.get::<_, bool>(0)).map_err(sql)? {
+        return Err(invalid("恢复索引包含无效的对象引用"));
+    }
     let mut stmt = store.db.prepare("SELECT dev,ino,digest FROM objects").map_err(sql)?;
     let mut rows = stmt.query([]).map_err(sql)?;
     // 逐行读取，SQLite 持有读事务期间，GC 不能先提交这些对象的引用删除。

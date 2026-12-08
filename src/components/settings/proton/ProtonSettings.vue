@@ -56,6 +56,7 @@ function forget(path: string) {
   imported.value = undefined
   void change('forget', path)
 }
+useInitialPageLoad(() => available && (loading.value.local || (loading.value.remote && !groups.value.length)))
 </script>
 
 <template>
@@ -75,32 +76,24 @@ function forget(path: string) {
     </template>
     <template v-if="available">
       <section v-if="library" class="overview" :aria-label="t('proton.manager.overview')">
-        <div class="overview-stats">
+        <!-- 概览压成一行指标：三个计数各占一格，版本库目录跟在同一行，避免占掉大块垂直空间。 -->
+        <dl class="overview-stats">
           <div class="overview-stat">
-            <span class="overview-icon"><AppIcon name="grid" /></span>
-            <div>
-              <div class="overview-label">{{ t('proton.manager.installedVersions') }}</div>
-              <div class="overview-value">{{ installedCount }}</div>
-            </div>
+            <dt><AppIcon name="grid" />{{ t('proton.manager.installedVersions') }}</dt>
+            <dd>{{ installedCount }}</dd>
           </div>
           <div class="overview-stat">
-            <span class="overview-icon"><AppIcon name="layers" /></span>
-            <div>
-              <div class="overview-label">{{ t('proton.manager.distribution') }}</div>
-              <div class="overview-value">{{ groups.length }}</div>
-            </div>
+            <dt><AppIcon name="layers" />{{ t('proton.manager.distribution') }}</dt>
+            <dd>{{ groups.length }}</dd>
           </div>
           <div class="overview-stat">
-            <span class="overview-icon"><AppIcon name="download" /></span>
-            <div>
-              <div class="overview-label">{{ t('proton.manager.activeJobs') }}</div>
-              <div class="overview-value">{{ jobs.length }}</div>
-            </div>
+            <dt><AppIcon name="download" />{{ t('proton.manager.activeJobs') }}</dt>
+            <dd>{{ jobs.length }}</dd>
           </div>
-        </div>
-        <p class="library-path" :title="library.directory">
-          <AppIcon name="folder" /><span>{{ t('proton.manager.directory') }}</span><bdi>{{ library.directory }}</bdi>
-        </p>
+          <p class="library-path" :title="library.directory">
+            <AppIcon name="folder" /><span>{{ t('proton.manager.directory') }}</span><bdi>{{ library.directory }}</bdi>
+          </p>
+        </dl>
       </section>
       <section v-if="groups.length" class="families" :aria-label="t('proton.manager.distribution')">
         <ProtonFamilyPanel v-for="group in groups" :key="group.id" :group="group" :expanded="expanded === group.id"
@@ -109,7 +102,7 @@ function forget(path: string) {
           @toggle="chosen = expanded === group.id ? null : group.id" @retry="refresh(true)"
           @install="change('install', $event)" @remove="change('remove', $event)" @forget="forget" />
       </section>
-      <p v-else-if="refreshing" class="empty" role="status">
+      <p v-else-if="refreshing" class="empty initial-loading-hint" role="status">
         <span class="loading loading-spinner loading-md" aria-hidden="true" />{{ t('proton.loading') }}
       </p>
       <p v-else-if="!errors.local && !errors.remote" class="empty">{{ t('proton.manager.noVersions', { kind: label }) }}</p>
@@ -151,41 +144,52 @@ function forget(path: string) {
 .families { display: grid; gap: 0.875rem; min-inline-size: 0; }
 .toolbar { display: flex; flex-wrap: wrap; gap: 0.5rem; }
 .toolbar .btn { font-weight: 500; }
-.overview { display: grid; gap: 0.75rem; min-inline-size: 0; }
-.overview-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 0.75rem; }
+/* 概览收成一行：三个计数各占一格，版本库目录占剩余宽度。
+   原来的三张大卡各带图标和留白，占掉近 150px 却没有更多信息。 */
+.overview { min-inline-size: 0; }
+.overview-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 0.5rem;
+  margin: 0;
+}
 .overview-stat {
   display: flex;
   align-items: center;
-  gap: 0.875rem;
-  padding: 1rem var(--group-inset);
+  gap: 0.625rem;
+  padding: 0.625rem 0.875rem;
   border: 1px solid var(--appearance-border);
-  border-radius: var(--radius-box);
+  border-radius: var(--radius-field);
   background: var(--appearance-card);
 }
-.overview-icon {
-  display: grid;
-  flex: none;
-  place-items: center;
-  inline-size: 2.75rem;
-  block-size: 2.75rem;
-  border-radius: 0.75rem;
-  background: color-mix(in srgb, var(--appearance-accent) 15%, transparent);
-  color: var(--appearance-accent);
-}
-.overview-icon svg { inline-size: 1.375rem; block-size: 1.375rem; }
-.overview-label { color: var(--appearance-muted); font-size: 0.875rem; }
-.overview-value { font-size: 1.875rem; font-weight: 700; line-height: 1.2; font-variant-numeric: tabular-nums; }
-.library-path {
+.overview-stat dt {
   display: flex;
   align-items: center;
-  gap: 0.625rem;
+  gap: 0.375rem;
+  color: var(--appearance-muted);
+  font-size: 0.8125rem;
+  white-space: nowrap;
+}
+.overview-stat dt svg { color: var(--appearance-accent); }
+.overview-stat dd {
+  margin: 0;
+  font-size: 1.125rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.library-path {
+  display: flex;
+  flex: 1 1 16rem;
+  align-items: center;
+  gap: 0.5rem;
   min-inline-size: 0;
-  padding: 0.75rem var(--group-inset);
+  padding: 0.625rem 0.875rem;
   border: 1px solid var(--appearance-border);
   border-radius: var(--radius-field);
   background: var(--color-base-200);
   color: var(--appearance-muted);
-  font-size: 0.875rem;
+  font-size: 0.8125rem;
 }
 .library-path span { flex: none; }
 .library-path bdi {
@@ -211,6 +215,6 @@ p { margin: 0; }
 svg { inline-size: 1rem; block-size: 1rem; flex: none; }
 bdi { font-family: ui-monospace, monospace; }
 @container (max-width: 32rem) {
-  .overview-stats { grid-template-columns: minmax(0, 1fr); }
+  .overview-stat { flex: 1 1 auto; }
 }
 </style>

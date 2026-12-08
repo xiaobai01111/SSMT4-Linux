@@ -6,12 +6,13 @@ use super::*;
 #[test]
 fn upgrades_global_and_game_files_once_without_losing_extensions() -> io::Result<()> {
     let fixture = Fixture::new()?;
+    fs::create_dir(fixture.0.root.join("games"))?;
     let cases = [
-        (Scope::Global, "locale=ja-JP", LANGUAGE, "ja-JP"),
-        (Scope::Game("test"), "game_id=test\ndirectory=/游戏/a=b", INSTALL_DIR, "/游戏/a=b"),
+        (Scope::Global, fixture.global(), "locale=ja-JP", LANGUAGE, "ja-JP"),
+        (Scope::Game("test"), fixture.0.root.join("games/test.conf"), "game_id=test\ndirectory=/游戏/a=b", INSTALL_DIR, "/游戏/a=b"),
     ];
-    for (scope, legacy, key, value) in cases {
-        let path = scope.path(&fixture.0.root)?;
+    // 同一种升级规则不能把游戏专有的目录字段错误应用到全局文档。
+    for (scope, path, legacy, key, value) in cases {
         seed(&path, format!("version=1\n{legacy}\nopaque=  extra==  \n"))?;
         let fields = fixture.0.load(scope)?;
         assert_eq!(fields[key], value);
@@ -30,47 +31,50 @@ fn upgrades_global_and_game_files_once_without_losing_extensions() -> io::Result
 /// 相同的新旧键可合并；冲突值、非法旧值和未知版本均保留原文件供用户处理。
 #[test]
 fn rejects_ambiguous_or_invalid_migrations() -> io::Result<()> {
+    // 每次重用同一路径并记录新的 inode，确保失败不会落盘迁移后的半成品。
     let fixture = Fixture::new()?;
+    let path = fixture.global();
     for (original, reason) in [
         ("version=1\nlocale=ja\nlanguage=de\n", "迁移冲突"),
         ("version=1\nlocale=invalid!\n", "language"),
         ("version=3\nlocale=de\n", "版本"),
     ] {
-        seed(&fixture.global(), original)?;
+        seed(&path, original)?;
+        let inode = fs::metadata(&path)?.ino();
         let error = fixture.0.load(Scope::Global).unwrap_err();
         assert!(error.to_string().contains(reason));
-        let preserved = fs::read_to_string(fixture.global())?;
-        assert_eq!(preserved, original);
+        assert_eq!(fs::read_to_string(&path)?, original);
+        assert_eq!(fs::metadata(&path)?.ino(), inode);
     }
-    seed(&fixture.global(), "version=1\nlocale=de\nlanguage=de\n")?;
+    seed(&path, "version=1\nlocale=de\nlanguage=de\n")?;
     let merged = fixture.0.load(Scope::Global)?;
     assert_eq!(merged[LANGUAGE], "de");
     assert!(!merged.contains_key("locale"));
     Ok(())
 }
 
-/// 迁移与同一次编辑共用一个提交点；校验或写盘失败都必须保留 v1 原件。
+/// 无效编辑不能单独提交版本升级；使用保留的 v1 原件重试时，碰撞的兄弟路径不妨碍升级。
 #[test]
-fn failed_upgrade_can_be_retried_from_the_original() -> io::Result<()> {
+fn rejected_v1_edit_can_be_retried_with_colliding_siblings() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let path = fixture.global();
+    let scope = Scope::Global;
     let legacy = "version=1\nlocale=fr\n";
-    seed(&path, legacy)?;
-    let invalid = fixture.0.save(Scope::Global, |fields| {
-        fields.insert(LANGUAGE.into(), "".into());
-    });
-    assert!(invalid.is_err());
-    // 在制造暂存故障前先核对文件，防止无效编辑单独提交了版本升级。
-    let after_edit = fs::read_to_string(&path)?;
-    assert_eq!(after_edit, legacy);
-    let stage = path.with_added_extension("tmp");
-    fs::create_dir(&stage)?;
-    assert!(fixture.0.load(Scope::Global).is_err());
-    // 存在完整的旧数据时，仅版本号不变还不足以证明未丢失字段。
-    let unchanged = fs::read_to_string(&path)?;
-    assert_eq!(unchanged, legacy);
-    // 解除真实 I/O 故障后，首次成功的迁移使用此前保留的 fr。
-    fs::remove_dir(stage)?;
-    assert_eq!(fixture.0.load(Scope::Global)?[LANGUAGE], "fr");
-    Ok(())
+    // 保存会先在内存中升级，只有编辑通过验证之后才能替换 v1 原件。
+    with_colliding_siblings(&path, |_| {
+        seed(&path, legacy)?;
+        let inode = fs::metadata(&path)?.ino();
+        let invalid = fixture.0.save(scope, |fields| {
+            fields.insert(LANGUAGE.into(), "".into());
+        });
+        assert!(invalid.is_err());
+        assert_eq!(fs::read_to_string(&path)?, legacy);
+        assert_eq!(fs::metadata(&path)?.ino(), inode);
+
+        assert_eq!(fixture.0.load(scope)?[LANGUAGE], "fr");
+        let current = fs::read_to_string(&path)?;
+        assert!(current.starts_with("version=2\n"));
+        assert!(current.contains("language=fr\n"));
+        Ok(())
+    })
 }

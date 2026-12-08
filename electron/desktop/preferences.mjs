@@ -1,7 +1,7 @@
-import { executeNative as execute } from '../shared/helper-error.mjs'
+import { executeNative as execute, parseNativeReply } from '../shared/helper-error.mjs'
 import { helperPath } from '../shared/helper.mjs'
 import { authorizedFrame } from '../shared/ipc.mjs'
-import { operation } from '../shared/operation.mjs'
+import { bindOperation, observeOperation } from '../shared/business-ipc.mjs'
 import { appearanceKeys, appearanceSnapshot, validAppearanceValue } from './appearance.mjs'
 import { bindGithubToken } from './github-token.mjs'
 
@@ -21,7 +21,7 @@ function allowed(key, value) {
 export async function accessPreferences(root, args, id) {
   const { stdout } = await execute(helperPath(root), ['ui-preferences', ...args.map(String)], { timeout: 5000, maxBuffer: 4096 }, id)
   // 助手版本不匹配时终止本次操作，防止把损坏的回执当成已保存的选择。
-  const { theme, language, appearance, closeToTray, confirmExit, checkUpdatesOnStart } = JSON.parse(stdout)
+  const { theme, language, appearance, closeToTray, confirmExit, checkUpdatesOnStart } = parseNativeReply(stdout)
   const complete = appearanceKeys.every(key => validAppearanceValue(key, appearance?.[key]))
   const flags = [closeToTray, confirmExit, checkUpdatesOnStart].every(flag => typeof flag === 'boolean')
   if (!flags || !allowed('theme', theme) || !allowed('language', language) || !complete) {
@@ -32,19 +32,19 @@ export async function accessPreferences(root, args, id) {
 
 export function bindPreferences(contents, page, { root, initial, access, previewTitlebarHeight }) {
   bindGithubToken(contents, page, { root })
-  let pending = Promise.resolve()
   // 拖动只改当前窗口。和持久化通道一样，预览也须核对调用文档和数值范围。
   contents.ipc.on('ssmt4:preview-titlebar', (event, height) => {
     if (!authorizedFrame(contents, page, event)) return
     if (height !== null && !validAppearanceValue('titlebarHeight', height)) return
-    try {
-      previewTitlebarHeight(height)
-    } catch (error) {
-      void operation(contents, { module: 'preferences', event: 'preview_titlebar', code: 'ELECTRON_PREFERENCES' }, true).failure(error)
-    }
+    void observeOperation(contents, {
+      module: 'preferences', event: 'preview_titlebar', code: 'ELECTRON_PREFERENCES', polling: true,
+      run: () => {
+        previewTitlebarHeight(height)
+        return true
+      },
+    })
   })
-  contents.ipc.handle('ssmt4:preferences', (event, ...args) => {
-    if (!authorizedFrame(contents, page, event)) return null
+  bindOperation(contents, { page, channel: 'ssmt4:preferences', serial: true }, (_event, ...args) => {
     // 空参数读取快照。其余调用须恰好指定一个允许写入的键值对。
     if (args.length && !(args.length === 2 && allowed(args[0], args[1]))) return null
     // 失败回执只属于本次写入；队列继续接受后续读写。
@@ -52,9 +52,10 @@ export function bindPreferences(contents, page, { root, initial, access, preview
     // 首次合法读取复用建窗时已应用的快照；先写入也会作废快照，刷新仍重新读盘。
     const startup = saving ? null : initial
     initial = null
-    const trace = operation(contents, { module: 'preferences', event: saving ? 'save' : 'read', code: 'ELECTRON_PREFERENCES' }, !saving)
-    pending = pending.then(async () => trace.success(startup ?? await access(args, trace.id), true))
-      .catch(error => trace.failure(error, { native: error.native, message: error.native ? error.message : (saving ? '保存界面偏好失败。' : '读取界面偏好失败。') }))
-    return pending
+    return {
+      module: 'preferences', event: saving ? 'save' : 'read', code: 'ELECTRON_PREFERENCES', polling: !saving,
+      failure: error => ({ message: error.native ? error.message : saving ? '保存界面偏好失败。' : '读取界面偏好失败。' }),
+      run: id => startup ?? access(args, id),
+    }
   })
 }

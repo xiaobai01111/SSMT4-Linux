@@ -138,7 +138,7 @@ test.each(['zh-CN', 'en'])('网络超时越界时显示完整的 %s 范围提示
 })
 
 test.each([timeout.min, timeout.max])('超时端点 %i 秒可提交；保存失败保留草稿，重试后显示宿主快照', async (timeoutSeconds) => {
-  const pending = Promise.withResolvers<{ error: string, operationId: string }>()
+  const pending = Promise.withResolvers<{ error: string, operationId: string, errorCode: string }>()
   // 宿主快照可能含其他窗口已写入的字段，速率也不必等于本次请求。
   const saved = { ...snapshot, globalBytesPerSecond: '2097152', networkTimeoutSeconds: timeoutSeconds === timeout.max ? timeout.min : timeout.max }
   const save = vi.fn<DownloadConfig['save']>().mockReturnValueOnce(pending.promise).mockResolvedValueOnce(saved)
@@ -156,13 +156,32 @@ test.each([timeout.min, timeout.max])('超时端点 %i 秒可提交；保存失�
   // 请求确实在途，不能再编辑未确认的限速值。
   expect(rate.disabled).toBe(true)
   // 固定有效诊断号，验证本地化提示仍保留可供排查的宿主编号。
-  pending.resolve({ error: '写入失败', operationId: 'cafe-1-2' })
+  pending.resolve({ error: '写入失败', operationId: 'cafe-1-2', errorCode: 'CONFIG_READ_ONLY' })
   await vi.waitFor(() => expect(submit.disabled).toBe(false))
   expect(rate.value).toBe('1.25')
-  expect(document.body.textContent).toContain(`${t('download.config.saveFailed')} [诊断 cafe-1-2]`)
+  expect(document.body.textContent).toContain(`${t('configSave.readOnly')} [诊断 cafe-1-2]`)
   submit.click()
   await vi.waitFor(() => expect(rate.value).toBe('2'))
   expect(save.mock.calls).toEqual([[request], [request]])
   expect(input('networkTimeoutSeconds').value).toBe(String(saved.networkTimeoutSeconds))
   expect(document.body.textContent).toContain(t('download.config.saved'))
+})
+
+test('下载设置已写入但未能同步时重新读取，不显示保存成功', async () => {
+  // 读回值与输入值不同，不能把未同步的提交直接当成已持久化配置。
+  const read = vi.fn<DownloadConfig['read']>().mockResolvedValueOnce(snapshot)
+    .mockResolvedValueOnce({ ...snapshot, globalBytesPerSecond: '2097152' })
+  const save = vi.fn<DownloadConfig['save']>().mockResolvedValue({
+    error: 'native sync failure', errorCode: 'CONFIG_PUBLISHED_UNSYNCED', operationId: 'cafe-1-2',
+  })
+  const { form, input } = mountSettings({ read, save })
+  await vi.waitFor(() => expect(form()).not.toBeNull())
+  const rate = input('rate')
+  await enter(rate, '1.25')
+  form()!.querySelector<HTMLButtonElement>('button[type="submit"]')!.click()
+  await vi.waitFor(() => expect(rate.value).toBe('2'))
+  expect(document.body.textContent).toContain(`${t('configSave.unsynced')} [诊断 cafe-1-2]`)
+  expect(document.body.textContent).not.toContain(t('download.config.saved'))
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(save).toHaveBeenCalledOnce()
 })

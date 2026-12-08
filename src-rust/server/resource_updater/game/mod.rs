@@ -14,6 +14,8 @@ mod launcher_installer;
 pub(crate) use launcher_installer::LauncherInstaller;
 mod model;
 pub(crate) use model::ReleaseNames;
+mod recovery_files;
+pub(crate) use recovery_files::{LIMIT as RECOVERY_FILE_LIMIT, RecoveryFile, RecoveryScope};
 pub(in crate::server) mod recovery_metadata;
 mod registry;
 mod stage;

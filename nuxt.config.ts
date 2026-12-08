@@ -88,10 +88,17 @@ const config = defineNuxtConfig({
   },
   compatibilityDate: '2025-07-15',
   devtools: { enabled: false },
-  $development: { devtools: { enabled: true } },
+  $development: {
+    devtools: { enabled: true },
+    // 桌面开发时让客户端与服务端共用一个 Vite 服务，保留热更新和调试工具。
+    experimental: { viteEnvironmentApi: Boolean(process.env.SSMT4_DEV_READY) },
+  },
   experimental: { spaLoadingTemplateLocation: 'body' },
-  // 开发端提前发现按需向导的组件依赖，避免首次显示时再次打包并整页重载。
-  vite: { optimizeDeps: { entries: [resolve('./src/components/onboarding/OnboardingWizard.vue')] } },
+  vite: {
+    // 编译开发服务器时预热实际首屏；向导仍按需加载，但预先发现其依赖，避免二次打包。
+    server: { warmup: { clientFiles: ['src/main.ts', 'src/App.vue', 'src/views/HomeView.vue'].map(file => resolve(file)) } },
+    optimizeDeps: { entries: [resolve('./src/components/onboarding/OnboardingWizard.vue')] },
+  },
   srcDir: 'src/',
   imports: { dirs: ['composables/**'] },
   pinia: { storesDirs: ['stores/**'] },

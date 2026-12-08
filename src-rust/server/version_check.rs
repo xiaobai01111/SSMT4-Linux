@@ -1,14 +1,18 @@
-//! 程序版本取自运行的二进制，各个发布源从独立的 TOML 读取。
+//! 运行版本取自二进制，工作树版本取自主仓 .version，远端标签取自配置的发布源。
+
+mod github;
 
 use super::{
     http,
-    source_catalog::{Catalog, https, program_sources},
+    source_catalog::{https, program_sources, worktree_version_file},
 };
+use crate::project_version;
 use semver::Version;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{cmp::Ordering, ffi::OsString, io};
-use ureq::Agent;
+use std::{cmp::Ordering, ffi::OsString, io, path::Path};
+use ureq::{Agent, Body, http::Response};
+use url::Url;
 
 #[derive(Deserialize)]
 pub(super) struct Source {
@@ -59,34 +63,61 @@ impl Source {
     }
 
     fn latest(&self, agent: &Agent, local: &Version) -> io::Result<Value> {
+        self.resolve(local, |url, pointer| http::field(agent, url.as_str(), pointer), |url| github::fetch_page(agent, url))
+    }
+
+    fn resolve(
+        &self,
+        local: &Version,
+        field: impl FnOnce(&Url, &str) -> Result<String, ureq::Error>,
+        fetch_page: impl FnMut(&Url) -> io::Result<Response<Body>>,
+    ) -> io::Result<Value> {
         let url = https(&self.release_url)?;
         let page = https(&self.page_url)?;
-        // 每次都向上游验证标签；返回 404 的新仓库仍显示尚无可见发布。
-        let tag = match http::field(agent, url.as_str(), &self.tag_pointer) {
-            Err(ureq::Error::StatusCode(404)) => return Ok(json!({"status":"unavailable"})),
-            result => result.map_err(io::Error::other)?,
+        // 只有配置为 GitHub 官方 latest 接口的来源能借列表确认 404 的含义。
+        let release = match field(&url, &self.tag_pointer) {
+            Err(ureq::Error::StatusCode(404)) => self.github_release(&url, fetch_page)?,
+            result => github::Release::Stable(result.map_err(io::Error::other)?),
         };
-        let status = relation(local, &tag, self.tag_prefix.as_deref());
-        Ok(json!({"tag": tag, "status": status, "page": page.as_str()}))
+        Ok(match release {
+            github::Release::Stable(tag) => {
+                let status = relation(local, &tag, self.tag_prefix.as_deref());
+                json!({"tag": tag, "status": status, "page": page.as_str()})
+            }
+            github::Release::Preview(tag) => json!({"tag": tag, "status": "prerelease_only"}),
+            github::Release::Unavailable => json!({"status": "unavailable"}),
+        })
+    }
+
+    fn github_release(&self, url: &Url, fetch_page: impl FnMut(&Url) -> io::Result<Response<Body>>) -> io::Result<github::Release> {
+        let list = github::list_url(url).ok_or_else(|| io::Error::other(ureq::Error::StatusCode(404)))?;
+        // 列表条目沿用来源的 JSON Pointer，不从标签拼写推测发布状态。
+        github::release(list, &self.tag_pointer, fetch_page)
     }
 }
 
-// 工作树声明的是候选版本，而非当前二进制的版本；不解释 sources 中的网络端点。
-fn worktree_source(catalog: &Catalog, local: &Version, check: bool) -> io::Result<Value> {
+fn worktree_report(resources: &Path, local: &Version, action: &str) -> io::Result<Value> {
+    // 版本比较无需为工作树更新说明分配空间。
     #[derive(Deserialize)]
     struct Manifest {
-        version: String,
+        #[serde(deserialize_with = "project_version::deserialize_semver")]
+        version: Version,
     }
 
-    let Manifest { version } = catalog.parse()?;
-    // 发布标签允许前缀，清单顶层只接受完整的 SemVer 字符串。
-    let candidate = Version::parse(&version).map_err(|e| io::Error::other(format!("程序来源版本无效 {}：{e}", catalog.path.display())))?;
-    let mut source = json!({"name": "SSMT4-Linux"});
-    if check {
-        // 本地候选没有授权发布页，即便它比开发构建新也不生成链接。
-        source["release"] = json!({"tag": version, "status": status(local, &candidate)});
+    let (path, bytes) = worktree_version_file(resources)?;
+    // 允许打开可读取但格式损坏的项目文件，维护者可修正后再检测。
+    if action == "edit" {
+        return Ok(json!(path));
     }
-    Ok(source)
+    let Manifest { version } = project_version::decode(&path, &bytes)?;
+    let mut source = json!({"name": "SSMT4-Linux"});
+    if action == "check" {
+        // 本地候选没有授权发布页，即便它比开发构建新也不生成链接。
+        source["release"] = json!({"tag": version.to_string(), "status": status(local, &version)});
+    }
+    Ok(json!({
+        "local": env!("SSMT4_VERSION"), "build": crate::BUILD_ID, "configuration": path, "worktree": true, "sources": [source]
+    }))
 }
 
 pub fn program_version(args: &[OsString], out: impl io::Write) -> io::Result<()> {
@@ -98,19 +129,15 @@ pub fn program_version(args: &[OsString], out: impl io::Write) -> io::Result<()>
     if !matches!(action, "edit" | "read" | "check") {
         return Err(io::Error::other("程序版本命令无效"));
     }
-    let worktree = crate::development_resources();
-    let catalog = worktree.map_or_else(|| program_sources(action == "edit"), Catalog::worktree)?;
-    if action == "edit" {
-        return Ok(serde_json::to_writer(out, &catalog.path)?);
-    }
     let version = env!("SSMT4_VERSION");
     let local = Version::parse(version).map_err(io::Error::other)?;
-    if worktree.is_some() {
-        let source = worktree_source(&catalog, &local, action == "check")?;
-        let report = json!({
-            "local": version, "configuration": catalog.path, "worktree": true, "sources": [source]
-        });
-        return Ok(serde_json::to_writer(out, &report)?);
+    if let Some(resources) = crate::development_resources() {
+        return Ok(serde_json::to_writer(out, &worktree_report(resources, &local, action)?)?);
+    }
+    // 已安装应用只用资源清单解析可查询的发布地址，不用它确定运行版本。
+    let catalog = program_sources(action == "edit")?;
+    if action == "edit" {
+        return Ok(serde_json::to_writer(out, &catalog.path)?);
     }
     let client = http::agent();
     // 普通读取无需联网；每个来源独立报告失败，保留其他仓库的检测结果。
@@ -118,7 +145,7 @@ pub fn program_version(args: &[OsString], out: impl io::Write) -> io::Result<()>
     for source in catalog.entries::<Source>()? {
         sources.push(source.report(&client, &local, action == "check"));
     }
-    let report = json!({"local":version,"configuration":catalog.path,"sources":sources});
+    let report = json!({"local":version,"build":crate::BUILD_ID,"configuration":catalog.path,"sources":sources});
     Ok(serde_json::to_writer(out, &report)?)
 }
 
@@ -136,17 +163,7 @@ mod tests {
         assert_eq!(relation(&local, "nightly", None), "unknown");
         Ok(())
     }
-
-    #[test]
-    fn checkout_requires_a_top_level_semver_string() -> io::Result<()> {
-        let local = Version::parse("1.9.0").map_err(io::Error::other)?;
-        // 旧配置格式和嵌套同名字段都不能被当作本地发布版本。
-        for input in ["version = 1", "version = 'v1.9.0'", "[Release]\nversion = '1.9.0'"] {
-            let catalog = Catalog { path: "/checkout/resource/SSMT4-Linux/sources.toml".into(), bytes: input.as_bytes().to_vec() };
-            // 编辑器和错误信息指向同一个原件，修复时不会误改生产副本。
-            let error = worktree_source(&catalog, &local, true).unwrap_err();
-            assert!(error.to_string().contains(catalog.path.to_str().unwrap()));
-        }
-        Ok(())
-    }
 }
+
+#[cfg(test)]
+mod release_tests;

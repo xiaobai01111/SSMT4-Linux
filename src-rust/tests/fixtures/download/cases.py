@@ -8,6 +8,7 @@ import sys
 
 from support.host import Fixture, serving, until
 from download.assets import LABEL, default_asset
+from download.migoto_recovery import migoto_renumbered
 from download.ownership import ownership
 from download.packages import package_cases, target, unregistered
 from download.recovery import crash_points
@@ -263,7 +264,7 @@ def installation(fx):
         assert 'error' in host.frame(b' ' * 4095 + b'{}\n')
 
 
-def migoto_cached(fx):
+def seed_migoto_cache(fx):
     sources = fx.root / 'resource/3DMigoto'
     sources.mkdir(parents=True, exist_ok=True)
     sources.joinpath('sources.toml').write_text('''version = 2
@@ -274,6 +275,19 @@ repo = "Example/Library"
 provider = "github_releases"
 [sources.assets]
 x86_64 = ["XXMI-{tag}.zip"]
+
+[[sources]]
+id = "projectbunny"
+name = "ProjectBunny"
+repo = "StarBobis/ProjectBunny"
+provider = "github_releases"
+[sources.assets]
+x86_64 = ["ProjectBunny-PACKAGE-{tag}.zip"]
+[sources.pinned]
+version = "v7.4.2"
+size = 42
+sha256 = "0101010101010101010101010101010101010101010101010101010101010101"
+published_at = "2025-06-18T08:06:04Z"
 ''')
     # 材料来自接入前的离线布局；宿主不能为已发布包再次联网或换发任务号。
     package = fx.root / '3DMigoto/packages/xxmi-libs/v1'
@@ -282,10 +296,16 @@ x86_64 = ["XXMI-{tag}.zip"]
     files.joinpath('Manifest.json').write_text('{}')
     package.joinpath('receipt.json').write_text(json.dumps(
         dict(source='xxmi-libs', version=dict(version='v1', size=40, publishedAt='2026-01-01'))))
+
+
+def migoto_cached(fx):
+    seed_migoto_cache(fx)
     with fx.host() as host:
         # 即使已有缓存，不合规的标签也不能绕过宿主的 ID 校验。
         for version in ('../v1', 'v1/extra'):
             assert 'error' in host.reply('enqueueMigoto', source='xxmi-libs', version=version)
+        # 语法合法的旧标签也不能从 Socket 绕过当前固定发行版本。
+        assert 'error' in host.reply('enqueueMigoto', source='projectbunny', version='v7.4.1')
         row = host.value('enqueueMigoto', source='xxmi-libs', version='v1')
         job = row['jobId']
         assert (row['kind'], row['releaseId'], row['phase']) == ('migoto', 'xxmi-libs:v1', 'complete')
@@ -299,7 +319,7 @@ x86_64 = ["XXMI-{tag}.zip"]
         assert not host.value('list', scope='history')['items']
 
 
-def remote_mod(fx):
+def enqueue_remote_mod(fx):
     request = dict(game='fixture-remote', task='60', provider='nexus', item=40, file=21,
                    name='实际 Mod 名称', grant='nxm://fixture/mods/40/files/21?key=fixture-secret')
     with fx.host() as host:
@@ -313,26 +333,50 @@ def remote_mod(fx):
         assert (failed['kind'], failed['releaseId'], failed['name']) == (
             'remoteMod', 'fixture-remote:60:nexus:40:21', request['name'])
         assert 'fixture-secret' not in json.dumps(failed)
+    return job
 
+
+def seed_mod_publication(fx):
     # 构造两个崩溃切点，只注入待验证的活动记录；重开宿主负责产生终态。
     fx.script("""INSERT INTO game_installations
         (game_id,job_id,folder,channel,quality,version,entry,plan_sha256) VALUES
-        ('fixture-remote',60,'Fixture','cn','full','1','game.exe',lower(hex(zeroblob(32))));
+        ('fixture-remote',60,'Fixture','cn','full','1','game.exe',lower(hex(zeroblob(32)))),
+        ('fixture-collision',64,'Mods','cn','full','1','game.exe',lower(hex(zeroblob(32))));
         INSERT INTO remote_mod_jobs VALUES
         (61,'fixture-remote',60,'nexus',40,21,'本次发布','publishing'),
-        (62,'fixture-remote',60,'nexus',41,21,'存在旧副本','publishing');""")
+        (62,'fixture-remote',60,'nexus',41,21,'存在旧副本','publishing'),
+        (63,'fixture-collision',64,'nexus',42,21,'游戏正文中的同名收据','publishing');""")
     mods = fx.root / 'Game/60/.Mod'
+    # 真实发布目录中的收据必须属于当前任务，而不是同一 Mod 的旧发布者。
     for item, owner in [(40, 61), (41, 59)]:
         key = f'nexus-{item}-21'
         package = mods / key
         package.mkdir(parents=True)
         (package / '.ssmt4-mod.json').write_text(json.dumps(dict(id=key, name='Mod', job_id=owner)))
+    # 游戏正文的同名收据即使任务号正确，也不具备工作区发布资格。
+    occupied = fx.root / 'Game/64/Mods/nexus-42-21'
+    occupied.mkdir(parents=True)
+    original = json.dumps(dict(id=occupied.name, name='Game content', job_id=63))
+    occupied.joinpath('.ssmt4-mod.json').write_text(original)
+    for task, game, folder in [(60, 'fixture-remote', 'Fixture'), (64, 'fixture-collision', 'Mods')]:
+        receipt = dict(jobId=task, gameId=game, folder=folder, channel='cn', quality='full', version='1',
+                       entry='game.exe', planSha256='0' * 64)
+        (fx.root / 'Game' / str(task) / '.ssmt4-game.json').write_text(json.dumps(receipt, separators=(',', ':')))
+    return occupied, original
+
+
+def remote_mod(fx):
+    job = enqueue_remote_mod(fx)
+    occupied, original = seed_mod_publication(fx)
     with fx.host() as host:
         assert host.phase('61', 'complete')['name'] == '本次发布'
         assert host.phase('62', 'failed')['name'] == '存在旧副本'
+        assert host.phase('63', 'failed')['error'] == 'MOD_WORKSPACE_BODY_CONFLICT'
+        assert occupied.joinpath('.ssmt4-mod.json').read_text() == original
+        assert not (fx.root / 'Game/64/Mod').exists()
         assert not host.value('list', scope='active')['items']
         settled = {item['jobId'] for item in host.value('list', scope='history')['items']}
-        assert {job, '61', '62'} <= settled
+        assert {job, '61', '62', '63'} <= settled
 
 
 def main(case, binary):
@@ -349,7 +393,7 @@ def exercise(fx, case):
     # 强杀路径与常规路径共享同一套资源和传输，不复制下载实现。
     cases = dict(transfers=transfers, network_pause=network_pause, installation=installation, cancellations=cancellations,
                  packages=package_cases, ownership=ownership, clear_history=clear_history,
-                 migoto_cached=migoto_cached, remote_mod=remote_mod)
+                 migoto_cached=migoto_cached, migoto_renumbered=migoto_renumbered, remote_mod=remote_mod)
     if case in cases:
         return cases[case](fx)
     return crash_points(fx, case)

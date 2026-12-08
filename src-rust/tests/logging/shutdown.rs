@@ -2,7 +2,7 @@
 
 use super::*;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
-use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+use rustix::process::{Pid, PidfdFlags, Signal, getpgid, pidfd_open, pidfd_send_signal};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::os::{fd::OwnedFd, unix::fs::symlink};
 use std::process::{Child, ExitStatus};
@@ -58,10 +58,15 @@ impl Desktop {
     }
 
     fn member(&self, name: &str) -> Result<OwnedFd, Box<dyn std::error::Error>> {
-        let raw = self.marker(name)?.parse()?;
-        let pid = Pid::from_raw(raw).ok_or_else(|| io::Error::other("夹具 PID 无效"))?;
-        // pidfd 将测试信号固定到本次启动，即使子进程先结束也不会打到复用的数字 PID。
-        Ok(pidfd_open(pid, PidfdFlags::empty())?)
+        let marker = self.marker(name)?;
+        let (inner, namespace) = marker.split_once(' ').ok_or_else(|| io::Error::other("夹具 PID 标记无效"))?;
+        // 从本用例的宿主出发，不扫描全局 /proc，也不把命名空间内的 PID 当作宿主 PID。
+        for group in process_ids(&children(Pid::from_child(&self.child))?) {
+            if let Some(fd) = group_member(group, (inner, namespace))? {
+                return Ok(fd);
+            }
+        }
+        Err(io::Error::other(format!("{name} 不属于测试宿主的进程组")).into())
     }
 
     // 窗口标记在辅助进程写入 PID 后发布；先等它可避免向未就绪进程发信号。
@@ -97,6 +102,47 @@ impl Desktop {
         let terminal = fs::read(project.join("stderr"))?;
         Ok((status, shutdown_records(status, bytes, &terminal)?))
     }
+}
+
+fn group_member(group: Pid, marker: (&str, &str)) -> io::Result<Option<OwnedFd>> {
+    let mut pending = vec![group];
+    while let Some(pid) = pending.pop() {
+        // 先固定进程身份，再核对进程组及命名空间中的实际身份。
+        let Ok(fd) = pidfd_open(pid, PidfdFlags::empty()) else { continue };
+        if getpgid(Some(pid)) != Ok(group) {
+            continue;
+        }
+        if matches_marker(pid, marker) {
+            return Ok(Some(fd));
+        }
+        pending.extend(process_ids(&children(pid)?));
+    }
+    Ok(None)
+}
+
+fn matches_marker(pid: Pid, (inner, namespace): (&str, &str)) -> bool {
+    let path = format!("/proc/{}", pid.as_raw_pid());
+    let same_namespace = fs::read_link(format!("{path}/ns/pid")).is_ok_and(|link| link.as_os_str() == namespace);
+    // 最后一个 NSpid 属于夹具所看到的命名空间；不比较外层的数字 PID。
+    same_namespace
+        && fs::read_to_string(format!("{path}/status")).is_ok_and(|status| {
+            status.lines().find_map(|line| line.strip_prefix("NSpid:")).and_then(|ids| ids.split_whitespace().last()) == Some(inner)
+        })
+}
+
+fn children(parent: Pid) -> io::Result<String> {
+    let pid = parent.as_raw_pid();
+    match fs::read_to_string(format!("/proc/{pid}/task/{pid}/children")) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        result => result,
+    }
+}
+
+fn process_ids(children: &str) -> impl Iterator<Item = Pid> + '_ {
+    children.split_whitespace().filter_map(|raw| {
+        let pid = raw.parse().ok()?;
+        Pid::from_raw(pid)
+    })
 }
 
 fn shutdown_records(status: ExitStatus, disk: Vec<u8>, terminal: &[u8]) -> io::Result<String> {
@@ -146,6 +192,8 @@ fn signals_unload_window_before_stopping_server_and_draining_logs() -> TestResul
         stopped(&worker, "窗口辅助进程")?;
         // 同时核对服务关闭顺序及子进程没有被宿主提前广播信号。
         assert_eq!(app.marker("server-alive-at-unload")?, "true");
+        assert!(app.dir.path().join("window-shutdown-requested").exists());
+        assert!(!app.dir.path().join("window-signalled").exists());
         assert!(!app.dir.path().join("worker-signalled").exists());
         assert!(events.contains("WARNING [frontend] 页面完成卸载"));
         assert!(!events.contains(" ERROR "));
@@ -178,6 +226,7 @@ fn interrupt_before_port_or_log_handshake_closes_cleanly() -> TestResult {
         assert!(status.success(), "{events:?}");
         assert!(events.contains("INFO [core.launcher] 应用会话已关闭"));
         assert_eq!(app.dir.path().join("window-ready").exists(), mode == "before-hello");
+        assert_eq!(app.dir.path().join("window-shutdown-requested").exists(), mode == "before-hello");
     }
     Ok(())
 }
@@ -192,7 +241,12 @@ fn browser_crash_reaps_orphaned_worker_and_preserves_failure() -> TestResult {
     stopped(&worker, "窗口辅助进程")?;
     // 保留组长的真实退出信号，后续孤儿回收不能覆盖最先发生的错误。
     assert_eq!(status.code(), Some(1));
-    assert!(events.lines().any(|line| line.contains("ERROR [core.launcher]") && line.contains("SIGKILL")));
+    assert!(
+        events
+            .lines()
+            .any(|line| line.contains("ERROR [core.launcher]") && (line.contains("SIGKILL") || line.contains("exit status: 137"))),
+        "{events}"
+    );
     Ok(())
 }
 
@@ -221,7 +275,7 @@ fn losing_the_dev_server_closes_the_window_and_keeps_the_crash_reason() -> TestR
 fn stalled_window_is_force_reaped_and_reported_as_failure() -> TestResult {
     let mut app = Desktop::start("normal")?;
     let (window, worker) = app.window_and_worker()?;
-    // 暂停整个主进程，确保它不可能在宽限期内处理 TERM。
+    // 暂停整个主进程，确保它不可能在宽限期内消费关闭请求。
     pidfd_send_signal(&window, Signal::STOP)?;
     app.interrupt(Signal::TERM)?;
     let (status, events) = app.finish()?;

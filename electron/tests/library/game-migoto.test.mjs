@@ -1,30 +1,18 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
-import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { link, mkdir, readFile, rename, rm, symlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import test from 'node:test'
-import { planGame } from '../../library/game-runtime/execute.mjs'
+import { planGame, runPayload } from '../../library/game-runtime/execute.mjs'
 import { launchWithMigotoCompiler, prepareMigoto, windowsPath } from '../../library/game-runtime/migoto.mjs'
-import { deploymentFiles, migotoPaths } from '../../library/game-runtime/migoto-layout.mjs'
+import { deploymentFiles, migotoPaths, stageMigotoFiles } from '../../library/game-runtime/migoto-layout.mjs'
 import { readLaunchRequest } from '../../library/game-runtime/request.mjs'
+import { assertMissing, fixtureFile, fixtureIo, fixtureWorkspace, readFixtureJson } from './game-runtime-files.mjs'
 
-async function workspace(t) {
-  const path = await mkdtemp(join(tmpdir(), 'ssmt4-migoto-'))
-  // 所有资源写入均落在独占目录，测试不会读取活动的 3DMigoto 配置。
-  t.after(() => rm(path, { recursive: true, force: true }))
-  return path
-}
-
-async function artifact(path, content = 'fixture') {
-  // 不执行测试中的 PE 占位文件；只核对交付给 Proton 的启动计划。
-  try {
-    await mkdir(dirname(path), { recursive: true })
-    await writeFile(path, content, { mode: 0o700 })
-  } catch (cause) {
-    throw new Error(`无法在临时工作区准备 ${path}`, { cause })
-  }
-}
+// 所有资源写入均落在独占目录，测试不会读取活动的 3DMigoto 配置。
+const workspace = t => fixtureWorkspace(t, 'ssmt4-migoto-')
+// 不执行测试中的 PE 占位文件；只核对交付给 Proton 的启动计划。
+const artifact = (path, content = 'fixture') => fixtureFile(path, content, 0o700)
 
 test('两级开关决定是否将已登记游戏入口换成同一 Proton 中的 Bridge', async t => {
   // 游戏编号超过 JS 安全整数范围时也不能写入别的任务。
@@ -49,17 +37,19 @@ test('两级开关决定是否将已登记游戏入口换成同一 Proton 中的
   assert.equal(modded.windowsArgv[1], '--config')
   assert.ok(!modded.windowsArgv.includes(app))
   assert.deepEqual(modded.bridge.config.game.start_args, ['"value with spaces"', '-krqlv=hd', '""', '-dx11'])
-  assert.equal(modded.bridge.config.paths.mod_folder.replaceAll('\\', '/'), `Z:${root}/Game/${taskId}/Mod`)
+  assert.deepEqual(Object.keys(modded.bridge.config).sort(), ['backend', 'game', 'migoto', 'paths', 'schemaVersion'])
+  assert.deepEqual(modded.bridge.config.migoto, { use_hook: false })
+  assert.equal(modded.bridge.paths.mods, join(root, 'Game', taskId, 'Mod'))
   // 游戏只收到 DX11 开关；Proton 及图形组件的配置仍与普通启动一致。
   assert.equal(modded.files.proton, tool)
   assert.equal(modded.env.VKD3D_CONFIG, 'dxr')
+  // DX11 开关由导入器选定，不能把 WWMI 的参数沿用到其他游戏。
   for (const [importer, flag] of [['zzmi', '-use-d3d11'], ['efmi', '-force-d3d11'], ['srmi', '-force-d3d11']]) {
     const { bridge } = await preview(true, { ...migoto, importer })
     assert.deepEqual(bridge.config.game.start_args, ['"value with spaces"', '-krqlv=hd', '""', flag])
   }
   // 预览不部署包、创建目录或启动任何进程。
-  const configFile = readFile(modded.bridge.path)
-  await assert.rejects(configFile, { code: 'ENOENT' })
+  await assertMissing(modded.bridge.path, readFile)
 })
 
 test('外部游戏仅用已登记入口加载 Mod，工作区不会跟随正文映射', async t => {
@@ -70,7 +60,7 @@ test('外部游戏仅用已登记入口加载 Mod，工作区不会跟随正文�
   for (const path of [executable, other, join(tool, 'proton'), join(tool, 'toolmanifest.vdf'), join(target.prefix, 'fixture')]) {
     await artifact(path)
   }
-  await symlink(external, target.gameDir)
+  await fixtureIo(symlink, external, target.gameDir)
   const migoto = { dataDir: root, taskId, importer: 'wwmi', options: { arguments: '', priority: 'normal' } }
   const config = launch => readLaunchRequest({ launch: { migotoEnabled: true, ...launch },
     runtime: { proton: { version: 'custom', directory: tool, pressureVessel: false } } })
@@ -82,8 +72,9 @@ test('外部游戏仅用已登记入口加载 Mod，工作区不会跟随正文�
   assert.equal(files.cwd, dirname(executable))
   assert.equal(files.prefix, target.prefix)
   assert.equal(bridge.config.paths.game_folder.replaceAll('\\', '/'), `Z:${dirname(executable)}`)
-  assert.equal(bridge.config.paths.mod_folder.replaceAll('\\', '/'), `Z:${task}/Mod`)
-  assert.equal(bridge.config.paths.shader_fixes_folder.replaceAll('\\', '/'), `Z:${task}/ShaderFixes`)
+  assert.equal(bridge.paths.mods, join(task, 'Mod'))
+  assert.equal(bridge.paths.shaders, join(task, 'ShaderFixes'))
+  assert.deepEqual(Object.keys(bridge.config.paths).sort(), ['game_exe', 'game_folder', 'importer_folder'])
   // 即使另一份 EXE 同名、可读，也不能获得此游戏的导入器。
   await assert.rejects(preview({ executable: other }), /仅支持此游戏登记的 Windows 入口/)
   await assert.rejects(preview({ cwd: dirname(other) }), /工作目录必须位于已登记的外部游戏根内/)
@@ -120,10 +111,10 @@ test('官方启动链交给 Bridge 两个不同的入口，并绑定到已登记
     assert.deepEqual((await planGame(root, { config, target })).windowsArgv, [launcher])
   }
   const linked = join(gameDir, 'linked.exe')
-  await symlink(other, linked)
+  await fixtureIo(symlink, other, linked)
   const alias = join(gameDir, 'launcher-alias.exe')
   // 路径别名不得让启动器以本体身份进入 Windows 等待逻辑。
-  await link(launcher, alias)
+  await fixtureIo(link, launcher, alias)
   for (const publisherBody of [undefined, launcher, alias, linked, join(root, 'missing.exe')]) {
     // 丢失或被替换时不得把启动器当成可用的后备目标。
     await assert.rejects(planGame(root, { config, target: c, migoto: { ...migoto, publisherBody } }), /需要已登记且可读取的游戏本体 EXE/)
@@ -142,31 +133,35 @@ test('Mod 进程看到签名编译器但读不到禁用 Mod，普通进程仍看
   await artifact(target, 'Wine builtin')
   const disabledMods = join(root, '.Mod'), stored = join(disabledMods, 'disabled.ini')
   await artifact(stored, 'disabled mod')
-  await symlink('.', join(prefix, 'pfx'))
+  const ini = await artifact(join(root, 'session.ini'), 'session overrides')
+  const template = await artifact(join(root, 'template.ini'), 'issued template')
+  await fixtureIo(symlink, '.', join(prefix, 'pfx'))
   await artifact(join(libraries, name), 'XXMI compiler')
   const run = ({ command: [exe, ...args], env }) => spawnSync(exe, args, { env, encoding: 'utf8' })
   // 由命名空间内的进程读取真实映射，而不是只断言包装命令的参数。
   const command = [process.execPath, '-e', `const fs = require('node:fs'); console.log(fs.readFileSync(process.argv[1], 'utf8'));
-    console.log(process.env.WINEDLLOVERRIDES); console.log(fs.existsSync(process.argv[2]))`, target, stored]
+    console.log(process.env.WINEDLLOVERRIDES); console.log(fs.existsSync(process.argv[2]));
+    console.log(fs.readFileSync(process.argv[3], 'utf8'))`, target, stored, template]
   const plan = { files: { prefix }, command, env: { ...process.env, WINEDLLOVERRIDES: 'd3dcompiler_47=b;dxgi=n,b' } }
-  const modded = run(await launchWithMigotoCompiler({ ...plan, bridge: { paths: { libraries, disabledMods } } }))
+  const modded = run(await launchWithMigotoCompiler({ ...plan, bridge: { ini, paths: { libraries, disabledMods, ini: template } } }))
   assert.equal(modded.status, 0, modded.stderr)
-  assert.equal(modded.stdout, 'XXMI compiler\nd3dcompiler_47=b;dxgi=n,b;d3dcompiler_47=n\nfalse\n')
+  assert.equal(modded.stdout, 'XXMI compiler\nd3dcompiler_47=b;dxgi=n,b;d3dcompiler_47=n\nfalse\nsession overrides\n')
   // 同一前缀的普通启动不会继承挂载或 DLL 选择。
   const ordinary = run(await launchWithMigotoCompiler(plan))
   assert.equal(ordinary.status, 0, ordinary.stderr)
-  assert.equal(ordinary.stdout, 'Wine builtin\nd3dcompiler_47=b;dxgi=n,b\ntrue\n')
+  assert.equal(ordinary.stdout, 'Wine builtin\nd3dcompiler_47=b;dxgi=n,b\ntrue\nissued template\n')
 })
 
 test('已有游戏配置或未签名的运行库不能被当成可部署资源', async t => {
   const root = await workspace(t), paths = migotoPaths(root, '42')
-  // Bridge 会尝试备份已存在的 INI；执行器必须先拦截，不覆盖用户资产。
+  // 与游戏入口不同的工作目录也不能隐藏正文旁的冲突；Linux 和 Windows 都不得改名备份。
+  const files = { executable: join(paths.game, 'game.exe'), cwd: root }
   const ini = join(paths.game, 'D3DX.INI')
   await artifact(ini, '用户配置')
-  await assert.rejects(prepareMigoto({ paths }, paths.game), /已存在 d3dx.ini/)
-  const userIni = await readFile(ini, 'utf8')
+  await assert.rejects(prepareMigoto({ paths }, files), /已存在 d3dx.ini/)
+  const userIni = await fixtureIo(readFile, ini, 'utf8')
   assert.equal(userIni, '用户配置')
-  await rm(ini)
+  await fixtureIo(rm, ini)
   const options = { executable: join(root, 'Bridge.exe'), packageDirectory: join(root, 'package'), libraryDirectory: join(root, 'XXMI') }
   // 保留正常的包布局，只破坏签名这一项，验证失败位置确实是验签。
   for (const name of ['d3d11.dll', 'd3dcompiler_47.dll', '3dmloader.dll']) await artifact(join(root, 'XXMI', name), 'not signed')
@@ -175,9 +170,11 @@ test('已有游戏配置或未签名的运行库不能被当成可部署资源',
   await artifact(join(root, 'package', 'Core', 'config.ini'), '[Constants]')
   await artifact(join(root, 'package', 'd3dx.ini'), '[Loader]')
   await artifact(options.executable, '不应复制的 Bridge')
-  await assert.rejects(prepareMigoto({ paths, options }, paths.game), /签名无效/)
-  const deployedBridge = readFile(paths.bridge)
-  await assert.rejects(deployedBridge, { code: 'ENOENT' })
+  await assert.rejects(prepareMigoto({ paths, options, importer: 'wwmi' }, files), /先.*部署/)
+  const stage = join(root, 'stage')
+  await fixtureIo(mkdir, stage)
+  await assert.rejects(stageMigotoFiles(paths, stage, options, { importerId: 'wwmi' }), /签名无效/)
+  await assertMissing(paths.bridge, readFile)
 })
 
 test('部署清单登记库、INI 和目录链接，不包含用户 Mod 文件', async t => {
@@ -186,9 +183,61 @@ test('部署清单登记库、INI 和目录链接，不包含用户 Mod 文件',
   await artifact(join(paths.importer, 'Core', 'commands.ini'))
   await artifact(join(paths.libraries, 'd3d11.dll'))
   await artifact(join(paths.mods, 'personal.ini'))
-  await symlink(paths.mods, join(paths.importer, 'Mods'))
-  const record = await deploymentFiles(paths.task, 'WWMI')
+  await fixtureIo(symlink, paths.mods, join(paths.importer, 'Mods'))
+  const record = await deploymentFiles(paths.task)
   assert.deepEqual(record.installed, ['Importer/Core/commands.ini', 'Importer/Mods', 'Importer/d3dx.ini',
-    'XXMI/d3d11.dll', 'bridge-config.json', 'deployment.json'])
-  assert.ok(record.bridgeOutputs.includes('Importer/d3dcompiler_47.dll'))
+    'XXMI/d3d11.dll', 'deployment.json'])
+  assert.deepEqual(record.bridgeOutputs, [])
 })
+
+test('Linux 发布已验签的 DX11 启动快照，Proton 只收到 Bridge，不收到桌面私有数据',
+  { skip: !process.env.SSMT4_TEST_XXMI_DIR && '需要正式 XXMI 签名夹具' }, async t => {
+    const root = await workspace(t), paths = migotoPaths(root, '42'), prefix = join(paths.game, 'Prefix')
+    const tool = join(root, 'Proton'), gameDir = join(paths.game, 'body'), seen = join(root, 'started')
+    const target = { gameDir, entry: 'Registered Game.exe', prefix }
+    const options = { executable: join(root, 'Bridge.exe'), packageDirectory: join(root, 'package'),
+      libraryDirectory: process.env.SSMT4_TEST_XXMI_DIR, method: 'direct', priority: 'normal', arguments: '', delay: 375, timeout: 60 }
+    // 兼容层只读取实际交给它的参数，不执行夹具游戏或任何 DLL。
+    await artifact(join(tool, 'proton'), `#!/bin/sh
+case "$2" in *reg.exe) exit 0;; esac
+[ "$2" = "$EXPECTED_BRIDGE" ] && [ "$3" = --config ] && [ "$#" = 4 ] && [ -z "\${SSMT4_GAME_DISPLAY_SIZE+x}" ] || exit 65
+printf '%s' "$2" > "$SEEN"
+`)
+    await artifact(join(tool, 'toolmanifest.vdf'))
+    await artifact(join(gameDir, target.entry), 'game remains unchanged')
+    await artifact(join(prefix, 'drive_c/windows/system32/d3dcompiler_47.dll'), 'prefix remains unchanged')
+    await artifact(join(options.packageDirectory, 'Core/base.ini'), '[Constants]\n')
+    const template = '[Loader]\nloader = upstream.exe\n'
+    await artifact(join(options.packageDirectory, 'd3dx.ini'), template)
+    await artifact(options.executable)
+    await fixtureIo(mkdir, paths.disabledMods)
+    const stage = join(root, 'stage')
+    await fixtureIo(mkdir, stage)
+    await stageMigotoFiles(paths, stage, options, { importerId: 'efmi' })
+    await fixtureIo(mkdir, paths.root)
+    await fixtureIo(rename, stage, paths.task)
+    const config = readLaunchRequest({ runtime: { proton: { version: 'custom', directory: tool, pressureVessel: false } },
+      launch: { migotoEnabled: true, env: [{ key: 'EXPECTED_BRIDGE', value: paths.bridge }, { key: 'SEEN', value: seen }] } })
+    const migoto = { dataDir: root, taskId: '42', importer: 'efmi', options }
+    const plan = await planGame(root, { config, target, migoto })
+    // 注入本次 Linux 显示探测的结果；后续测试仍使用原进程环境。
+    const before = process.env.SSMT4_GAME_DISPLAY_SIZE
+    process.env.SSMT4_GAME_DISPLAY_SIZE = '2400x1350'
+    t.after(() => { if (before === undefined) delete process.env.SSMT4_GAME_DISPLAY_SIZE; else process.env.SSMT4_GAME_DISPLAY_SIZE = before })
+    await fixtureIo(mkdir, plan.bridge.runtimeDir, { mode: 0o700 })
+    t.after(() => fixtureIo(rm, plan.bridge.runtimeDir, { recursive: true, force: true }))
+    await runPayload(plan, { target }, {})
+    assert.equal(await fixtureIo(readFile, seen, 'utf8'), paths.bridge)
+    const { signatures, ...sent } = await readFixtureJson(plan.bridge.path)
+    assert.deepEqual(sent, plan.bridge.config)
+    const release = await readFixtureJson(join(options.libraryDirectory, 'Manifest.json'))
+    for (const name of ['3dmloader.dll', 'd3d11.dll', 'd3dcompiler_47.dll']) assert.equal(signatures[name], release.signatures[name])
+    const ini = await fixtureIo(readFile, plan.bridge.ini, 'utf8')
+    for (const setting of ['target = Registered Game.exe', 'loader = ssmt4-bridge.exe', 'dll_initialization_delay = 375', 'screen_width = 2400', 'screen_height = 1350']) {
+      assert.ok(ini.includes(setting), setting)
+    }
+    assert.equal(await fixtureIo(readFile, paths.ini, 'utf8'), template)
+    await assertMissing(join(paths.task, 'bridge-config.json'), readFile)
+    assert.equal(await fixtureIo(readFile, join(gameDir, target.entry), 'utf8'), 'game remains unchanged')
+    assert.equal(await fixtureIo(readFile, join(prefix, 'drive_c/windows/system32/d3dcompiler_47.dll'), 'utf8'), 'prefix remains unchanged')
+  })

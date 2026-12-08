@@ -26,7 +26,7 @@ use std::{
 
 mod restore;
 mod witness;
-pub(crate) use restore::{preflight, publish, restore, resumable};
+pub(crate) use restore::{preflight, preflight_write, publish, restore, resumable};
 
 pub(crate) const KIND: &str = "installed-game";
 const PLAN: &str = "plan.json";

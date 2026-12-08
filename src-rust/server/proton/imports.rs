@@ -46,7 +46,9 @@ pub(super) fn forget(path: &Path) -> io::Result<()> {
 }
 
 pub(super) fn paths() -> io::Result<Vec<PathBuf>> {
-    let db = database()?;
+    let config =
+        crate::server::filesystem::locations::read_config_root()?.ok_or_else(|| io::Error::other("业务数据库缺失，禁止自动重建"))?;
+    let db = crate::server::database::Database::open_read_only_in(&config).map_err(io::Error::other)?;
     registered_paths(db.read_connection().map_err(io::Error::other)?)
 }
 

@@ -5,7 +5,8 @@ import { webAddress } from '../../shared/web-address.ts'
 export const browserRecords = browserStorageTools(webAddress, runtime)
 
 type Phase = 'start' | 'check' | 'close'
-type BrowserReply = { mode?: 'normal' | 'recovery', change?: string | null, ok?: true, operationId?: string }
+type BrowserReply = { mode?: 'normal' | 'recovery', needsAttention?: true, resourcePending?: true,
+  change?: string | null, ok?: true, operationId?: string }
 // 只传角色及投影内容；存储键和原始秘密留在 Chromium 档案内。
 type StorageChange = { role: string, before: unknown, after: unknown }
 type WriteReceipt<T> = { role: string, change: string | null, read: () => unknown, value: T }
@@ -25,14 +26,22 @@ export class BrowserSaveUnprotected<T = unknown> extends Error {
   }
 }
 
-export function browserStorageBridge() {
-  return typeof window !== 'undefined' ? window.ssmt4BrowserStorage : undefined
+export function browserStorageBridge(writing = false) {
+  if (typeof window === 'undefined') return
+  // 临时救援窗口没有观测桥，不能因此进入普通网页的持久化后备路径。
+  if (writing && window.ssmt4Desktop?.recovery) throw new Error('BROWSER_STORAGE_WRITE_UNAVAILABLE')
+  return window.ssmt4BrowserStorage
 }
 
 let registered: BrowserStorageBridge | undefined
 let started: BrowserStorageBridge | undefined
 let closing: BrowserStorageBridge | undefined
 let inFlight: Promise<unknown> = Promise.resolve()
+
+// 封存开始后不再排入后台校验，避免重查与退出互相等待。
+export function browserStorageClosing() {
+  return !!closing && closing === browserStorageBridge()
+}
 
 // 页面内排队，桌面的同源窗口之间再由 Web Locks 串行比较和写入。
 async function queue<T>(action: () => Promise<T>): Promise<T> {
@@ -72,7 +81,7 @@ export async function checkBrowserStorage(phase: Phase) {
     const reply = await bridge.request(phase, snapshot)
     if (!reply?.mode) throw new Error('BROWSER_STORAGE_CHECK_UNAVAILABLE')
     if (phase === 'start' && reply.mode === 'normal') started = bridge
-    return { mode: reply.mode }
+    return { mode: reply.mode, needsAttention: reply.needsAttention, resourcePending: reply.resourcePending }
   })
 }
 
@@ -118,7 +127,7 @@ function writeLocal<T>(bridge: BrowserStorageBridge, { role, key, text, value }:
 
 // 网页预览没有桌面握手，沿用原有草稿键和同步 localStorage 写法。
 export function writeDraftStorage(key: string, text: string) {
-  const bridge = browserStorageBridge()
+  const bridge = browserStorageBridge(true)
   if (!bridge) return localStorage.setItem(key, text)
   const role = browserRecords.localRole(key)
   if (!role?.startsWith('draft:')) throw new Error('BROWSER_STORAGE_INVALID')
@@ -126,7 +135,7 @@ export function writeDraftStorage(key: string, text: string) {
 }
 
 export function writeModPreferenceStorage<T>(key: string, text: string, value: T) {
-  const bridge = browserStorageBridge()
+  const bridge = browserStorageBridge(true)
   if (bridge) return writeLocal(bridge, { role: 'mod-preferences', key, text, value })
   window.localStorage.setItem(key, text)
   return value

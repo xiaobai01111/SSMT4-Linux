@@ -57,12 +57,18 @@ def confirm(host, job):
     # 前台尚未许可时，新 Prefix 不应已经出现一个向导窗口。
     seen = subprocess.run(['xdotool', 'search', '--onlyvisible', '--name', '^SSMT4 Fixture Setup:'], stdout=subprocess.PIPE)
     assert seen.returncode == 1, seen.stdout
+    authorize(host, job)
+    return window()
+
+
+def authorize(host, job):
     details = host.value('installerDetails', jobId=job)
     assert details['windowsDir'] == 'G:\\' + FOLDER, details
     # 显示给用户的运行时来自本机扫描；不要把 PROTONPATH 或安装器路径作为 RPC 参数提交。
     (runtime,) = details['runtimes']
-    host.value('confirmInstaller', jobId=job, runtimeKey=runtime['key'])
-    return window()
+    row = host.value('confirmInstaller', jobId=job, runtimeKey=runtime['key'])
+    assert (row['jobId'], row['phase']) == (job, 'running_installer'), row
+    return runtime['key']
 
 
 def verify_installation(fx, host, job):

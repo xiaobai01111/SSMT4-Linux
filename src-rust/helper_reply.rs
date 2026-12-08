@@ -2,7 +2,7 @@
 //! 桌面通过 stderr 取回对应诊断并交给会话写者。
 use ssmt4_linux::{
     UiIssue,
-    logging::{Event, Level, valid_operation},
+    logging::{Event, Level, public_text, valid_operation},
 };
 use std::{
     env,
@@ -17,6 +17,9 @@ static START: OnceLock<Instant> = OnceLock::new();
 
 pub(super) fn start() {
     START.get_or_init(Instant::now);
+    if let Some(id) = operation_id() {
+        ssmt4_linux::logging::install_helper_panic(id);
+    }
 }
 
 fn context(error: &io::Error, id: String) -> Event {
@@ -43,16 +46,17 @@ fn label(arg: Option<OsString>, default: &str) -> String {
         .unwrap_or_else(|| default.into())
 }
 
+fn operation_id() -> Option<String> {
+    // CLI 保留原回执和 panic hook；桌面助手必须同时带两个标记。
+    env::var_os("SSMT4_NATIVE_LOG_PIPE")?;
+    env::var("SSMT4_OPERATION_ID").ok().filter(|v| valid_operation(v))
+}
+
 pub(super) fn finish(result: io::Result<()>) -> ExitCode {
     let Err(error) = result else {
         return ExitCode::SUCCESS;
     };
-    let id = env::var("SSMT4_OPERATION_ID").ok().filter(|v| valid_operation(v));
-    // CLI 保留原始回执格式；
-    // 双标记只由需要转发事件的桌面助手设置。
-    if let Some(id) = id
-        && env::var_os("SSMT4_NATIVE_LOG_PIPE").is_some()
-    {
+    if let Some(id) = operation_id() {
         // 业务回执需先于异步诊断提交，桌面据此区分操作失败与日志采集异常。
         if let Some(issue) = UiIssue::from_io(&error) {
             #[derive(serde::Serialize)]
@@ -71,7 +75,17 @@ pub(super) fn finish(result: io::Result<()>) -> ExitCode {
         }
         context(&error, id).record();
     } else {
-        eprintln!("{error}");
+        // 直接运行的助手没有会话写者；仍报告已知安全的业务原因和错误类别。
+        let message = error.to_string();
+        let public = public_text(&message);
+        if public == message {
+            eprintln!("{public}");
+        } else {
+            eprintln!("原生助手操作失败 [NATIVE_HELPER, {:?}]：{public}", error.kind());
+        }
     }
     ExitCode::FAILURE
 }
+
+#[cfg(test)]
+mod panic_tests;

@@ -88,7 +88,7 @@ fn fingerprint(sources: &[u8], arch: &str) -> String {
 // 清理下载目录不能拆散对同一缓存行的串行保护。
 fn lock_kind(kind: Kind) -> io::Result<File> {
     let dirs = UserDirs::current()?;
-    let locks = task_cache::child(&dirs.open_config_dir(&dirs.open_data_dir()?)?, ".catalog-locks".as_ref())?;
+    let locks = task_cache::child(&dirs.open_config_root()?, ".catalog-locks".as_ref())?;
     let lock = task_cache::child(&locks, kind.directory().as_ref())?;
     lock.lock()?;
     Ok(lock)
@@ -130,7 +130,11 @@ impl Snapshot {
 
 impl Cache {
     pub fn for_sources(kind: Kind) -> io::Result<Self> {
-        let layout = locations::storage_session(false)?;
+        let layout = locations::writer_session()?;
+        if crate::development_resources().is_none() {
+            // 数据根不可用时不在独立配置盘留下该次目录锁。
+            UserDirs::current()?.open_data_dir()?;
+        }
         let lock = lock_kind(kind)?;
         let manifest = format!("{}/sources.toml", kind.config());
         let store = Store::for_user()?;

@@ -27,12 +27,18 @@ fn browser_payloads_exclude_invalid_and_private_fields() {
     let secret = json!({"formatVersion":1,"draft":{"launch":{"args":"--token secret"}}});
     assert!(validate("draft:preview", &secret).is_err());
     // 字段角色可以提示重新配置，但不会把真实值或占位符写回。
-    let draft = json!({
-        "formatVersion": 1,
-        "draft": {"launch":{"args":"--quiet"},"runtime":{"proton":{"fsync":false}}},
-        "needsConfiguration": ["environment"]
-    });
-    assert!(validate("draft:preview", &draft).is_ok());
+    for mode in ["dx12", "zzmidx12", "wwmi-dx12"] {
+        let draft = json!({
+            "formatVersion": 1,
+            "draft": {"launch":{"args":"--quiet","migotoMode":mode},"runtime":{"proton":{"fsync":false}}},
+            "needsConfiguration": ["environment"]
+        });
+        assert!(validate("draft:preview", &draft).is_ok());
+    }
+    for mode in ["efmi-vulkan", "wwmi-dx12-rt"] {
+        let invalid_mode = json!({"formatVersion":1,"draft":{"launch":{"migotoMode":mode}}});
+        assert!(validate("draft:preview", &invalid_mode).is_err());
+    }
 }
 
 #[test]

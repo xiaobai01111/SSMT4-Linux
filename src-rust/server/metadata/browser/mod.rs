@@ -10,6 +10,7 @@ mod observation;
 mod offline;
 mod payload;
 mod projection;
+mod rebuild;
 mod restore;
 mod worker;
 
@@ -18,11 +19,16 @@ mod tests;
 
 pub(super) use capture::capture;
 pub(super) use command::command;
-pub(super) use identity::{is_kind, supports_deletion};
-pub(super) use offline::{closing, maintenance, remember_offline};
+pub(super) use identity::{Profile, is_kind, startup_profile, supports_deletion};
+pub(super) use offline::{active as offline_active, closing, maintenance, remember_offline};
+pub(crate) use rebuild::relocate_browser_profile;
+pub(super) use rebuild::{HELD_REASON, PROFILE_PLAN, ProfilePlan, ProfilePreview, apply_profile, preview_profile};
+pub(super) use rebuild::{compensation_issue, compensation_root};
 pub(super) use restore::{preflight, restore};
 
 const UNAVAILABLE: &str = "无法在已登记的 Chromium 档案与来源中核对数据";
+// 活动页已发现差异时，请求下一轮进入独占复核；这不是恢复授权或新的可信值。
+const RECOVERY_ORIGIN: &str = "browserRecoveryOrigin";
 
 fn unavailable() -> std::io::Error {
     super::invalid(UNAVAILABLE)

@@ -5,6 +5,7 @@ import { lineCapture } from './line-capture.mjs'
 import { nativeSettings } from './native-settings.mjs'
 import { captureRawOutput } from './raw-output.mjs'
 import { redirectedFiles } from './redirected-files.mjs'
+import { hidden } from './public-values.mjs'
 
 const priorityText = /(?:\berr(?:or)?\b|\bfatal\b|VK_ERROR_DEVICE_LOST|wine: Unhandled)/i
 const severe = new Set(['ERROR', 'FATAL'])
@@ -21,8 +22,9 @@ class FrameTransport {
   priority = 0
 
   // 同一个传输实例同时服务于管道和受管文件，避免它们分别耗完一份配额。
-  constructor(output) {
+  constructor(output, isPrivate) {
     this.output = output
+    this.isPrivate = isPrivate
     output.on('error', () => { this.lost = true })
     output.on('drain', () => { this.blocked = false })
   }
@@ -75,14 +77,15 @@ async function captureInputs(plan, settings, output) {
   // 配置探测与文件采集彼此独立；其中一个失败不应打断游戏的原始启动过程。
   const native = capture ? await nativeSettings(plan, settings).catch(() => ({ env: plan.env, fields: { nativeSettingsUnavailable: true } }))
     : { env: plan.env, fields: { captureUnavailable: true } }
-  const sink = new FrameTransport(output)
+  const snapshot = launchSnapshot(plan, native.env, native.fields.requested ?? [])
+  const sink = new FrameTransport(output, snapshot.isPrivate)
   // 受管文件和快照使用同一个最终环境，不能回退到启动前的旧值。
   const tail = capture ? await redirectedFiles({ ...plan, env: native.env }, sink).catch(() => { sink.gap() }) : undefined
-  return { capture, native, sink, tail }
+  return { capture, native, sink, tail, snapshot }
 }
 
-function graphicsFields({ files, config }, env) {
-  const fields = { protonDirectoryName: programName(files.proton), stagedProton: env.PROTONPATH !== files.proton }
+function graphicsFields({ files, config }, env, isPrivate) {
+  const fields = { protonDirectoryName: programName(files.proton, isPrivate), stagedProton: env.PROTONPATH !== files.proton }
   const disabled = config.runtime.dxvk.version === 'disabled'
   // 这是启动选择而不是加载证据；部分架构可能仍使用 Proton 自带 DLL。
   for (const kind of ['dxvk', 'vkd3d']) {
@@ -90,21 +93,30 @@ function graphicsFields({ files, config }, env) {
     fields[kind + 'Mode'] = disabled || config.runtime[kind].version === 'disabled'
       || (kind === 'vkd3d' && config.runtime.proton.disableD3d12) ? 'disabled'
       : files.graphics[kind] ? 'selected' : 'bundled'
-    if (selection) fields[kind + 'Selection'] = selection
+    if (selection) fields[kind + 'Selection'] = isPrivate(selection) ? hidden : selection
   }
   return fields
 }
 
-function launchFields(plan, native, target) {
-  const { entryInPrefix } = plan.files
-  const fields = { ...native.fields, runtime: plan.config.runtime.mode, kernelRelease: release(), architecture: process.arch,
-    executableName: programName(plan.files.executable),
+function prefixKind({ files, config }) {
+  if (!files.prefix) return 'none'
+  return !files.entryInPrefix && config.launch.prefix ? 'custom' : 'managed'
+}
+
+function launchFields(plan, { native, snapshot }, target) {
+  const { isPrivate } = snapshot
+  const kernel = release()
+  const fields = { ...native.fields, runtime: plan.config.runtime.mode, kernelRelease: isPrivate(kernel) ? hidden : kernel, architecture: process.arch,
+    executableName: programName(plan.files.executable, isPrivate),
     argumentCount: plan.command.length - 1, customEnvironmentCount: plan.config.launch.env.length,
-    prefixKind: plan.files.prefix ? (!entryInPrefix && plan.config.launch.prefix ? 'custom' : 'managed') : 'none',
+    prefixKind: prefixKind(plan),
     // 有包装器时 PID 仅指向实际 spawn 的命令，不代表容器内 Win32 游戏进程。
     commandRole: plan.commandRole }
-  if (plan.proton) Object.assign(fields, graphicsFields(plan, native.env))
-  if (target?.version && (entryInPrefix || !plan.config.launch.executable)) fields.applicationVersion = target.version
+  if (fields.protonBuild && isPrivate(fields.protonBuild)) delete fields.protonBuild
+  if (plan.proton) Object.assign(fields, graphicsFields(plan, native.env, isPrivate))
+  if (target?.version && (plan.files.entryInPrefix || !plan.config.launch.executable)) {
+    fields.applicationVersion = isPrivate(target.version) ? hidden : target.version
+  }
   return fields
 }
 
@@ -134,9 +146,10 @@ class ChildOutput {
 }
 
 // 配置仅来自 Rust 的实际启动请求；游戏和脚本没有此协议流的写端。
-export async function diagnostics(plan, settings, target, output = process.stdout, deferCounts = false) {
-  const { capture, native, sink, tail } = await captureInputs(plan, settings, output)
-  const fields = launchFields(plan, native, target)
+export async function diagnostics(plan, settings, target = null, output = process.stdout, deferCounts = false) {
+  const inputs = await captureInputs(plan, settings, output)
+  const { capture, native, sink, tail, snapshot } = inputs
+  const fields = launchFields(plan, inputs, target)
   const raw = settings.rawOutput && await captureRawOutput(settings.rawOutput).catch(() => undefined)
   const streams = new ChildOutput()
   const sample = capture && ['TRACE', 'DEBUG'].includes(settings['application.resource'])
@@ -151,7 +164,7 @@ export async function diagnostics(plan, settings, target, output = process.stdou
     start(pid) {
       sink.writeFrame({ kind: 'start', pid, fields })
       // 启动页紧随可信 PID 帧，普通输出只能在这一边界后进入 Rust。
-      for (const event of launchSnapshot(plan, native.env, native.fields.requested ?? [])) sink.writeFrame({ kind: 'launch', event })
+      for (const event of snapshot.events()) sink.writeFrame({ kind: 'launch', event })
       if (sample) resourceTimer = resources(pid, sink)
     },
     attach(child) {

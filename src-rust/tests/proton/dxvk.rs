@@ -1,7 +1,7 @@
 //! 用隔离 HOME 验证独立的来源缓存和本地卸载授权。
 //! 不访问公网，避免影响用户的资源库，也不依赖上游发布是否可用。
 
-use super::{database, fixture, json, seed_resource_index};
+use super::{database, fixture, json, migrate_database, seed_resource_index};
 use std::{fs, io, path::Path, process::Command};
 use tempfile::tempdir;
 
@@ -15,6 +15,7 @@ fn helper(home: &Path, kind: &str) -> Command {
 #[test]
 fn refreshing_one_kind_preserves_the_other_cache() -> Result<(), Box<dyn std::error::Error>> {
     let home = tempdir()?;
+    migrate_database(home.path())?;
     seed_resource_index(home.path())?;
     let root = home.path().join(".SSMT4-Linux");
     for folder in ["Proton", "Dxvk", "Vkd3d"] {
@@ -46,6 +47,7 @@ fn refreshing_one_kind_preserves_the_other_cache() -> Result<(), Box<dyn std::er
 #[test]
 fn only_dxvk_receipts_authorize_dxvk_removal() -> io::Result<()> {
     let home = tempdir()?;
+    migrate_database(home.path())?;
     let directory = home.path().join(".SSMT4-Linux/dxvk/d7vk.1.2");
     fs::create_dir_all(&directory)?;
     let saved = "id='d7vk.1.2'\nversion='fixture'\nfamily='D7VK'\n";
@@ -72,6 +74,7 @@ fn only_dxvk_receipts_authorize_dxvk_removal() -> io::Result<()> {
 fn inaccessible_family_preserves_registration_until_it_returns() -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let home = tempdir()?;
+    migrate_database(home.path())?;
     let root = home.path().join(".SSMT4-Linux");
     let old = root.join("dxvk/tool.1.2");
     fs::create_dir_all(&old)?;

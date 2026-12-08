@@ -65,6 +65,13 @@ fn seed_resource_index(cwd: &Path) -> io::Result<()> {
     fixture(&parent.join("sources.toml"), "version = 1\nsources = []\n")
 }
 
+fn migrate_database(home: &Path) -> io::Result<()> {
+    // 用显式维护命令登记空布局并建库；查询和安装助手不能补建丢失的数据库。
+    let output = app(home, home, "db").arg("migrate").output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    Ok(())
+}
+
 #[test]
 fn live_toml_survives_template_changes_and_an_offline_refresh() -> io::Result<()> {
     let home = tempdir()?;
@@ -109,6 +116,7 @@ fn relocate(from: &Path, to: &Path) -> io::Result<()> {
 #[test]
 fn external_versions_and_directory_aliases_cannot_be_uninstalled() -> io::Result<()> {
     let home = tempdir()?;
+    migrate_database(home.path())?;
     let library = home.path().join(".SSMT4-Linux/proton");
     let external = home.path().join(".local/share/Steam/compatibilitytools.d/Other");
     discovery::tool(&external)?;
@@ -212,6 +220,7 @@ fn verify_legacy_proton(home: &Path, data: &Path) -> io::Result<()> {
 fn legacy_installations_migrate_offline_without_rewriting_receipts_or_finishing_jobs() -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempdir()?;
     let home = temp.path();
+    migrate_database(home)?;
     let data = home.join(".SSMT4-Linux");
     legacy_trees(&data)?;
     verify_legacy_proton(home, &data)?;
@@ -245,6 +254,7 @@ fn legacy_installations_migrate_offline_without_rewriting_receipts_or_finishing_
 fn rebuilt_registry_rediscovers_published_trees_in_place_and_refuses_unproven_copies() -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempdir()?;
     let home = temp.path();
+    migrate_database(home)?;
     let data = home.join(".SSMT4-Linux");
     let proton = data.join("Proton/已下架 %2F GE/v 1");
     discovery::tool(&proton)?;
@@ -253,7 +263,7 @@ fn rebuilt_registry_rediscovers_published_trees_in_place_and_refuses_unproven_co
     let launcher = proton.join("proton");
     let original = (fs::metadata(&proton)?.ino(), fs::metadata(&launcher)?.ino());
     let scan = || cli(home, "ui-proton", &["local"]);
-    // 首次扫描先正常建库；后续丢失的是曾有效的登记库，而不是未初始化状态。
+    // 先确认正常库能登记发布树；后面移开的是已有登记的数据库。
     assert!(by_id(&scan()?, "retired.5.42").is_some());
     let database_file = data.join("config/ssmt4.sqlite3");
     let backup = home.join("用户保留的数据库");
@@ -262,6 +272,7 @@ fn rebuilt_registry_rediscovers_published_trees_in_place_and_refuses_unproven_co
     let root = data.join("Proton/Retired");
     let outside = home.join("外部安装");
     discovery::unowned_copies(&root, &outside)?;
+    migrate_database(home)?;
     // 两次独立扫描要么都采用同一发布物，要么就暴露登记时复制或重复插入的问题。
     for _ in 0..2 {
         let list = scan()?;
@@ -301,6 +312,7 @@ fn rebuilt_registry_rediscovers_published_trees_in_place_and_refuses_unproven_co
 fn conflicting_target_preserves_old_tree_and_allows_other_versions() -> io::Result<()> {
     let temp = tempdir()?;
     let home = temp.path();
+    migrate_database(home)?;
     let data = home.join(".SSMT4-Linux");
     let occupied = data.join("Proton/Family/v1");
     // 目标由家族与版本共同冻结，碰到手动安装也不能只按发行版 ID 改写目标。

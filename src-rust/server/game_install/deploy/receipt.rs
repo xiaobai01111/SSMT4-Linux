@@ -9,7 +9,7 @@ use super::{
 };
 use crate::server::{
     download::object_identity,
-    filesystem::descriptor,
+    filesystem::{descriptor, storage_volume},
     game_install::{layout::RECEIPT, registry::Receipt},
 };
 use rustix::fs::{RenameFlags, renameat_with};
@@ -57,7 +57,7 @@ impl Proof {
     pub(super) fn install(&self, task: &File, root: &File, name: &str) -> io::Result<()> {
         disk::staged_name(STAGE, &self.initial)?;
         match disk::regular(task, self.initial.as_ref()) {
-            Ok(f) if object_identity(&f)? == self.file => {
+            Ok(f) if storage_volume::matches_packed(&f, self.file)? => {
                 renameat_with(task, self.initial.as_str(), root, name, RenameFlags::NOREPLACE)?;
             }
             // 源文件消失只允许重放已发布身份；
@@ -98,7 +98,7 @@ impl Proof {
 
     // 暂存和正式位置各自安全打开，之后共用同一份原始文件身份。
     fn check_identity(&self, file: File, name: &str) -> io::Result<File> {
-        if object_identity(&file)? != self.file {
+        if !storage_volume::matches_packed(&file, self.file)? {
             return Err(conflict(name));
         }
         Ok(file)

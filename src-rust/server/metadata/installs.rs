@@ -1,14 +1,14 @@
 //! 只归档正式发布树；还原登记由调用方在业务事务中提交。
 //! 原件可能跨卷发布，先在原父目录验证并恢复字节，再在主库恢复登记。
-use super::{Item, Snapshot, invalid};
+use super::{Item, Snapshot, invalid, plan::ReadOnly};
 use crate::server::{
-    config::DATABASE_FILE,
+    config::{self, DATABASE_FILE},
     database::{self, Database},
     filesystem::locations::backup_sqlite_snapshot,
     game_install::installed_metadata::recovery as game,
     proton::installation_recovery as component,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use serde_json::Value;
 use std::{collections::BTreeMap, fs::File, io, os::unix::fs::MetadataExt, path::Path, time::UNIX_EPOCH};
 
@@ -45,9 +45,31 @@ pub(super) fn preflight(data: &Path, item: &Item) -> io::Result<()> {
     }
 }
 
+pub(super) fn preflight_write(data: &Path, item: &Item) -> io::Result<()> {
+    if item.kind == game::KIND {
+        game::preflight_write(data, item).map_err(|error| ReadOnly::Target.classify(error))
+    } else {
+        preflight(data, item)
+    }
+}
+
 pub(super) fn publish_evidence(data: &Path, item: &Item) -> io::Result<()> {
     // 游戏有可补发的校验原件；组件没有另存正文，发布阶段只能重新核对现有树。
     if item.kind == game::KIND { game::publish(data, item) } else { preflight(data, item) }
+}
+
+// 比对和写后复查共用同一证据判断；同卷改号不改写可信头，也不授予新的安装归属。
+pub(super) fn observed_value<'a>((kind, key): (&str, &str), actual: Option<&'a Value>, trusted: Option<&'a Value>) -> Option<&'a Value> {
+    let Some(values) = actual.zip(trusted) else { return actual };
+    if kind != component::KIND || values.0 == values.1 {
+        return actual;
+    }
+    // 见证不足时保留实测差异，恢复预检仍可给出具体原因。
+    let checked = super::roots().and_then(|(data, _)| component::unchanged_after_renumbering(&data, key, values));
+    match checked {
+        Ok(true) => trusted,
+        _ => actual,
+    }
 }
 
 pub(super) fn resumable(data: &Path, item: &Item) -> io::Result<bool> {
@@ -59,12 +81,10 @@ pub(super) fn resumable(data: &Path, item: &Item) -> io::Result<bool> {
 
 // 换名、重装或替代收据不能通过「接受当前」获得原任务的操作权。
 pub(super) fn safe_accept(trusted: Option<&Value>, actual: &Item) -> bool {
-    let Some(old) = trusted else {
-        return is_kind(&actual.kind);
-    };
-    match actual.kind.as_str() {
-        component::KIND => old == &actual.value,
-        game::KIND => same_except(old, &actual.value, &["launcher"]),
+    match (actual.kind.as_str(), trusted) {
+        (kind, None) => is_kind(kind),
+        (component::KIND, Some(old)) => old == &actual.value,
+        (game::KIND, Some(old)) => same_except(old, &actual.value, &["launcher"]),
         _ => false,
     }
 }
@@ -78,16 +98,15 @@ fn same_except(first: &Value, second: &Value, except: &[&str]) -> bool {
 
 // 搬迁两端都从只读事务取证，包含已提交但尚未 checkpoint 的 WAL。
 // 旧版只升级私有副本，不得在原卷、暂存卷上提前写入迁移历史。
-fn installed(data: &Path, config: &Path) -> io::Result<Snapshot> {
+fn installed(data: &Path, config: &File) -> io::Result<Snapshot> {
     let mut snapshot = Snapshot::default();
-    let path = config.join(DATABASE_FILE);
-    let db = match Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW) {
-        Ok(db) => db,
-        Err(_) if !path.try_exists()? => return Ok(snapshot),
-        Err(error) => return Err(io::Error::other(error)),
-    };
+    if !config::database_file_exists(config, crate::development_resources().is_some())? {
+        return Ok(snapshot);
+    }
+    let database = Database::open_read_only_in(config).map_err(io::Error::other)?;
+    let db = database.read_connection().map_err(io::Error::other)?;
     db.execute_batch("BEGIN DEFERRED").map_err(io::Error::other)?;
-    collect_installed(data, &db, &mut snapshot)?;
+    collect_installed(data, db, &mut snapshot)?;
     // 位置变更复用已存对象，不为同一字节重新创建恢复代次。
     snapshot.blobs.clear();
     Ok(snapshot)
@@ -111,8 +130,8 @@ pub(crate) struct Relocation(Vec<(String, String, String)>);
 // 调用方先持布局独占。先在旧布局取证，再改写暂存游戏绑定；
 // Metadata 短事务只留下两端摘要，不参与文件树的发布。
 pub(crate) fn prepare_relocation(
-    old: (&Path, &Path),
-    staged: (&Path, &Path),
+    old: (&Path, &File),
+    staged: (&Path, &File),
     rebind_games: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<Relocation> {
     if !super::initialized()? {
@@ -157,7 +176,7 @@ fn relocated_value(kind: &str, original: &Value, target: &Value) -> bool {
 }
 
 // 发布后先确认所有新绑定可回读；缺任一项都不能逐项完成准备记录。
-pub(crate) fn finish_relocation(active: (&Path, &Path), changes: Relocation) -> io::Result<()> {
+pub(crate) fn finish_relocation(active: (&Path, &File), changes: Relocation) -> io::Result<()> {
     if changes.0.is_empty() {
         return Ok(());
     }

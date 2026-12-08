@@ -1,21 +1,31 @@
 //! 配置和备份共用持锁的磁盘访问。临时文件与目标位于同一目录，只有完整写入的数据可以发布。
 
-use super::super::filesystem::descriptor;
-use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+use super::super::filesystem::{descriptor, ensure_writable_mount, published_unsynced, restore_at, write_at};
+use rustix::{
+    fs::{AtFlags, Mode, OFlags, openat, statat, unlinkat},
+    io::Errno,
+};
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Error, Read, Write},
-    os::unix::fs::OpenOptionsExt,
+    fs::File,
+    io::{self, Read, Write},
     path::Path,
 };
 
-/// 各进程分别打开同一目录，再取得排他锁，使读、改、写成为一个操作。
-pub(super) fn lock_directory(root: &Path) -> io::Result<File> {
-    // 正式目录已在路径选择时创建；目录消失或换成链接时不能静默重建。
-    let fd = openat2(CWD, root, OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty(), ResolveFlags::NO_SYMLINKS);
-    let directory = super::at_path(root, fd.map(File::from).map_err(Into::into))?;
-    super::at_path(root, directory.lock())?;
-    Ok(directory)
+/// 独立打开已核验的目录句柄，不能用共享同一 flock 所有者的 dup 代替。
+pub(super) fn lock_directory(root: &File) -> io::Result<File> {
+    let result = || {
+        let directory = File::from(openat(root, ".", OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
+        directory.lock()?;
+        Ok(directory)
+    };
+    super::at_path(Path::new("config"), result())
+}
+
+/// 令牌共享布局租约和配置锁；回调返回前两个守卫都不能释放。
+pub(super) fn with_user_directory<T>(operation: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+    let config = super::Config::for_user()?;
+    let directory = lock_directory(config.directory_handle())?;
+    operation(&directory)
 }
 
 /// 普通文件才可用作配置或备份，目录、符号链接和管道不能当作缺失文件。
@@ -31,8 +41,7 @@ pub(in crate::server) fn read_file(path: &Path) -> io::Result<String> {
     file.read_to_string(&mut text)?;
     Ok(text)
 }
-
-/// 首次加载才允许生成新文件；备份和恢复始终要求源文件真实存在。
+/// 允许配置缺失；备份和恢复的源文件则始终要求存在。
 pub(in crate::server) fn read_optional(path: &Path) -> io::Result<Option<String>> {
     match read_file(path) {
         Ok(text) => Ok(Some(text)),
@@ -41,35 +50,60 @@ pub(in crate::server) fn read_optional(path: &Path) -> io::Result<Option<String>
     }
 }
 
-pub(super) fn sync_directory(path: &Path) -> io::Result<()> {
-    let directory = File::open(path)?;
-    directory.sync_all()
+// 路径由持锁的配置调用方提供；读者使用它，写者始终以同一父目录和末级文件名发布。
+pub(in crate::server) type Target<'a> = (&'a File, &'a Path);
+pub(in crate::server) const PUBLISHED_UNSYNCED: &str = "CONFIG_PUBLISHED_UNSYNCED";
+pub(in crate::server) const READ_ONLY: &str = "CONFIG_READ_ONLY";
+
+pub(super) fn read_only(error: io::Error) -> io::Error {
+    // 暂存清理失败时底层会保留错误类别，但不再保留原始 errno。
+    if error.kind() != io::ErrorKind::ReadOnlyFilesystem || crate::UiIssue::from_io(&error).is_some() {
+        return error;
+    }
+    io::Error::new(error.kind(), crate::UiIssue::new(READ_ONLY, "配置目录所在的文件系统为只读。恢复写入权限后再试。"))
 }
 
-/// .tmp 是持锁写入专用的暂存位置。上次进程意外退出时，残片可在下次写入前安全移除。
-fn clear_stage(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
+pub(super) fn ensure_writable(parent: &File) -> io::Result<()> {
+    ensure_writable_mount(parent).map_err(read_only)
+}
+
+pub(in crate::server) fn replace(target: Target<'_>, text: &str) -> io::Result<()> {
+    ensure_writable(target.0)?;
+    replace_prechecked(target, text).map_err(read_only)
+}
+
+// 多阶段写入方已经在准备凭据或写入数据库之前检查了挂载。
+pub(super) fn replace_prechecked(target: Target<'_>, text: &str) -> io::Result<()> {
+    publish(target, text, false)
+}
+
+/// 状态探测不跟随链接；不存在的令牌无需写入挂载。
+pub(super) fn remove_token(parent: &File, name: &str) -> io::Result<()> {
+    match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => ensure_writable(parent)?,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    match unlinkat(parent, name, AtFlags::empty()) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(error) => Err(read_only(error.into())),
     }
 }
 
-/// 常规写入失败立即清理暂存文件。若清理本身失败，调用者仍能看到最初的失败原因。
-fn discard_failed_stage(stage: &Path, error: Error) -> Error {
-    match clear_stage(stage) {
-        Ok(()) => error,
-        Err(cleanup) => Error::new(error.kind(), format!("{error}，清理暂存文件失败: {cleanup}")),
-    }
+pub(super) fn restore(target: Target<'_>, text: &str) -> io::Result<()> {
+    publish(target, text, true)
 }
 
-pub(in crate::server) fn replace(path: &Path, text: &str) -> io::Result<()> {
-    let stage = path.with_added_extension("tmp");
-    clear_stage(&stage)?;
-    let mut options = OpenOptions::new();
-    let private = options.create_new(true).write(true).mode(0o600);
-    let mut file = super::at_path(&stage, private.open(&stage))?;
-    let flushed = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
-    // rename 是提交点。写入、同步或发布失败时仍可读取完整原文件。
-    let published = flushed.and_then(|()| fs::rename(&stage, path));
-    super::at_path(&stage, published.map_err(|error| discard_failed_stage(&stage, error)))
+fn publish((parent, path): Target<'_>, text: &str, restoring: bool) -> io::Result<()> {
+    let name = path.file_name().ok_or_else(|| super::invalid("配置文件名为空"))?;
+    let body = |file: &mut File| file.write_all(text.as_bytes());
+    let result = if restoring { restore_at(parent, name, body) } else { write_at(parent, name, body) };
+    result.map_err(|error| {
+        if !published_unsynced(&error) {
+            return error;
+        }
+        // 文件名已经发布；不能把目录同步失败说成未保存，也不能结算恢复点。
+        let issue = crate::UiIssue::new(PUBLISHED_UNSYNCED, "新内容已写入，但无法确认断电后能否保留。请重新查看当前设置，不要重复保存。");
+        io::Error::new(error.kind(), issue)
+    })
 }

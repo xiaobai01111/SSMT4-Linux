@@ -12,7 +12,7 @@ export interface GameMaintenance {
 // 外部绑定独立于安装收据，没有可推断的版本或完整性结论。
 export interface GameDirectoryImport {
   jobId: string, root: string, gameDir: string, prefix: string, entry: string, channel: string
-  associated: boolean, state: 'ready' | 'offline' | 'changed' | 'missingEntry', windowsPath: string | null
+  associated: boolean, state: 'ready' | 'offline' | 'changed' | 'missingEntry' | 'accessDenied' | 'unknown', windowsPath: string | null
   // 只有独立导入冻结了发行商启动器配置才为 true；C: 关联仍使用 associated。
   prefixLauncher: boolean
 }
@@ -21,6 +21,7 @@ export interface GameDirectoryImport {
 export interface GameDirectoryUpdate {
   token: string, phase: 'checking' | 'ready' | 'applying' | 'interrupted' | 'complete' | 'failed'
   quality: string, version: string, downloadBytes: number, added: number, replaced: number, error?: string | null
+  errorCode?: string | null
   // 瞬时快照与本轮令牌同生；只有下载阶段的主计数使用字节。
   progress?: {
     stage: 'scanning' | 'downloading' | 'rechecking' | 'writing' | 'verifying'

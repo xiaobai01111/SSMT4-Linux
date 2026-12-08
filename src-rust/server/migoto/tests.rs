@@ -1,10 +1,24 @@
 //! 覆盖共享开关、导入器选项和安装任务三个独立的持久化范围。
 
+mod adapters;
+
 use super::sources::parse_importers;
-use super::{Change, Options, configured_game, database, importers, requested_change, save, snapshot};
+use super::{Change, Options, configured_game, database, for_check, importers, requested_change, save, snapshot};
 use anyhow::Context;
 use serde_json::json;
 use std::fs;
+
+#[test]
+fn migoto_undeploy_requires_reachable_data_even_when_no_task_directory_is_visible() -> anyhow::Result<()> {
+    let volume = tempfile::tempdir()?;
+    // 已打开的根缺少任务目录时可以撤销；整个卷缺失则不能确认清理结果。
+    super::deployment::undeploy(volume.path(), "41")?;
+    let missing = volume.path().join("unmounted");
+    assert_eq!(super::deployment::status_root(&missing).unwrap_err().kind(), std::io::ErrorKind::NotFound);
+    assert!(super::deployment::undeploy(&missing, "41").is_err());
+    assert!(!missing.exists());
+    Ok(())
+}
 
 // 通用资源库与游戏导入器可以共存，但只有后者有设置和任务信息。
 const SOURCES: &str = r#"
@@ -25,6 +39,13 @@ const SOURCES: &str = r#"
     game_id = "game-b"
 "#;
 
+const PROJECT_BUNNY: &str = r#"
+    [sources.dx12]
+    version = "v1.3.28"
+    argument = "-use-d3d12"
+    sha256 = "9f76b68a869246cd40b506d91acfc8ca7ead2dbce10239e3406f9eb5da94c9ad"
+"#;
+
 #[test]
 fn migoto_keeps_settings_and_installation_ids_in_their_own_scopes() -> anyhow::Result<()> {
     let root = tempfile::tempdir()?;
@@ -38,17 +59,23 @@ fn migoto_keeps_settings_and_installation_ids_in_their_own_scopes() -> anyhow::R
     assert!(importers(root.path())?.is_empty());
     let dir = root.path().join("resource/3DMigoto");
     fs::create_dir_all(&dir)?;
-    let written = fs::write(dir.join("sources.toml"), SOURCES);
+    let written = fs::write(dir.join("sources.toml"), format!("{SOURCES}{PROJECT_BUNNY}"));
     written.context("写入测试来源清单")?;
     let mapped = importers(root.path())?;
     assert_eq!(mapped.len(), 2);
     let stored = |id: &str, delay| Change::Importer { importer: id.into(), settings: Options { delay, ..Options::default() } };
     // 关闭启动不阻止保存；覆盖一个导入器不能影响另一个。
     save(db, &mapped, stored("a", 10))?;
-    save(db, &mapped, stored("b", 20))?;
+    let library = root.path().join("ProjectBunny/d3d12.dll");
+    let settings = Options { delay: 20, dx12_library: Some(library.to_string_lossy().into_owned()), ..Options::default() };
+    save(db, &mapped, Change::Importer { importer: "b".into(), settings })?;
     save(db, &mapped, stored("a", 30))?;
     assert!(save(db, &mapped, stored("library", 40)).is_err());
     assert!(disabled("game-a")?.is_none());
+    // 检查不受全局门控，且只从活动映射读取保存到对应导入器的文件。
+    let (checked, settings) = for_check((db, "game-b"), root.path())?.context("检查未读取已登记导入器")?;
+    assert_eq!(settings.dx12_library.as_deref(), library.to_str());
+    assert!(for_check((db, "unknown-game"), root.path())?.is_none());
     // 启用后按游戏 ID 严格选择对应导入器，不为陌生游戏回退。
     save(db, &mapped, Change::Global { enabled: true })?;
     assert_eq!(load("game-a")?.map(|(_, options)| options.delay), Some(30));
@@ -84,6 +111,9 @@ fn migoto_keeps_settings_and_installation_ids_in_their_own_scopes() -> anyhow::R
     let task = uninstalled.get("taskId");
     assert!(task.is_none());
     assert_eq!(uninstalled["options"]["delay"], 20);
+    assert_eq!(uninstalled["options"]["dx12Library"], json!(library));
+    assert_eq!(uninstalled["dx12"], serde_json::to_value(checked.dx12)?);
+    assert_eq!(uninstalled["dx12"]["importer"], "projectbunny");
     Ok(())
 }
 
@@ -97,6 +127,23 @@ fn migoto_rejects_ambiguous_source_mappings() {
 }
 
 #[test]
+fn migoto_rejects_unsafe_or_unpinned_dx12_metadata() {
+    // 任一错误都拒绝整份固定映射，不能退回成可启动但未经校验的后端。
+    for invalid in [
+        PROJECT_BUNNY.replace("-use-d3d12", "-use-d3d12 -other"),
+        PROJECT_BUNNY.replace("v1.3.28", "latest"),
+        PROJECT_BUNNY.replace("9f76b68a", "unhashed"),
+        format!("{PROJECT_BUNNY}\nurl = 'https://example.invalid/d3d12.dll'"),
+        format!("{PROJECT_BUNNY}\nimporter = 'wwmi-dx12'"),
+        format!("{PROJECT_BUNNY}\nimporter = 'zzmidx12'"),
+    ] {
+        assert!(parse_importers(format!("{SOURCES}{invalid}").as_bytes()).is_err(), "{invalid}");
+    }
+    let library = SOURCES.replace("[[sources]]\n    id = \"a\"", &format!("{PROJECT_BUNNY}\n    [[sources]]\n    id = \"a\""));
+    assert!(parse_importers(library.as_bytes()).is_err());
+}
+
+#[test]
 fn migoto_only_accepts_valid_settings_changes() -> anyhow::Result<()> {
     let args = ["save".into()];
     let save_request = |value| requested_change(&args, serde_json::to_vec(&value).unwrap().as_slice());
@@ -104,6 +151,13 @@ fn migoto_only_accepts_valid_settings_changes() -> anyhow::Result<()> {
     assert!(save_request(json!({"enabled": true})).is_ok());
     assert!(save_request(json!({"enabled": true, "importer": "a"})).is_err());
     let mut options = serde_json::to_value(Options::default())?;
+    assert!(save_request(json!({"importer": "a", "settings": options})).is_ok());
+    for invalid in [json!(null), json!(""), json!("d3d12.dll"), json!("/folder\0/d3d12.dll")] {
+        options["dx12Library"] = invalid;
+        assert!(save_request(json!({"importer": "a", "settings": options})).is_err());
+    }
+    options["dx12Library"] = json!("/offline/ProjectBunny/d3d12.dll");
+    // 保存允许磁盘离线；实际文件与固定 SHA-256 交给预检和启动验证。
     assert!(save_request(json!({"importer": "a", "settings": options})).is_ok());
     // Bridge 超时换算不能溢出；任务 ID 只由安装登记提供。
     options["timeout"] = json!(2_147_484);

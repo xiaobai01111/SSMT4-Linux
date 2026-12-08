@@ -7,13 +7,19 @@ use super::*;
 
 const BASE: (&str, &str) = ("V1__sample.sql", include_str!("fixtures/V1__sample.sql"));
 const EXTEND: (&str, &str) = ("V2__extend.sql", include_str!("fixtures/V2__extend.sql"));
+// 同一段故障 SQL 分别放在首次建库和已有库升级的故障点。
+const BROKEN_SQL: &str = include_str!("fixtures/V3__broken.sql");
+
+fn apply_memory(conn: &mut Connection) -> DatabaseResult<()> {
+    apply_catalog(conn, catalog::active()?, (None, true))
+}
 
 /// 独立测试清单使用同一解析器与执行器。非幂等 DDL 可暴露任何一次重复执行。
 fn apply_files(conn: &mut Connection, files: &[(&str, &str)]) -> DatabaseResult<()> {
     let base = files.iter().position(|file| file.0 == BASE.0).expect("测试缺少基线");
     let releases = files.iter().copied().filter(|file| file.0 != BASE.0).collect::<Vec<_>>();
     let catalog = Catalog::new(&files[base..=base], (&releases, &[]), "生产")?;
-    apply_catalog(conn, &catalog, None)
+    apply_catalog(conn, &catalog, (None, true))
 }
 
 /// 直接读取 SQLite 文件头，使版本断言独立于迁移历史表。
@@ -25,14 +31,14 @@ fn head(conn: &Connection) -> rusqlite::Result<i32> {
 #[test]
 fn empty_database_applies_the_embedded_baseline_once() -> DatabaseResult<()> {
     let mut conn = Connection::open_in_memory()?;
-    apply(&mut conn, None)?;
+    apply_memory(&mut conn)?;
     let history = "SELECT count(*), min(applied_on) FROM refinery_schema_history";
     let snapshot = |db: &Connection| db.query_row(history, [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)));
     let first = snapshot(&conn)?;
     // 比对时间可以识别删除后重新插入的历史行，而不仅是数量相同。
     let catalog = catalog::active()?;
     assert_eq!(first.0 as usize, catalog.fresh().get_migrations().len());
-    apply(&mut conn, None)?;
+    apply_memory(&mut conn)?;
     let second = snapshot(&conn)?;
     assert_eq!(second, first);
     assert_eq!(head(&conn)?, catalog.target);
@@ -68,10 +74,7 @@ fn rejects_drift_downgrades_and_corrupt_history() -> DatabaseResult<()> {
 /// 失败和提前提交都必须回滚整批待执行版本，包括成功执行过的 ALTER 和历史写入。
 #[test]
 fn failed_batch_keeps_schema_history_and_data_at_old_version() -> DatabaseResult<()> {
-    for (name, sql) in [
-        ("V3__broken.sql", include_str!("fixtures/V3__broken.sql")),
-        ("V3__early_commit.sql", include_str!("fixtures/V3__early_commit.sql")),
-    ] {
+    for (name, sql) in [("V3__broken.sql", BROKEN_SQL), ("V3__early_commit.sql", include_str!("fixtures/V3__early_commit.sql"))] {
         let mut conn = Connection::open_in_memory()?;
         apply_files(&mut conn, &[BASE])?;
         let inserted = conn.execute("INSERT INTO sample(value) VALUES ('kept')", [])?;
@@ -93,8 +96,7 @@ fn failed_batch_keeps_schema_history_and_data_at_old_version() -> DatabaseResult
 #[test]
 fn failed_first_install_leaves_an_empty_retryable_database() -> DatabaseResult<()> {
     let mut conn = Connection::open_in_memory()?;
-    let broken = ("V2__broken.sql", include_str!("fixtures/V3__broken.sql"));
-    let error = apply_files(&mut conn, &[BASE, broken]).unwrap_err();
+    let error = apply_files(&mut conn, &[BASE, ("V2__broken.sql", BROKEN_SQL)]).unwrap_err();
     assert!(error.to_string().contains("missing_table"));
     // 首次建库失败可留下零版本文件，但不能留下任何已创建业务对象。
     let objects = conn.query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get::<_, i64>(0))?;
@@ -124,4 +126,17 @@ fn rejects_malformed_missing_and_duplicate_versions() {
         assert!(Catalog::new(&[first], (&[(name, "")], &[]), "生产").is_err(), "{name}");
     }
     assert!(Catalog::new(&[], (&[], &[]), "生产").is_err());
+}
+
+#[test]
+fn production_rejects_a_development_file_even_with_matching_schema() -> DatabaseResult<()> {
+    let development = Catalog::new(&[BASE], (&[], &[]), "开发")?;
+    let production = Catalog::new(&[BASE], (&[], &[]), "生产")?;
+    let mut db = Connection::open_in_memory()?;
+    apply_catalog(&mut db, &development, (None, true))?;
+    // 即使还没写任何开发 SQL，把活动开发库放进生产目录也不能通过。
+    let error = apply_catalog(&mut db, &production, (None, true)).unwrap_err();
+    assert!(error.to_string().contains("数据库环境不匹配"));
+    assert_eq!(head(&db)?, 1);
+    Ok(())
 }

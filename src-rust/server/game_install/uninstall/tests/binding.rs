@@ -72,7 +72,8 @@ fn completed_legacy_migration_only_accepts_the_original_body() -> Result<()> {
 // 配置位置故意保持原样，以覆盖迁移崩溃后仍需使用同一数据库的情形。
 fn migration_cannot_bless_a_replacement_even_when_config_has_not_moved() -> Result<()> {
     let mut f = Fixture::new()?;
-    let mut bindings = Rebind::capture(f.tmp.path(), f.tmp.path())?;
+    let data = open_existing(f.tmp.path())?;
+    let mut bindings = Rebind::capture(f.tmp.path(), &data, &data)?;
     let staged = tempfile::tempdir()?;
     let target = staged.path().join("Game/9/游戏");
     fs::create_dir_all(&target)?;
@@ -80,7 +81,8 @@ fn migration_cannot_bless_a_replacement_even_when_config_has_not_moved() -> Resu
     relocate(&f.body(), &f.root().join("owned"))?;
     fs::create_dir(f.body())?;
     sample(&f.body().join("keep"), b"external")?;
-    assert!(bindings.source(&f.body(), &target).is_err());
+    let parent = open_existing(&staged.path().join("Game/9"))?;
+    assert!(bindings.source(&f.body(), &parent).is_err());
     assert_eq!(f.remaining()?, (1, 0, 1));
     expect_file(f.body().join("keep"), b"external")?;
     Ok(())

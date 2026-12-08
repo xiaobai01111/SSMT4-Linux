@@ -188,7 +188,7 @@ impl Window<'_> {
 
     fn at(&self, member: usize, error: io::Error) -> io::Error {
         // 报错仅展示签名资产名；镜像地址可能含签名参数。
-        at(&self.media.plan.assets[self.media.record.assets[member]].path, error)
+        self.media.asset(member).map_or_else(std::convert::identity, |(_, asset)| at(asset.path, error))
     }
 
     fn confirm(&mut self, member: usize) -> io::Result<()> {
@@ -201,7 +201,7 @@ impl Window<'_> {
         }
         // 下载器证明发布对象；恢复后的原 inode 还须按同一签名重新读取。
         if !self.manager.game_member_proof(self.media, member, &file)? {
-            verify_checksum(&file, (&asset.hash, asset.size), self.stop)?;
+            verify_checksum(&file, (asset.hash, asset.size), self.stop)?;
         }
         if Stamp::capture(&file)? != before {
             return Err(invalid("外部更新介质在校验期间被改写"));

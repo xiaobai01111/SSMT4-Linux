@@ -6,7 +6,7 @@ use super::{
     manifest::{self, Choice, Plan},
     registry, task_record,
 };
-use crate::server::{download::object_identity, task_cache};
+use crate::server::{download::object_identity, filesystem::storage_volume, task_cache};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io, path::Path, sync::Arc, time::Instant};
@@ -159,7 +159,8 @@ impl Slot {
     pub(super) fn attached(&self, root: &Path) -> io::Result<()> {
         let r = &self.record;
         let (_, current) = task_cache::open_task(root, r.id)?;
-        if object_identity(&current)? != r.directory || object_identity(&self.dir)? != r.directory {
+        let held = object_identity(&self.dir)?;
+        if object_identity(&current)? != held || (held != r.directory && !storage_volume::matches_packed(&self.dir, r.directory)?) {
             return Err(invalid());
         }
         Ok(())

@@ -1,9 +1,11 @@
 //! 只归档经过核验的组件发布树，不把暂存目录或操作意图当成已安装。
 //! 还原和发布的事务由组件写者持有；验证过程不创建目录或补写收据。
+mod evidence;
+
 use super::{Kind, Row, conflict, installation, journal, lookup, projection, registered, transition};
 use crate::server::{
     database::Database,
-    filesystem::{UserDirs, descriptor, open_existing},
+    filesystem::{UserDirs, descriptor},
     metadata::{self, Item, Snapshot},
     proton::{adoption, layout, library::Receipt},
     task_cache,
@@ -18,6 +20,9 @@ use std::{
     io,
     path::Path,
 };
+
+pub(crate) use evidence::unchanged_after_renumbering;
+use evidence::{IdentityIssue, Site, data_root, observed};
 
 pub(crate) const KIND: &str = "installed-component";
 const KINDS: [Kind; 3] = [Kind::Proton, Kind::Dxvk, Kind::Vkd3d];
@@ -42,24 +47,19 @@ fn key(kind: Kind, id: &str) -> String {
 }
 
 // 恢复键来自受管库类别与收据 ID，不从载荷导入绝对路径。
-fn match_key(item: &Item) -> io::Result<Record> {
-    let record = Record::deserialize(&item.value)?;
-    if record.format_version != 1 || item.key != key(record.component, &record.receipt.id) {
+fn match_key(member: &str, value: &Value) -> io::Result<Record> {
+    let record = Record::deserialize(value)?;
+    if record.format_version != 1 || member.split_once('/') != Some((record.component.directory(), record.receipt.id.as_str())) {
         return Err(conflict());
     }
     Ok(record)
 }
 
-fn root(data: &Path, kind: Kind) -> io::Result<File> {
-    layout::root_dir(&open_existing(data)?, kind.label())
-}
-
 // 意图只能阻止重新登记，不能证明有完成安装。
 // 同时占用当前路径但描述另一代次的意图是冲突，不视作可延期操作。
-fn pending(data: &Path, kind: Kind, row: &Row) -> io::Result<bool> {
-    let data = open_existing(data)?;
+fn pending(data: &File, kind: Kind, row: &Row) -> io::Result<bool> {
     // 新装后可能尚无任务缓存；只有不存在可以当作没有意图，权限错误不能吞掉。
-    let cache = match task_cache::local_child(&data, "cache".as_ref()) {
+    let cache = match task_cache::local_child(data, "cache".as_ref()) {
         Ok(dir) => dir,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
@@ -80,31 +80,9 @@ impl Record {
     }
 }
 
-// 沿受管库的两级目录打开真实对象；收据需同时吻合程序登记和发布树。
-fn observed(data: &Path, kind: Kind, row: &Row) -> io::Result<Record> {
-    if !row.valid() {
-        return Err(conflict());
-    }
-    let library = root(data, kind)?;
-    let family = layout::local_dir(&library, &row.family_dir)?;
-    let tree = layout::local_dir(&family, &row.version_dir)?;
-    let (receipt, marker) = adoption::registered_evidence(kind, &tree, row)?;
-    Ok(Record {
-        format_version: 1,
-        component: kind,
-        receipt,
-        family_dir: row.family_dir.clone(),
-        version_dir: row.version_dir.clone(),
-        family_id: row.family_id.clone(),
-        package: row.package_type.clone(),
-        tree: metadata::installs::disk_identity(&tree)?,
-        marker: metadata::installs::disk_identity(&marker)?,
-    })
-}
-
-fn published_counts(data: &Path, kind: Kind) -> io::Result<HashMap<String, usize>> {
+fn published_counts(data: &File, kind: Kind) -> io::Result<HashMap<String, usize>> {
     // 只检查两级发布目录，不递归读取组件正文。
-    let library = root(data, kind)?;
+    let library = layout::root_dir(data, kind.label())?;
     let mut counts = HashMap::new();
     for family in fs::read_dir(descriptor(&library))? {
         let Some(family) = adoption::visible(family?)? else { continue };
@@ -135,7 +113,9 @@ fn receipt_id(kind: Kind, tree: &File) -> io::Result<Option<String>> {
 }
 
 fn require_unique(counts: &HashMap<String, usize>, id: &str) -> io::Result<()> {
-    if counts.get(id) != Some(&1) {
+    // 一份有效收据只能对应一棵发布树，重复副本不能成为重新登记依据。
+    let copies = counts.get(id).copied();
+    if copies != Some(1) {
         return Err(io::Error::other("组件收据缺失或重复，未重新登记"));
     }
     Ok(())
@@ -143,17 +123,14 @@ fn require_unique(counts: &HashMap<String, usize>, id: &str) -> io::Result<()> {
 
 // 即使数据库遭替换，可信记录也必须能在原卷重新读出唯一收据。
 fn validate(data: &Path, item: &Item) -> io::Result<(Kind, Row)> {
-    let record = match_key(item)?;
+    let record = match_key(&item.key, &item.value)?;
     let row = record.row();
-    if pending(data, record.component, &row)? {
+    let directory = data_root(data)?;
+    if pending(&directory, record.component, &row)? {
         return Err(io::Error::other("组件存在未结的发布或卸载，未重新登记"));
     }
-    let actual = observed(data, record.component, &row).map_err(|_| io::Error::other("组件发布树或原收据不可核验，未重新登记"))?;
-    // 校验原件的身份，而非仅比较其可复制的 JSON 文本。
-    if actual.tree != record.tree || actual.marker != record.marker || actual.receipt != record.receipt {
-        return Err(io::Error::other("组件发布树或原收据已被替换，未重新登记"));
-    }
-    require_unique(&published_counts(data, record.component)?, &record.receipt.id)?;
+    Site::pin(&directory, record.component, &row)?.verify((data, &directory), &record, &row)?;
+    require_unique(&published_counts(&directory, record.component)?, &record.receipt.id)?;
     Ok((record.component, row))
 }
 
@@ -257,19 +234,27 @@ impl Library<'_> {
     }
 
     fn value(&mut self, row: &Row) -> io::Result<Option<Value>> {
-        if pending(self.data, self.kind, row)? {
+        let data = data_root(self.data)?;
+        if pending(&data, self.kind, row)? {
             return Ok(None);
         }
-        let record = observed(self.data, self.kind, row)?;
+        let site = Site::pin(&data, self.kind, row)?;
+        site.require_device((self.data, &data), None)?;
+        let record = site.record(self.kind, row)?;
         // 包括枚举错误也只采一次，不能因第二次碰巧可读而在同份报告中给出相反结论。
-        let counts = self.counts.get_or_insert_with(|| published_counts(self.data, self.kind));
+        let counts = self.counts.get_or_insert_with(|| published_counts(&data, self.kind));
         require_unique(counts.as_ref().map_err(|e| io::Error::new(e.kind(), "不能核对组件收据的唯一性"))?, &row.id)?;
         Ok(Some(serde_json::to_value(record)?))
     }
 }
 
 fn issue(snapshot: &mut Snapshot, key: String, error: &io::Error) {
-    snapshot.issues.push((KIND.into(), key, format!("组件证据未核验，未重新登记：{error}")));
+    let reason = if error.get_ref().is_some_and(|cause| cause.is::<IdentityIssue>()) {
+        error.to_string()
+    } else {
+        format!("组件证据未核验，未重新登记：{error}")
+    };
+    snapshot.issues.push((KIND.into(), key, reason));
 }
 
 // 损坏登记不能提供文件路径，但可用已解码的数据库字段检测报告过期。
@@ -301,7 +286,7 @@ pub(super) fn prepare_install(db: &Connection, kind: Kind, row: &Row) -> io::Res
 
 // 从已登记的发布树取实际值，不把请求载荷当作写后证据。
 pub(in crate::server::proton) fn publication_value(db: &Connection, item: &Item) -> io::Result<Option<Value>> {
-    let record = match_key(item)?;
+    let record = match_key(&item.key, &item.value)?;
     current(db, record.component, &record.receipt.id).map(Some)
 }
 

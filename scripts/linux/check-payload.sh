@@ -15,7 +15,8 @@ export HOME=$home XDG_CONFIG_HOME=$home/config XDG_DATA_HOME=$home/data XDG_STAT
 "$launcher" storage-bootstrap |
     jq -e '(.resourceMissing != true) and (.active.data | type == "string")' >/dev/null
 "$launcher" ui-version read |
-    jq -e --arg version "$version" '.local == $version and (.sources | length > 0)' >/dev/null
+    jq -e --arg version "$version" --arg build "$("$launcher" --version)" \
+        '.local == $version and .build == $build and (.sources | length > 0)' >/dev/null
 "$launcher" resource-update games |
     jq -e 'type == "array" and length > 0' >/dev/null
 # 用随包解释器而不是 Node 验证加载 worker 的完整模块链，并核对一个实际校验回执。

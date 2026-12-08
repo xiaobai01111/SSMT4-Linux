@@ -168,11 +168,15 @@ impl Center<'_> {
     }
 }
 
+pub(super) fn workspace_conflict(error: &io::Error) -> Option<&'static str> {
+    crate::UiIssue::from_io(error).map(|issue| issue.code).filter(|code| *code == crate::server::migoto::local_mods::BODY_CONFLICT)
+}
+
 fn remote_failure(error: io::Error, stopping: bool, phase: &str) -> String {
     if stopping && phase == "downloading" && error.kind() == io::ErrorKind::Interrupted {
         return CLOSED.into();
     }
-    error.to_string()
+    workspace_conflict(&error).map_or_else(|| error.to_string(), str::to_owned)
 }
 
 // 阶段和计量沿用公共历史格式，不另存一份远程 Mod 进度记录。

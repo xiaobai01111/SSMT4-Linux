@@ -3,8 +3,9 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
-import { accessPreferences } from '../../desktop/preferences.mjs'
+import { accessPreferences, bindPreferences } from '../../desktop/preferences.mjs'
 import { bindGithubToken } from '../../desktop/github-token.mjs'
+import { bindHomeGames } from '../../library/home-games.mjs'
 import { attachDiagnostics } from '../../shared/operation.mjs'
 import { helperPath } from '../../shared/helper.mjs'
 
@@ -56,6 +57,7 @@ test('配置助手必须返回完整且可显示的偏好快照', async t => {
     test "$*" = 'ui-preferences theme light'
     echo '${invalid}'
   `)
+  // 同一个助手能读到合法快照；只有实际保存路径提供无效高度。
   assert.deepEqual(await accessPreferences(root, []), preferenceReply)
   await assert.rejects(accessPreferences(root, ['theme', 'light']), /配置助手返回了无法显示的界面偏好/)
 })
@@ -89,14 +91,65 @@ test('令牌仅经标准输入交付，读操作有序且畸形回执不泄露�
   bindGithubToken(contents, page, { root })
   const token = handlers.get('ssmt4:github-token')
   const event = { sender: contents, senderFrame: contents.mainFrame }
+  // 首次读取不依赖其他用例设置过令牌，后续才制造同时到达的读写。
   // 排队后同时等待；先读取旧状态的错误实现会把保存后的状态报告为 false。
   assert.equal(await token(event), false)
   assert.deepEqual(await Promise.all([token(event, 'synthetic-github-token'), token(event)]), [true, true])
   const invalid = await token(event, 'synthetic-bad-status')
   assert.match(invalid.error, /读写 GitHub 令牌失败/)
-  assert.equal(invalid.operationId, logs[0].operationId)
-  const evidence = JSON.stringify({ invalid, logs })
-  assert.doesNotMatch(evidence, /synthetic-/)
+  const [, failure] = logs
+  assert.equal(invalid.operationId, failure.operationId)
   // 格式异常后队列仍可清除，再次读取反映的是宿主状态。
   assert.deepEqual(await Promise.all([token(event, null), token(event)]), [false, false])
+  assert.deepEqual(logs.map(entry => [entry.event, entry.level]), [['save', 'INFO'], ['save', 'ERROR'], ['clear', 'INFO']])
+  const evidence = JSON.stringify({ invalid, logs })
+  assert.doesNotMatch(evidence, /synthetic-/)
+})
+
+test('只读配置的偏好、首页游戏和令牌写入仍返回原生错误码与诊断号', async t => {
+  const preferences = JSON.stringify(preferenceReply)
+  // 读取仍成功，才能把写入拒绝与助手不可用区分开。
+  const root = await nativeFixture(t, `
+    case "$*" in
+      ui-preferences) echo '${preferences}'; exit 0 ;;
+      'ui-preferences home-games') echo '{"ids":["demo"],"selected":"demo"}'; exit 0 ;;
+      'ui-preferences github-token') echo true; exit 0 ;;
+      'ui-preferences theme light'|'ui-preferences language zh-CN'|'ui-preferences home-games remove demo'|'ui-preferences github-token clear') ;;
+      'ui-preferences github-token save') cat >/dev/null ;;
+      *) exit 65 ;;
+    esac
+    # 拒绝必须携带调用方生成的编号，而非测试预先知道的常量。
+    printf '{"kind":"businessError","operationId":"%s","errorCode":"CONFIG_READ_ONLY"}\\n' "$SSMT4_OPERATION_ID" >&2
+    exit 1
+  `)
+  const page = new URL('file:///app/index.html')
+  const handlers = new Map(), logs = [], dockLogs = []
+  const contents = {
+    mainFrame: { url: page.href },
+    ipc: { handle: (name, handler) => handlers.set(name, handler), on() {} },
+  }
+  const frame = { sender: contents, senderFrame: contents.mainFrame }
+  attachDiagnostics(contents, { electron: entry => logs.push(entry) })
+  bindPreferences(contents, page, { root, access: (args, id) => accessPreferences(root, args, id) })
+  bindHomeGames(contents, page, { root, log: (...args) => dockLogs.push(args) })
+  const invoke = (channel, ...args) => handlers.get('ssmt4:' + channel)(frame, ...args)
+
+  // 只读状态由宿主拒绝写入，窗口仍可读取原配置。
+  for (const [channel, ...args] of [
+    ['preferences', 'theme', 'light'], ['preferences', 'language', 'zh-CN'],
+    ['home-games', 'remove', 'demo'], ['github-token', 'synthetic-private-token'], ['github-token', null],
+  ]) {
+    const reply = await invoke(channel, ...args)
+    assert.equal(reply.errorCode, 'CONFIG_READ_ONLY')
+    assert.equal(reply.operationId, logs.at(-1).operationId)
+    assert.equal(logs.at(-1).level, 'ERROR')
+    assert.match(reply.error, /\[诊断 [\w-]+\]/)
+  }
+  const evidence = JSON.stringify(logs)
+  assert.doesNotMatch(evidence, /synthetic-private-token/, '只读错误和原生诊断不得回显令牌')
+  assert.deepEqual(dockLogs, [])
+  // 写入拒绝不使后续读取降级；页面仍应得到原宿主快照。
+  assert.deepEqual(await invoke('preferences'), preferenceReply)
+  assert.deepEqual(await invoke('home-games'), { ids: ['demo'], selected: 'demo' })
+  assert.equal(await invoke('github-token'), true)
 })

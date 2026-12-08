@@ -7,15 +7,15 @@ use crate::server::game_install::{
     transfer::Stamp,
     verification::{IndexWriter, Member, Sum, hex_into},
 };
-use std::{fs::File, io, os::unix::fs::PermissionsExt};
+use std::{io, os::unix::fs::PermissionsExt};
 
 pub(super) fn capture(
     writer: &mut IndexWriter<'_>,
-    (game, mut written): (&File, WrittenFiles<'_>),
+    (root, mut written): (seal::Root<'_>, WrittenFiles<'_>),
     meter: &mut Meter<'_>,
 ) -> io::Result<seal::Seal> {
     let mut sum = String::with_capacity(64);
-    let seal = seal::inspect(game, true, |path, file, meta| {
+    let seal = seal::inspect(root, true, |path, file, meta| {
         let name = path.to_str().ok_or_else(|| conflict("游戏正文名不是 UTF-8"))?;
         // 只认本轮从目标 FD 取得的身份；等长改写、换绑和额外文件均不可沿用先前摘要。
         let (stamp, digest) = written.remove(name).ok_or_else(|| conflict(name))?;
@@ -39,7 +39,10 @@ pub(super) fn capture(
 mod tests {
     use super::*;
     use crate::server::game_install::progress::Stage;
-    use std::{fs, io::Write};
+    use std::{
+        fs::{self, File},
+        io::Write,
+    };
 
     #[test]
     fn rewritten_member_cannot_reuse_streamed_digest() -> io::Result<()> {
@@ -58,7 +61,7 @@ mod tests {
         let mut writer = IndexWriter::start(&mut index, (1, "game", "frozen"))?;
         // 对账阶段只计入已确认身份的条目。
         let mut meter = Meter::start(&|_| {}, Stage::Indexing, (None, None));
-        assert!(capture(&mut writer, (&root, written), &mut meter).is_err());
+        assert!(capture(&mut writer, ((&root, None), written), &mut meter).is_err());
         Ok(())
     }
 }

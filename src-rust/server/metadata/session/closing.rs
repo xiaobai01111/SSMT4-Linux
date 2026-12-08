@@ -2,28 +2,33 @@
 use super::super::{
     browser,
     fixed::Store,
-    groups, history, invalid, objects,
+    groups, invalid, objects,
     scan::{self, Report, save, state},
+    sql,
 };
 use super::{now, publish};
 use crate::server::filesystem::locations;
 use std::io;
 
-pub(super) struct Exit {
+pub(super) struct Exit<'a> {
     /// 浏览器明确完成关闭，且宿主业务正常结束。
     pub(super) clean_exit: bool,
     /// 原活动窗口未进入受限恢复模式。
     pub(super) normal_mode: bool,
+    pub(super) profile: Option<&'a browser::Profile>,
+}
+
+impl Exit<'_> {
+    fn verify_profile(&self) -> io::Result<()> {
+        self.profile.map_or(Ok(()), browser::Profile::verify_handoff)
+    }
 }
 
 fn fully_checked(report: &Report) -> bool {
-    // 历史读错可能不阻断正常启动，但关闭回执仍不能宣称所有数据已校验。
-    !report.recovery()
-        && report.snapshot.deferred.is_empty()
-        && !report.rows.iter().any(|row| history::is_kind(&row.kind) && row.state == "unavailable")
+    !report.recovery() && report.snapshot.deferred.is_empty()
 }
 
-fn finalize(id: &str, exit: Exit) -> io::Result<()> {
+fn finalize(id: &str, exit: Exit<'_>) -> io::Result<()> {
     let Some(mut store) = Store::existing()? else {
         return Ok(());
     };
@@ -31,20 +36,26 @@ fn finalize(id: &str, exit: Exit) -> io::Result<()> {
     if state::<String>(&store.db, "sessionId")?.as_deref() != Some(id) {
         return Err(invalid("另一会话已接管布局"));
     }
-    objects::check(&store)?;
-    let snapshot = scan::capture()?;
-    groups::reconcile(&mut store, &snapshot)?;
+    objects::check_index(&store.db)?;
+    let mut snapshot = scan::capture()?;
+    exit.verify_profile()?;
+    groups::reconcile(&mut store, &mut snapshot)?;
     let report = scan::build(&store, snapshot)?;
     // 受限页面属于临时档案，不能代原活动档案写入「干净一致」。
     let initializing = state::<bool>(&store.db, "initializing")?.unwrap_or(false);
     let clean = exit.clean_exit && exit.normal_mode && !initializing && fully_checked(&report);
-    save(&store.db, "closedAt", now()?)?;
-    save(&store.db, "clean", clean)?;
-    save(&store.db, "dirty", !exit.clean_exit)?;
+    let tx = store.db.transaction().map_err(sql)?;
+    save(&tx, "closedAt", now()?)?;
+    save(&tx, "clean", clean)?;
+    save(&tx, "dirty", !exit.clean_exit)?;
+    exit.verify_profile()?;
+    let closed = tx.commit();
+    closed.map_err(sql)?;
     publish(&mut store, &report).map(drop)
 }
 
-pub(super) fn run(id: &str, exit: Exit) -> io::Result<()> {
+pub(super) fn run(id: &str, exit: Exit<'_>) -> io::Result<()> {
+    exit.verify_profile()?;
     let checked = locations::exclusive(|| browser::closing(id, || finalize(id, exit)));
     match checked {
         // 另一活动写者尚未退出时保留 dirty，不冒充已完成本轮检查。

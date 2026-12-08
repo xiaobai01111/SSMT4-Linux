@@ -13,7 +13,7 @@ use std::{io, sync::LazyLock};
 static DRAFT_SHAPE: LazyLock<Value> = LazyLock::new(|| {
     json!({
         "info": {"configName":"","displayName":"","icon":"","cover":"","backgroundType":"","image":"","video":"","fit":"","loop":true,"muted":true},
-        "launch": {"executable":"","args":"","cwd":"","preScript":"","postScript":"","prefix":"","systemPicker":true,"migotoEnabled":false,"env":[]},
+        "launch": {"executable":"","args":"","cwd":"","preScript":"","postScript":"","prefix":"","systemPicker":true,"migotoEnabled":false,"migotoMode":"dx11","env":[]},
         "runtime": serde_json::from_str::<Value>(include_str!("../../../../../electron/shared/game-runtime-defaults.json")).expect("runtime schema")
     })
 });
@@ -87,6 +87,9 @@ impl DraftField<'_> {
     // 普通文本里的认证 URL 也需要拦截；命令参数规则仅在启动域使用。
     fn validate_text(&self, value: &Value) -> io::Result<()> {
         let value = text(value)?;
+        if self.scope == "launch" && self.key == "migotoMode" && !matches!(value, "dx11" | "dx12" | "zzmidx12" | "wwmi-dx12") {
+            return Err(bad_record());
+        }
         let command = self.scope == "launch" && matches!(self.key, "args" | "preScript" | "postScript");
         if has_auth_url(value) || (command && command_secret(value)) {
             return Err(bad_record());

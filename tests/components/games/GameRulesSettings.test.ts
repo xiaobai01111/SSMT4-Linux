@@ -1,13 +1,15 @@
 import { expect, test, vi } from 'vitest'
 import { h, nextTick, ref } from 'vue'
 import GameRulesSettings from '../../../src/components/games/install/GameRulesSettings.vue'
+import GameSettingsDialog from '../../../src/components/games/profile/GameSettingsDialog.vue'
 import type { GameMaintenance, GameRulesPreview, ProtonReply } from '../../../src/desktop/bridge'
+import { parseProfile, profileDefaults } from '../../../src/features/games/profile'
 import { mountSurface } from '../support/mount'
-import { button, installed, installStatus, notice, t } from './fixtures'
+import { button, enter, field, installed, installStatus, notice, resource, t } from './fixtures'
 
 // 同时保留文件改名和结构化值变更，避免预览退化为笼统的规则数。
 const ready: GameRulesPreview = {
-  phase: 'ready', revision: 'signed-r7', blocked: false, bytes: '320', launcher: 'atlas.exe', paths: ['mods/config.ini'],
+  phase: 'ready', revision: 'signed-r7', blocked: false, bytes: '320', launcher: 'atlas.exe', paths: [],
   rules: [{ action: 'disable', path: 'old.dll' },
     { action: 'set_field', path: 'config.json', key_path: ['video', 'quality'], from: 'high', to: 'medium' },
     { action: 'set_field', path: 'KRSDKConfig.json', key_path: ['KR_ChannelId'], to: '205' },
@@ -21,13 +23,20 @@ function mountRules(downloads: Record<string, unknown>) {
   }) }, { globals: { ssmt4Desktop: { downloads } } }).then(surface => ({ ...surface, locked }))
 }
 
-test('规则预览显示文件变更，应用和还原发送与登记绑定的命令', async () => {
-  // 两次维护操作都先受理，再由读取返回独立的终态。
+test('预览、应用和还原跟随同一安装的真实终态', async () => {
+  // 先受理，再让安装状态报告终态；其间不能显示为已应用。
   let result: GameMaintenance | null = null
-  const gameStatus = async () => ({ value: installStatus({ installed, maintenance: result }) })
+  const gate = Promise.withResolvers<void>()
+  const gameStatus = async () => { await gate.promise; return { value: installStatus({ installed, maintenance: result }) } }
+  const applied: GameRulesPreview = {
+    ...ready, phase: 'applied', bytes: '0', steamDeck: true,
+    rules: [{ action: 'disable', path: 'old.dll' }, { action: 'set_field', path: 'config.json' }],
+    paths: ['old.dll.disable', 'config.json'],
+  }
   const previewRules = vi.fn<() => Promise<ProtonReply<GameRulesPreview>>>()
     .mockResolvedValueOnce({ value: ready })
-    .mockResolvedValueOnce({ value: { ...ready, phase: 'applied', blocked: true } })
+    .mockResolvedValueOnce({ value: applied })
+    .mockResolvedValue({ value: ready })
   const applyRules = vi.fn(async () => {
     result = { jobId: installed.jobId, action: 'apply', phase: 'complete', error: null, verifiedFiles: null }
     return { value: { ...result, phase: 'running' as const } }
@@ -37,48 +46,62 @@ test('规则预览显示文件变更，应用和还原发送与登记绑定的�
     return { value: { ...result, phase: 'running' as const } }
   })
   const { root } = await mountRules({ previewRules, applyRules, restoreRules, gameStatus })
-  const preview = button(root, 'game.rules.preview')
-  preview.click()
-  // 应展示将落地的文件名及改动前后值，而不仅是服务器原文。
+  // 预览仍显示将落地的文件名和字段值，而不是只有数量。
   await vi.waitFor(() => expect(root.textContent).toContain('old.dll.disable'))
-  expect(previewRules).toHaveBeenCalledExactlyOnceWith('atlas', installed.jobId)
   expect(root.textContent).toContain('video.quality "high" → "medium"')
   expect(root.textContent).toContain('KR_ChannelId → "205"')
   expect(root.textContent).toContain('STEAMDECK=1 · SteamOS=1')
-  expect(root.textContent).toContain('mods/config.ini')
   expect(root.textContent).toContain('atlas.exe')
   expect(root.textContent).toContain('320')
-  // 应用使用刚看到的修订，后续预览不是原修订的隐式重放。
+
+  // 已受理的回执不能把仍在等待确认的预览标成已应用。
   button(root, 'game.maintenance.apply').click()
-  await notice(t('game.maintenance.applyComplete'))
   expect(applyRules).toHaveBeenCalledExactlyOnceWith('atlas', installed.jobId, 'signed-r7')
-  expect(root.querySelector('.rules-list')).toBeNull()
-  // 结算后重新读取，才能获知规则此时处于已应用状态。
-  preview.click()
+  expect(root.textContent).not.toContain(t('game.rules.applied'))
+  gate.resolve()
+  await notice(t('game.maintenance.applyComplete'))
   await vi.waitFor(() => expect(root.textContent).toContain(t('game.rules.applied')))
-  // 不完整的执行能力会阻止再次应用，但允许已有规则回滚。
-  expect(button(root, 'game.maintenance.apply').disabled).toBe(true)
+  // 已应用列表必须区分动作；不能重复提交同一修订。
+  const fileActions = root.querySelector('.rules-list')?.textContent
+  expect(fileActions).toContain('old.dll.disable')
+  expect(fileActions).toContain(t('game.rules.setField'))
+  expect(fileActions).toContain('config.json')
+  expect(root.querySelector('.editor-actions')?.textContent).not.toContain(t('game.maintenance.apply'))
+
+  // 还原终态出现后，看到的是可重新预览的声明，而不是上次生效结果。
   button(root, 'game.maintenance.restore').click()
   await notice(t('game.maintenance.restoreComplete'))
   expect(restoreRules).toHaveBeenCalledExactlyOnceWith('atlas', installed.jobId)
+  await vi.waitFor(() => expect(root.textContent).toContain(t('game.rules.notApplied')))
+  expect(root.textContent).not.toContain(t('game.rules.applied'))
+})
+
+test('重开设置显示旧回执的已应用路径，不推断没有记录的动作', async () => {
+  const previewRules = vi.fn().mockResolvedValue({
+    value: { ...ready, phase: 'applied', rules: [], paths: ['mods/config.ini'], launcher: null },
+  })
+  const { root } = await mountRules({ previewRules })
+  await vi.waitFor(() => expect(root.textContent).toContain(t('game.rules.applied')))
+  expect(root.textContent).toContain('mods/config.ini')
+  expect(root.querySelector('.rules-list')).toBeNull()
+  expect(button(root, 'game.maintenance.restore').disabled).toBe(false)
 })
 
 test('规则读取可重试，空预览不给出应用入口，受理失败清除旧预览', async () => {
   const previewRules = vi.fn<() => Promise<ProtonReply<GameRulesPreview>>>()
     .mockResolvedValueOnce({ error: '测试：规则目录不可读' })
+    // 可重试的拒绝与没有匹配规则是不同状态。
     .mockResolvedValueOnce({ value: { ...ready, rules: [], launcher: null, paths: [] } })
     .mockResolvedValueOnce({ value: ready })
   const applyRules = vi.fn().mockResolvedValue({ error: '测试：预览的修订已过期' })
   const { root, locked } = await mountRules({ previewRules, applyRules })
   const preview = button(root, 'game.rules.preview')
-  // 安装正在维护时连预览也被锁，不能用旧的安装读取建立预览。
+  // 自动读回执是只读；安装维护仍禁止手动预览及提交。
   locked.value = true
   await nextTick()
   expect(preview.disabled).toBe(true)
-  expect(previewRules).not.toHaveBeenCalled()
   locked.value = false
   await nextTick()
-  preview.click()
   // 读取失败可从通知重试；没有匹配规则是正常结果而非另一条错误。
   const unreadable = await notice('测试：规则目录不可读')
   button(unreadable, 'game.common.retry').click()
@@ -90,4 +113,39 @@ test('规则读取可重试，空预览不给出应用入口，受理失败清�
   button(root, 'game.maintenance.apply').click()
   await notice('测试：预览的修订已过期')
   expect(root.querySelector('.rules-list')).toBeNull()
+})
+
+test('规则的启动前置和环境变量只读显示，同名自定义值不被改写', async () => {
+  const target = resource()
+  const profile = profileDefaults(target.id, target.name)
+  profile.launch.env = [{ key: 'SteamOS', value: '0' }]
+  const read = vi.fn(async () => ({ value: profile }))
+  const save = vi.fn<(id: string, payload: string) => Promise<{ value: null }>>().mockResolvedValue({ value: null })
+  // 规则来自安装回执，与从数据库读取的配置草稿不是同一份数据。
+  const previewRules = async () => ({ value: { ...ready, phase: 'applied', launcher: 'tools/wrapper.exe', steamDeck: true, rules: [] } })
+  const { root } = await mountSurface(GameSettingsDialog, {
+    props: { game: target, status: installStatus({ installed }), initialSection: 'info', readError: '', reading: false, refresh: vi.fn() },
+    globals: { ssmt4Desktop: { downloads: { previewRules }, gameProfiles: { read, save,
+      paths: async () => ({ value: { executable: '', cwd: '' } }),
+      preview: async () => ({ value: { command: '' } }),
+    } } },
+  })
+  const launchTab = [...root.querySelectorAll<HTMLButtonElement>('.editor-rail nav button')]
+    .find(tab => tab.textContent?.endsWith(t('game.settings.launchTab')))!
+  launchTab.click()
+  await vi.waitFor(() => expect(root.textContent).toContain(t('game.rules.injectedEnvironment')))
+  expect(root.textContent).toContain('tools/wrapper.exe')
+  expect(root.textContent).toContain('STEAMDECK=1')
+  expect(root.textContent).toContain('SteamOS=1')
+  // 用户可识别哪个默认值被覆盖，但这里只能编辑自己的配置行。
+  expect(root.textContent).toContain(t('game.rules.overriddenByCustom'))
+  expect(field<HTMLInputElement>(root, 'game.launch.variableValue').value).toBe('0')
+  expect(root.querySelectorAll('input[placeholder="KEY"]')).toHaveLength(1)
+
+  // 保存其他草稿值后，规则默认值仍不属于可导出的配置。
+  await enter(field(root, 'game.launch.args'), '-windowed')
+  button(root, 'game.settings.save').click()
+  await vi.waitFor(() => expect(root.querySelector('.editor-sync')?.textContent).toBe(t('game.settings.synchronized')))
+  const [, payload] = save.mock.lastCall!
+  expect(parseProfile(payload, profile).launch.env).toEqual([{ key: 'SteamOS', value: '0' }])
 })

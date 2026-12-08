@@ -1,6 +1,6 @@
 //! 四类个人记录只按稳定业务键读写，不能解释外部库提供的列名或 SQL。
 
-use super::{invalid, projection};
+use super::{PROFILE, invalid, projection};
 use crate::server::game_install::manifest::valid_id;
 use rusqlite::{Connection, OptionalExtension, Row as SqlRow, params};
 use serde_json::Value;
@@ -52,7 +52,7 @@ impl Kind {
                 delete: Some("DELETE FROM proton_imports WHERE path=?1"),
             },
             Self::Profile => &Definition {
-                table: "game_launch_profiles",
+                table: PROFILE,
                 archive_field: "profile",
                 list: "SELECT game_id,profile FROM game_launch_profiles ORDER BY game_id",
                 one: "SELECT profile FROM game_launch_profiles WHERE game_id=?1",

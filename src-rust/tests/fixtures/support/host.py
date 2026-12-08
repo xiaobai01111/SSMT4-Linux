@@ -125,9 +125,12 @@ class Fixture:
     def transfer(self, job):
         return json.loads((self.folder(job) / 'transfer.json').read_bytes())
 
+    def writer(self):
+        # 只打开种子已建好的独立库；路径错误不能创建新数据库。
+        return closing(sqlite3.connect(f'file:{self.database}?mode=rw', uri=True))
+
     def script(self, statement):
-        # 只在种子已建好的独立库中安装/撤去探针；路径错误不能创建新数据库。
-        with closing(sqlite3.connect(f'file:{self.database}?mode=rw', uri=True)) as db:
+        with self.writer() as db:
             db.executescript(statement)
 
     @contextmanager

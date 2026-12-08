@@ -1,11 +1,12 @@
 import { expect, onTestFinished, test, vi } from 'vitest'
-import { h, nextTick, ref } from 'vue'
+import { h, nextTick, reactive, ref } from 'vue'
 import GameLaunchSettings from '@/components/games/profile/GameLaunchSettings.vue'
 import type { DownloadJob, GameInstallStatus, LauncherInstallerDownloadJob, ProtonReply } from '@/desktop/bridge'
 import { launchDefaults, type GameLaunch } from '@/features/games/launch'
+import { profileDefaults } from '@/features/games/profile'
 import { runtimeDefaults } from '@/features/games/runtime'
 import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
-import { button, enter, field, guidedGame, importedDirectory, t } from './fixtures'
+import { button, enter, field, guidedGame, importedDirectory, notice, t } from './fixtures'
 import { downloadsHost, launcherInstallerJob } from '../operations/downloads'
 import { mountSurface } from '../support/mount'
 
@@ -16,6 +17,14 @@ function requiredElement<T extends Element = HTMLElement>(root: ParentNode, sele
   return node
 }
 
+function openPreview(root: ParentNode) {
+  // 命令预览嵌套在游戏选项里；先打开外层，再点击预览自己的标题。
+  requiredElement(root, '.editor-section:has(#launch-command-preview-title) > summary').click()
+  const summary = requiredElement(root, 'summary:has(#launch-command-preview-title)')
+  summary.click()
+  return summary.closest('details')!
+}
+
 async function mountLaunch(draft: Partial<GameLaunch>, target: {
   gameId: string, installation?: GameInstallStatus['installed'], imported?: GameInstallStatus['imported'],
 } = { gameId: 'game' }) {
@@ -23,9 +32,9 @@ async function mountLaunch(draft: Partial<GameLaunch>, target: {
   const runtime = runtimeDefaults()
   // 用共享桌面挂载清理进度通知，同时保留父级接收的真实草稿。
   const { root, pinia } = await mountSurface(() => h(GameLaunchSettings, {
-    ...target, runtime, synchronized: true, modelValue: launch.value,
+    ...target, runtime, info: profileDefaults(target.gameId, 'Atlas').info, synchronized: true, modelValue: launch.value,
     'onUpdate:modelValue': (value: GameLaunch) => { launch.value = value },
-  }), { globals: { useUiText: () => t } })
+  }))
   return { root, launch, pinia }
 }
 
@@ -63,12 +72,13 @@ test('桌面命令预览忽略较晚抵达的旧草稿回执', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   const old = Promise.withResolvers<{ value: { command: string } }>()
   const preview = vi.fn().mockReturnValueOnce(old.promise).mockResolvedValueOnce({ value: { command: '/games/run --new' } })
+  // 目录解析与命令预览走不同的桥接调用，路径回执不决定预览文本。
   const paths = vi.fn().mockResolvedValue({ value: { executable: '/games/run', cwd: '/games' } })
   vi.stubGlobal('ssmt4Desktop', { gameProfiles: { preview, paths } })
   const { root } = await mountLaunch({ executable: '/games/run', args: '--old' })
   const output = () => requiredElement(root, 'output').textContent?.trim()
   // 打开输出所在的折叠面板后才判断用户能读到的预览状态。
-  requiredElement<HTMLDetailsElement>(root, 'details:has(output)').open = true
+  openPreview(root)
 
   // 第一次请求已经发出才编辑，确保测试的不是防抖取消，而是在途回执换序。
   await vi.advanceTimersByTimeAsync(200)
@@ -83,6 +93,50 @@ test('桌面命令预览忽略较晚抵达的旧草稿回执', async () => {
   await old.promise
   await nextTick()
   expect(output()).toBe('/games/run --new')
+})
+
+test('无法核验导入时停止预览，状态恢复后才重新显示当前命令', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const old = Promise.withResolvers<{ value: { command: string } }>()
+  const preview = vi.fn().mockReturnValueOnce(old.promise).mockResolvedValueOnce({ value: { command: '/games/current' } })
+  const paths = vi.fn().mockResolvedValue({ value: { executable: '/games/current', cwd: '/games' } })
+  vi.stubGlobal('ssmt4Desktop', { gameProfiles: { preview, paths } })
+  const target = reactive<{ gameId: string, imported: NonNullable<GameInstallStatus['imported']> }>({
+    gameId: 'atlas', imported: importedDirectory,
+  })
+  const { root } = await mountLaunch({ executable: '/old/manual' }, target)
+  const details = openPreview(root)
+  await vi.advanceTimersByTimeAsync(200)
+
+  // 让绑定在旧请求仍运行时失效，避免只覆盖预览尚未提交的情况。
+  target.imported = { ...importedDirectory, state: 'unknown' }
+  await nextTick()
+  old.resolve({ value: { command: '/old/stale' } })
+  await vi.advanceTimersByTimeAsync(200)
+  expect(details.textContent).toContain(t('game.import.unknownHint'))
+  expect(details.querySelector('output')).toBeNull()
+  expect(preview).toHaveBeenCalledTimes(1)
+  expect(paths).toHaveBeenCalledTimes(1)
+
+  // 同一个绑定恢复可核验后，应发出新请求而不是重新使用迟到的旧结果。
+  target.imported = importedDirectory
+  await nextTick()
+  await vi.advanceTimersByTimeAsync(200)
+  expect(details.textContent).not.toContain(t('game.import.unknownHint'))
+  expect(details.querySelector('output')?.textContent).toContain('/games/current')
+})
+
+test('已就绪快照之后发生的宿主拒绝仍翻译错误并保留诊断编号', async () => {
+  // 初始登记仍为就绪；正文权限故障只在实际的宿主预览中出现。
+  vi.stubGlobal('ssmt4Desktop', { gameProfiles: {
+    paths: async () => ({ value: { executable: '/games/run', cwd: '/games' } }),
+    preview: async () => ({ error: 'native permission error', errorCode: 'GAME_IMPORT_ACCESS_DENIED', operationId: 'cafe-1-2' }),
+  } })
+  const { root } = await mountLaunch({}, { gameId: 'atlas', imported: importedDirectory })
+  expect(openPreview(root).open).toBe(true)
+  const alert = await notice(t('game.import.accessDeniedHint'))
+  expect(alert.textContent).toContain('cafe-1-2')
+  expect(alert.textContent).not.toContain('native permission error')
 })
 
 const { installation: guidedInstall } = guidedGame
@@ -146,7 +200,7 @@ test('已上线的安装回执决定启动器指南、自动路径和手选程�
   expect(launch.value).toEqual({ ...launchDefaults(), prefix, executable: manualExecutable })
 })
 
-test('C: 回执显示受管程序且保留未使用的自定义设置', async () => {
+test('正文无法核验时 C: 回执仍能独立预览，且不丢弃未使用的草稿', async () => {
   vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
   // 即使旧状态仍带启动器描述，C: 收据也只显示并运行已签收的主程序。
   const installation = { ...guidedInstall, entryInPrefix: true as const }
@@ -157,10 +211,12 @@ test('C: 回执显示受管程序且保留未使用的自定义设置', async ()
   vi.stubGlobal('ssmt4Desktop', { chooseGamePath: vi.fn(), gameProfiles: { paths, preview } })
   // 暂不使用的草稿不应被清空，切回普通安装后仍可使用。
   const draft = { executable: '/old/custom.exe', prefix: '/old/prefix' }
-  const { root, launch } = await mountLaunch(draft, { gameId: guidedGame.gameId, installation })
+  const imported = { ...importedDirectory, jobId: installation.jobId, associated: true, state: 'unknown' } as const
+  const { root, launch } = await mountLaunch(draft, { gameId: guidedGame.gameId, installation, imported })
   const program = field<HTMLInputElement>(root, 'game.launch.executable')
   await vi.advanceTimersByTimeAsync(200)
   expect(program.value).toBe(executable)
+  expect(root.querySelector('#launch-command-preview')?.textContent).toContain(executable)
   expect(program.readOnly).toBe(true)
   expect(root.querySelector('.launcher-guide')).toBeNull()
   expect(field<HTMLInputElement>(root, 'game.prefix.managedPath').value).toBe(installation.prefix)
@@ -174,9 +230,11 @@ test.each([
   { name: '旧关联无入口', imported: { entry: '' }, hint: 'game.launch.publisherBodyRequired' },
   { name: '不同任务', imported: { jobId: importedDirectory.jobId }, hint: 'game.launch.publisherBodyRequired' },
   { name: '独立导入', imported: { associated: false }, hint: 'game.launch.publisherBodyRequired' },
-  { name: '正文离线', imported: { state: 'offline' }, hint: 'game.launch.publisherBodyRequired' },
-  { name: '正文替换', imported: { state: 'changed' }, hint: 'game.launch.publisherBodyRequired' },
-  { name: '入口缺失', imported: { state: 'missingEntry' }, hint: 'game.launch.publisherBodyRequired' },
+  { name: '正文离线', imported: { state: 'offline' }, hint: 'game.import.offlineHint' },
+  { name: '正文替换', imported: { state: 'changed' }, hint: 'game.import.changedHint' },
+  { name: '入口缺失', imported: { state: 'missingEntry' }, hint: 'game.import.missingEntryHint' },
+  { name: '权限被拒绝', imported: { state: 'accessDenied' }, hint: 'game.import.accessDeniedHint' },
+  { name: '状态未知', imported: { state: 'unknown' }, hint: 'game.import.unknownHint' },
   { name: '启动器离线', imported: {}, online: false, hint: 'game.launch.migotoUnavailable' },
   { name: '同任务可用入口', imported: {}, enabled: true, hint: 'game.launch.prefixLauncher.migoto' },
 ] as const)('C: 仅在启动器及同任务游戏入口可用时可启用 3DMigoto（$name）', async (row) => {
@@ -202,6 +260,7 @@ test('外部源离线时不显示自动入口，仍可打开独立的私有 Pref
   const { root } = await mountLaunch({}, { gameId: 'atlas', imported })
   await vi.advanceTimersByTimeAsync(200)
   expect(paths).not.toHaveBeenCalled()
+  expect(preview).not.toHaveBeenCalled()
   expect(field<HTMLInputElement>(root, 'game.launch.executable').value).toBe('')
   expect(field<HTMLInputElement>(root, 'game.prefix.managedPath').value).toBe(imported.prefix)
   const open = button(root, 'game.prefix.open')

@@ -1,11 +1,12 @@
 <script setup lang="ts">
+import 'daisyui/components/alert.css'
 import 'daisyui/components/input.css'
 import 'daisyui/components/select.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { handledFailure } from '@/diagnostics/operations'
 import { errorText, replyValue, type GameInstallStatus, type ProtonReply } from '@/desktop/bridge'
 import { showNotification } from '@/features/feedback/notifications'
-import { gameErrorKey } from '@/features/games/error'
+import { gameErrorKey, gameImportIssue } from '@/features/games/error'
 
 const props = defineProps<{
   status: GameInstallStatus, locked: boolean, execute: (action: () => Promise<void>) => Promise<void>,
@@ -17,6 +18,7 @@ const choose = desktop?.chooseGamePath
 const imported = computed(() => props.status.imported)
 const associated = computed(() => props.status.installed?.entryInPrefix === true || imported.value?.associated === true)
 const title = computed(() => associated.value ? 'game.import.associate' : 'game.import.title')
+const issue = computed(() => gameImportIssue(imported.value?.state))
 // 渠道选项只用宿主发布的键；下载安装的默认选项不能代替用户确认。
 const channels = computed(() => props.status.importChannels)
 const picking = ref(false)
@@ -51,6 +53,8 @@ watch([() => props.status.installed?.jobId, () => imported.value?.jobId, () => i
   draft.value = undefined
   confirmation.value = false
 }, { flush: 'sync' })
+// 访问状态变更时废弃旧入口草稿；用户已主动发起的解除仍针对同一登记。
+watch(() => imported.value?.state, () => { draft.value = undefined }, { flush: 'sync' })
 // 确认区域默认聚焦取消，不会在连续按回车时撤销绑定。
 watch(confirmation, action => { if (action) cancel.value?.focus() }, { flush: 'post' })
 
@@ -115,6 +119,7 @@ function channelName(key: string) {
   <section class="card card-border install-card" :class="{ 'is-offline': imported && imported.state !== 'ready' }" :aria-labelledby="`${id}-title`">
     <h3 :id="`${id}-title`" class="card-title">{{ t(imported ? 'game.import.body' : title) }}</h3>
     <template v-if="imported">
+      <p v-if="issue" class="alert alert-soft" :class="['accessDenied', 'unknown'].includes(imported.state) ? 'alert-error' : 'alert-warning'" role="status">{{ t(issue) }}</p>
       <dl class="body-details">
         <dt>{{ t('game.import.root') }}</dt><dd class="technical"><bdi>{{ imported.root }}</bdi></dd>
         <template v-if="!associated">
@@ -123,12 +128,14 @@ function channelName(key: string) {
         <template v-if="!associated || imported.entry">
           <dt>{{ t('game.import.entry') }}</dt><dd class="technical"><bdi>{{ imported.entry }}</bdi></dd>
         </template>
-        <template v-if="imported.windowsPath">
+        <template v-if="imported.state === 'ready' && imported.windowsPath">
           <dt>{{ t('game.import.windowsPath') }}</dt><dd class="technical"><bdi dir="ltr">{{ imported.windowsPath }}</bdi></dd>
         </template>
       </dl>
-      <p class="editor-help">{{ t(imported.windowsPath ? 'game.import.windowsHint' : associated ? 'game.import.associateHint' : 'game.import.unverified') }}</p>
-      <p class="editor-help">{{ t(associated ? 'game.import.relinkAssociated' : 'game.import.relink') }}</p>
+      <template v-if="imported.state === 'ready'">
+        <p class="editor-help">{{ t(imported.windowsPath ? 'game.import.windowsHint' : associated ? 'game.import.associateHint' : 'game.import.unverified') }}</p>
+        <p class="editor-help">{{ t(associated ? 'game.import.relinkAssociated' : 'game.import.relink') }}</p>
+      </template>
     </template>
     <p v-else class="editor-help">{{ t(associated ? 'game.import.associateHint' : 'game.import.pickHint') }}</p>
     <p v-if="!canBind && !imported" class="editor-help">{{ t('game.import.sourceUnavailable') }}</p>

@@ -61,12 +61,13 @@ impl Anchor {
             let (anchor, _) = Self::logs()?;
             return if anchor.root == root { Ok(anchor) } else { Err(io::Error::other("固定日志目录发生变化")) };
         }
-        let data = UserDirs::current()?.data_dir();
+        let dirs = UserDirs::current()?;
+        let data = dirs.data_dir();
         if data.join("cache") != root {
             return Err(io::Error::other(UiIssue::new("cache.reason.activeDataChanged", "活动数据目录发生变化")));
         }
         // 从已固定的数据目录逐层进入，cache 本身禁止跨挂载。
-        let held = open_existing(&data)?;
+        let held = dirs.open_data_dir()?;
         let cache = task_cache::local_child(&held, OsStr::new("cache"))?;
         Self::held(root, &held, &cache)
     }

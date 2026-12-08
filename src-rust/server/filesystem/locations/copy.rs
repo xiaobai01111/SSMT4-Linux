@@ -2,20 +2,22 @@
 
 use super::{Paths, user_dir};
 use crate::server::{
+    database::Database,
     filesystem::{LAUNCHER_INSTALLERS, descriptor},
     game_install::uninstall::Rebind,
 };
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, backup::Backup};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read},
+    io,
     os::unix::fs::{DirBuilderExt, OpenOptionsExt, symlink},
     path::Path,
 };
 
+// 防止路径变动时把特殊文件当作普通数据；真正读取前仍从句柄核对类型。
 fn regular(path: &Path) -> io::Result<File> {
-    // 打开时拒绝末级链接和阻塞设备，固定源文件的 inode 后再进行校验。
+    // 非阻塞打开避免在校验前卡在管道上；NOFOLLOW 拒绝竞争换入的末级链接。
     let mut options = OpenOptions::new();
     let flags = libc::O_NOFOLLOW | libc::O_NONBLOCK;
     let reader = options.custom_flags(flags).read(true);
@@ -26,15 +28,8 @@ fn regular(path: &Path) -> io::Result<File> {
 // 有界缓冲可处理大文件，复制后重新读取目的卷上的字节进行比对。
 fn digest(path: &Path) -> io::Result<[u8; 32]> {
     let mut hash = Sha256::new();
-    let mut input = regular(path)?;
-    let mut buffer = [0; 65536];
-    loop {
-        let count = input.read(&mut buffer)?;
-        if count == 0 {
-            return Ok(hash.finalize().into());
-        }
-        hash.update(&buffer[..count]);
-    }
+    crate::checksum::update(regular(path)?, &mut hash)?;
+    Ok(hash.finalize().into())
 }
 
 /// SQLite 与普通文件均独占新名字，两个来源不能覆盖同一个目标。
@@ -65,37 +60,45 @@ pub(crate) fn backup_sqlite_snapshot(db: &Connection, target: &Path) -> rusqlite
 }
 
 /// 主库通过只读连接备份，复制中包括已提交但仍在 WAL 的事务。
-fn database(source: &Path, target: &Path) -> rusqlite::Result<()> {
-    let db = Connection::open_with_flags(source, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
-    backup_sqlite_snapshot(&db, target)?;
-    // 完整性校验失败时发布尚未开始，旧库和伴随日志仍保留原位。
-    let copy = Connection::open_with_flags(target, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let check: String = copy.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
-    if check != "ok" {
-        return Err(rusqlite::Error::InvalidQuery);
+fn database(source: &File, target: &File) -> io::Result<()> {
+    let source = Database::open_read_only_in(source).map_err(io::Error::other)?;
+    let mut target = Database::open_recovery_in(target).map_err(io::Error::other)?;
+    {
+        let backup = Backup::new(source.read_connection().map_err(io::Error::other)?, target.connection().map_err(io::Error::other)?)
+            .map_err(io::Error::other)?;
+        backup.run_to_completion(128, std::time::Duration::from_millis(10), None).map_err(io::Error::other)?;
     }
-    Ok(())
+    // 完整性校验失败时发布尚未开始，旧库和伴随日志仍保留原位。
+    let reader = target.read_connection().map_err(io::Error::other)?;
+    let check: String = reader.query_row("PRAGMA integrity_check", [], |row| row.get(0)).map_err(io::Error::other)?;
+    if check != "ok" {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "业务数据库副本未通过完整性校验"));
+    }
+    target.shutdown().map_err(io::Error::other)
 }
 
-// 临时窗口锁和下载锁由新会话重新取得，不能复制旧 PID、套接字或锁 inode。
-fn skipped(path: &Path, paths: &Paths, fixed_metadata: &Path) -> bool {
-    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
-    if path == fixed_metadata
-        || path == paths.config
-        || (path.parent() == Some(paths.data.as_path()) && matches!(name, user_dir::LOGS | "download.lock"))
-    {
-        return true;
+impl Context<'_> {
+    // 临时窗口锁和下载锁由新会话重新取得，不能复制旧 PID、套接字或锁 inode。
+    fn skipped(&self, path: &Path, source: &Path) -> bool {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or_default();
+        let paths = self.paths;
+        if path == self.fixed_metadata
+            || path == paths.config
+            || (path.parent() == Some(paths.data.as_path()) && matches!(name, user_dir::LOGS | "download.lock"))
+        {
+            return true;
+        }
+        // 历次迁移的备份留在原卷；游戏树是交付物，其中同名目录绝不是迁移备份。
+        if archived(name) && !path.starts_with(paths.data.join("Game")) && source.is_dir() {
+            return true;
+        }
+        let parent = path.parent();
+        if parent == Some(&paths.data.join("electron")) {
+            return matches!(name, "SingletonLock" | "SingletonSocket" | "SingletonCookie" | "DevToolsActivePort");
+        }
+        // 伴随文件属于原库，不能覆盖刚由 SQLite 建出的目标快照。
+        parent == Some(&paths.config) && matches!(name, "ssmt4.sqlite3-wal" | "ssmt4.sqlite3-shm" | "ssmt4.sqlite3-journal")
     }
-    // 历次迁移的备份留在原卷；游戏树是交付物，其中同名目录绝不是迁移备份。
-    if archived(name) && !path.starts_with(paths.data.join("Game")) && path.is_dir() {
-        return true;
-    }
-    let parent = path.parent();
-    if parent == Some(&paths.data.join("electron")) {
-        return matches!(name, "SingletonLock" | "SingletonSocket" | "SingletonCookie" | "DevToolsActivePort");
-    }
-    // 伴随文件属于原库，不能覆盖刚由 SQLite 建出的目标快照。
-    parent == Some(&paths.config) && matches!(name, "ssmt4.sqlite3-wal" | "ssmt4.sqlite3-shm" | "ssmt4.sqlite3-journal")
 }
 
 // 归档名包含进程号、纳秒时间和重试序号；
@@ -110,34 +113,37 @@ fn archived(name: &str) -> bool {
 
 pub(super) struct Context<'a> {
     pub paths: &'a Paths,
+    pub source: (&'a File, &'a File),
     pub fixed_metadata: &'a Path,
     pub fixed_locations: &'a Path,
     pub bodies: Rebind,
 }
 
 impl Context<'_> {
-    fn directory(&mut self, source: &Path, target: &Path, layout: bool) -> io::Result<()> {
+    fn directory(&mut self, source: &Path, target: &Path, logical: Option<&Path>) -> io::Result<()> {
         // 受管安装和安装包的祖先不能受宽松 umask 影响，对其他用户开放写入。
-        let mode = match layout {
-            false => 0o755,
-            true if source.starts_with(self.paths.data.join("Game")) => 0o700,
-            true if source.starts_with(self.paths.data.join(LAUNCHER_INSTALLERS)) => 0o700,
-            true => 0o777,
+        let mode = match logical {
+            None => 0o755,
+            Some(path) if path.starts_with(self.paths.data.join("Game")) => 0o700,
+            Some(path) if path.starts_with(self.paths.data.join(LAUNCHER_INSTALLERS)) => 0o700,
+            Some(_) => 0o777,
         };
         let created = fs::DirBuilder::new().mode(mode).create(target);
         created?;
-        if layout && let Some(body) = self.bodies.source(source, target)? {
-            // 只有从同一个已签发的 FD 复制，才能在新卷签发本体身份。树内不应用布局排除规则。
-            self.tree(&descriptor(&body), target, false)
+        if let Some(path) = logical
+            && let Some(body) = self.bodies.source(path, &File::open(target.parent().expect("暂存子目录有父目录"))?)?
+        {
+            self.tree(&descriptor(&body), target, None)
         } else {
-            self.tree(source, target, layout)
+            self.tree(source, target, logical)
         }
     }
 
-    fn entry(&mut self, source: &Path, target: &Path, layout: bool) -> io::Result<()> {
+    fn entry(&mut self, source: &Path, target: &Path, logical: Option<&Path>) -> io::Result<()> {
         let kind = fs::symlink_metadata(source)?.file_type();
         if kind.is_dir() {
-            return self.directory(source, target, layout);
+            let pinned = OpenOptions::new().read(true).custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW).open(source)?;
+            return self.directory(&descriptor(&pinned), target, logical);
         }
         // 保留链接原文，不沿配置文件或 Chromium 缓存中的链接读取外部内容。
         if kind.is_symlink() {
@@ -146,26 +152,46 @@ impl Context<'_> {
         if !kind.is_file() {
             return Err(io::Error::other(format!("无法迁移特殊文件 {}", source.display())));
         }
-        if layout && source == self.paths.config.join("ssmt4.sqlite3") {
-            // 备份接口允许写入已有数据库，先独占创建目标，确保不会接管旧副本或链接。
-            let saved = new_file(target)?;
-            database(source, target).map_err(io::Error::other)?;
-            return saved.sync_all();
+        if logical.is_some_and(|path| path == self.paths.config.join("ssmt4.sqlite3")) {
+            return self.database_entry(target);
         }
         file(source, target)
     }
 
-    pub(super) fn tree(&mut self, source: &Path, target: &Path, layout: bool) -> io::Result<()> {
-        // 只有活动布局才跳过独立迁移的子树；
-        // 安装内部恰好同名的存档仍须逐字节迁移。
+    fn database_entry(&self, target: &Path) -> io::Result<()> {
+        // 备份接口允许写入已有数据库，先独占创建目标，确保不会接管旧副本或链接。
+        let saved = new_file(target)?;
+        let parent = File::open(target.parent().expect("暂存数据库有父目录"))?;
+        database(self.source.1, &parent)?;
+        drop(parent);
+        saved.sync_all()
+    }
+
+    pub(super) fn root(&mut self, logical: &Path, target: &File) -> io::Result<()> {
+        let root = if logical == self.paths.data { self.source.0 } else { self.source.1 };
+        self.tree(&descriptor(root), &descriptor(target), Some(logical))
+    }
+
+    fn tree(&mut self, source: &Path, target: &Path, logical: Option<&Path>) -> io::Result<()> {
+        // 安装内部恰好同名的存档仍须逐字节迁移，只对活动布局应用跳过规则。
         for child in fs::read_dir(source)? {
-            let child = child?;
-            let path = child.path();
-            if !layout || (path != self.fixed_locations && !skipped(&path, self.paths, self.fixed_metadata)) {
-                self.entry(&path, &target.join(child.file_name()), layout)?;
-            }
+            self.copy_child(child?, target, logical)?;
         }
         let directory = File::open(target)?;
         directory.sync_all()
+    }
+
+    // 固定目录的匹配使用逻辑路径，读源和写目标使用已打开目录的路径。
+    fn copy_child(&mut self, child: fs::DirEntry, target: &Path, logical: Option<&Path>) -> io::Result<()> {
+        let name = child.file_name();
+        let location = logical.map(|path| path.join(&name));
+        if location.as_deref() == Some(self.fixed_locations) {
+            return Ok(());
+        }
+        let from = child.path();
+        if location.as_ref().is_some_and(|path| self.skipped(path, &from)) {
+            return Ok(());
+        }
+        self.entry(&from, &target.join(name), location.as_deref())
     }
 }

@@ -5,8 +5,10 @@ import { test } from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { IDBFactory, IDBObjectStore } from 'fake-indexeddb'
 import { bindBrowserStorage, storageOrigin } from '../../desktop/browser-storage.mjs'
+import { attachDiagnostics } from '../../shared/operation.mjs'
 import { accessBookmarks } from '../../../src/features/storage/bookmarks.ts'
 import { BrowserSaveUnprotected, browserRecords, checkBrowserStorage, writeDraftStorage } from '../../../src/features/storage/browser.ts'
+import { parseProfile, profileDefaults } from '../../../src/features/games/profile.ts'
 import { modPreferenceDefaults, writeModPreferences } from '../../../src/features/mods/model.ts'
 import { browserStorageSource } from '../../../src/shared/browser-storage/records.mjs'
 import { webAddress } from '../../../src/shared/web-address.ts'
@@ -55,6 +57,19 @@ function renderer(t, run = async action => action === 'prepare' ? { change: 'rec
 }
 
 const snapshot = (idb, local = storage()) => browserRecords.snapshot({ idb, local: () => local })
+
+test('temporary rescue profile does not acknowledge persistent bookmarks, Mod settings or drafts', async t => {
+  const { local, idb } = renderer(t)
+  delete window.ssmt4BrowserStorage
+  window.ssmt4Desktop = { recovery: true }
+  // 隔离档案不能把写入退回到临时浏览器存储，并告诉页面已持久化。
+  const denied = { message: 'BROWSER_STORAGE_WRITE_UNAVAILABLE' }
+  await assert.rejects(accessBookmarks({ next: one }), denied)
+  assert.throws(() => writeDraftStorage(draftKey, '{}'), denied)
+  assert.throws(() => writeModPreferences(modPreferenceDefaults()), denied)
+  assert.equal(local.length, 0)
+  assert.deepEqual(await idb.databases(), [])
+})
 
 test('strict reads do not create a bookmark database, and invalid or duplicate rows are not filtered', async () => {
   const idb = new IDBFactory()
@@ -174,6 +189,34 @@ test('draft recovery keeps explicit defaults, excludes credentials and does not 
   assert.throws(() => browserRecords.restoreLocal({ role: 'github.token', before: null, after: null }, local))
 })
 
+for (const selected of ['zzmidx12', 'wwmi-dx12']) {
+  test(`launch drafts preserve ${selected} and reject unsupported modes before changing storage`, async t => {
+    const { idb, local, calls } = renderer(t)
+    await checkBrowserStorage('start')
+    const role = 'draft:game:my-game'
+    const draft = { launch: { migotoMode: selected, migotoEnabled: true } }
+    const text = JSON.stringify(draft)
+    const defaults = profileDefaults('my-game', 'My Game')
+    assert.equal(parseProfile(text, defaults).launch.migotoMode, selected)
+    await writeDraftStorage(draftKey, text)
+    const saved = (await snapshot(idb, local)).records[role]
+    assert.deepEqual(saved, { formatVersion: 1, draft })
+
+    // 不可用模式既不能进入宿主准备事务，也不能由离线备份绕过。
+    const invalid = { message: 'BROWSER_STORAGE_INVALID' }
+    for (const migotoMode of ['efmi-vulkan', 'wwmi-dx12-rt', 'custom']) {
+      const unsupported = { launch: { migotoMode } }
+      const json = JSON.stringify(unsupported)
+      assert.throws(() => parseProfile(json, defaults), /3DMigoto/)
+      await assert.rejects(writeDraftStorage(draftKey, json), invalid)
+      assert.throws(() => browserRecords.restoreLocal({ role, before: saved, after: { formatVersion: 1, draft: unsupported } }, local), invalid)
+    }
+    assert.deepEqual(calls.map(([action]) => action), ['start', 'prepare', 'finish'])
+    const persistedDraft = JSON.parse(local.getItem(draftKey))
+    assert.deepEqual(persistedDraft, draft)
+  })
+}
+
 test('offline adapter source runs without application module globals', async () => {
   // 维护页与应用脚本隔离；只给序列化后的适配器真正需要的浏览器对象。
   const source = browserStorageSource(webAddress, runtime)
@@ -182,13 +225,13 @@ test('offline adapter source runs without application module globals', async () 
     const origin = { idb: indexedDB, local: () => localStorage };
     const role = 'draft:game:my-game';
     const before = (await adapter.snapshot(origin)).records[role] ?? null;
-    const after = { formatVersion: 1, draft: { launch: { migotoEnabled: false } } };
+    const after = { formatVersion: 1, draft: { launch: { migotoEnabled: false, migotoMode: 'wwmi-dx12' } } };
     adapter.restoreLocal({ role, before, after }, localStorage);
     return JSON.stringify(await adapter.snapshot(origin));
   })()`, { URL, structuredClone, indexedDB: new IDBFactory(), localStorage: storage() })
   const actual = JSON.parse(restored)
   assert.deepEqual(actual, {
-    ...empty, records: { 'draft:game:my-game': { formatVersion: 1, draft: { launch: { migotoEnabled: false } } } },
+    ...empty, records: { 'draft:game:my-game': { formatVersion: 1, draft: { launch: { migotoEnabled: false, migotoMode: 'wwmi-dx12' } } } },
   })
 })
 
@@ -213,17 +256,20 @@ test('close blocks new writes and attests after an in-flight native finish', asy
 test('only the trusted main document can attest or write; reload starts a new renderer handshake', async () => {
   const page = 'http://127.0.0.1:3180/'
   const contents = Object.assign(new EventEmitter(), { mainFrame: { url: page }, isDestroyed: () => false })
-  let handler, flushes = 0
+  let handler, pendingStart, flushes = 0
   const calls = []
   contents.ipc = { handle: (_channel, run) => { handler = run } }
   contents.session = { flushStorageData: () => { flushes++ } }
   // 伪造子帧的 URL 与主帧相同，身份检查仍必须失败。
   const main = () => ({ sender: contents, senderFrame: contents.mainFrame })
   contents.send = (_channel, phase) => { void handler(main(), phase, empty) }
-  const binding = bindBrowserStorage(contents, page, { root: '/app', sessionId: 'session', native: async (_root, args, input) => {
+  const binding = bindBrowserStorage(contents, page, { root: '/app', sessionId: 'session', native: async (_root, { args, input }) => {
     const snapshot = JSON.parse(input)
     calls.push([args, snapshot])
-    return { mode: 'normal', change: null }
+    if (args.at(-1) === 'start' && pendingStart) await pendingStart.promise
+    // 启动握手只交付资源等待标记，不暴露报告的项目或将其当作档案异常。
+    const state = calls.length === 1 ? 'runtime-pending' : 'unavailable'
+    return { mode: 'normal', change: null, items: [{ state, reason: 'dataRecovery.reason.resourceBusy' }] }
   } })
   assert.equal(await handler({ sender: contents, senderFrame: { url: page } }, 'start', empty), null)
   contents.mainFrame.url = 'http://127.0.0.1:3181/'
@@ -233,18 +279,66 @@ test('only the trusted main document can attest or write; reload starts a new re
   contents.mainFrame.url = page
   assert.equal(await handler(main(), 'close', empty), null)
   assert.equal(await handler(main(), 'start', { ...empty, records: { 'draft:game:../../etc': { formatVersion: 1 } } }), null)
-  assert.deepEqual(await handler(main(), 'start', empty), { mode: 'normal' })
+  assert.deepEqual(await handler(main(), 'start', empty), { mode: 'normal', resourcePending: true })
   assert.equal(await binding.check(), true)
   assert.equal(await handler(main(), 'start', empty), null)
   // reload 会销毁旧握手；只有新文档完成握手后才允许封存。
   contents.emit('did-start-navigation', {}, page, false, true)
-  assert.deepEqual(await handler(main(), 'start', empty), { mode: 'normal' })
-  const closed = await binding.close()
-  assert.equal(closed, true)
+  pendingStart = Promise.withResolvers()
+  const started = handler(main(), 'start', empty)
+  const closed = binding.close()
+  assert.equal(flushes, 0)
+  pendingStart.resolve()
+  assert.deepEqual(await started, { mode: 'normal' })
+  assert.equal(await closed, true)
   assert.equal(flushes, 1)
   assert.equal(calls[0][0][2], 'http://127.0.0.1:3180')
   // 真实端口参与 origin 身份，哈希路由则不会拆出新档案。
   assert.equal(storageOrigin('file:///app/.output/public/index.html#/settings'), 'file://')
   assert.notEqual(storageOrigin('http://127.0.0.1:3181/'), storageOrigin(page))
   assert.throws(() => storageOrigin('https://example.org/'))
+})
+
+test('浏览器存储故障只公开诊断号，重试可恢复握手', async () => {
+  const page = 'http://127.0.0.1:3180/'
+  let invoke, recovery = 0
+  const contents = Object.assign(new EventEmitter(), {
+    mainFrame: { url: page }, ipc: { handle: (_channel, handler) => { invoke = handler } },
+  })
+  const event = { sender: contents, senderFrame: contents.mainFrame }
+  const snapshot = { ...empty, records: { bookmarks: { formatVersion: 1, material: 'private-browser-record' } } }
+  let result
+  bindBrowserStorage(contents, page, { root: '/app', sessionId: 'session', onRecovery: () => recovery++,
+    native: async (_root, { input }, operationId) => {
+      if (result) return result
+      // 助手的原因和额外字段可能含私有载荷，禁止跟随原生事件传给写者。
+      throw Object.assign(new Error(input), { operationId: operationId ?? 'offline-helper-id', native: {
+        operationId, level: 'FATAL', module: 'panic', event: 'panic', code: 'RUST_PANIC',
+        file: 'src-rust/server/metadata/browser/command.rs', line: 75, cause: input, fields: { input },
+      } })
+    },
+  })
+  const start = () => invoke(event, 'start', snapshot)
+  // 无会话写者时仍交回助手的编号，以免页面失去唯一的故障线索。
+  assert.deepEqual(await start(), { operationId: 'offline-helper-id' })
+  const logs = []
+  attachDiagnostics(contents, { native: entry => logs.push(entry), electron: entry => logs.push(entry) })
+  const failed = await start()
+  assert.ok(failed.operationId)
+  assert.deepEqual(failed, { operationId: logs[0].operationId })
+  assert.deepEqual(await start(), failed)
+  assert.equal(logs.length, 1)
+  assert.equal(logs[0].level, 'FATAL')
+  assert.equal(logs[0].line, 75)
+  const evidence = JSON.stringify(logs)
+  assert.doesNotMatch(evidence, /private-browser-record/)
+  // 业务库异常不能误触发档案隔离；换文档后仅本来源的确切问题触发重启。
+  result = { mode: 'recovery' }
+  assert.deepEqual(await start(), { mode: 'normal', needsAttention: true })
+  assert.equal(recovery, 0)
+  contents.emit('did-start-navigation', {}, page, false, true)
+  result = { mode: 'recovery', profileNeedsRecovery: true }
+  assert.deepEqual(await start(), { mode: 'recovery' })
+  assert.equal(recovery, 1)
+  assert.deepEqual(logs.map(entry => entry.level), ['FATAL', 'INFO'])
 })

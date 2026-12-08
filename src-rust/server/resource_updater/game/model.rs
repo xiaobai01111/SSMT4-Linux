@@ -178,6 +178,8 @@ pub(super) struct Config {
     channels: BTreeMap<String, Channel>,
     #[serde(default)]
     quality_names: BTreeMap<String, String>,
+    #[serde(default)]
+    pub(super) recovery_files: Vec<super::RecoveryFile>,
     entrypoints: Entries,
 }
 
@@ -223,6 +225,7 @@ impl Config {
         for launcher in config.channels.values().filter_map(|channel| channel.prefix_launcher.as_ref()) {
             launcher.validate()?;
         }
+        super::RecoveryFile::validate_all(&config.recovery_files)?;
         Ok(config)
     }
 

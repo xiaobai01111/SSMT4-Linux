@@ -8,6 +8,7 @@ mod http_fixture;
 mod installations;
 mod metadata;
 mod upgrade;
+mod volume_authority;
 
 use rusqlite::Connection;
 use serde_json::Value;
@@ -22,7 +23,10 @@ const CONTROL: &str = ".SSMT4-Linux/locations";
 
 /// 仅对子进程注入测试目录，不修改测试程序的 HOME 或图形会话设置。
 fn command(home: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_ssmt4-linux"));
+    isolated(Command::new(env!("CARGO_BIN_EXE_ssmt4-linux")), home)
+}
+
+fn isolated(mut command: Command, home: &Path) -> Command {
     command
         .env("HOME", home)
         .current_dir(home)
@@ -235,11 +239,10 @@ fn leaves_prior_custom_log_roots_and_pending_log_destinations_intact() -> io::Re
     }
     // 旧版日志字段即使还在已升级的索引中，也不能授权移动日志原件。
     let index = root.join("locations/locations.json");
-    let state = serde_json::json!({
-        "active": {"logs": old, "platform_logs": home.path().join("old-xdg/logs")},
-        "pending": {"id": "1-2", "next": {"logs": destination}, "parents": []},
-        "error": null
-    });
+    let mut state: Value = serde_json::from_reader(fs::File::open(&index)?)?;
+    state["active"]["logs"] = serde_json::json!(old);
+    state["active"]["platform_logs"] = serde_json::json!(home.path().join("old-xdg/logs"));
+    state["pending"] = serde_json::json!({"id": "1-2", "next": {"logs": destination}, "parents": []});
     sample(index, &serde_json::to_string(&state)?)?;
     let active = reply(home.path(), &["storage-bootstrap"])?;
     assert_eq!(active["active"]["logs"].as_str(), root.join("logs").to_str());

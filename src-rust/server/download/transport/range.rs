@@ -38,6 +38,25 @@ pub(super) fn probe(client: &Client, url: Url, run: &Run<'_>) -> Result<Probe, T
     }
 }
 
+/// 固定成员不允许使用服务器返回的整包，也不依赖 ETag 拼接多次响应。
+pub(super) fn member(url: Url, (span, total): (Span, u64), run: &Run<'_>) -> Result<(Representation, Stream), TransferError> {
+    let request = RangeRequest { span, etag: None, follow_redirects: true };
+    let (final_url, response) = run.client.open_url(url, Some(request), run.stop)?;
+    match response.status() {
+        StatusCode::PARTIAL_CONTENT => {}
+        StatusCode::OK => return Err(TransferError::Protocol("来源忽略了请求的固定区间")),
+        status => return Err(HttpFailure::from_headers(status.as_u16(), response.headers())),
+    }
+    if validate_headers(response.headers(), span)?.total != Some(total) {
+        return Err(span::invalid());
+    }
+    // 本地暂存从成员的第零字节开始，用顺序 EOF 回执而不是分块账本。
+    let length = Some(span.len());
+    let identity =
+        Representation { final_url, source_index: run.source_index, length, strong_etag: None, ranges: false, chunk_size: run.chunk_size };
+    Ok((identity, Stream::from_body(response.into_body(), length)))
+}
+
 /// 返回响应头验证过的完整流，尚未开始交付实体。
 pub(super) fn whole(url: Url, response: Response<Body>, run: &Run<'_>) -> Result<(Representation, Stream), TransferError> {
     // 非 200 的错误响应不允许用带歧义的表示头掩盖状态错误。

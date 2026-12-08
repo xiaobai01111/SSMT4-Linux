@@ -41,6 +41,20 @@ fn invalid_names_and_linked_directories_cannot_redirect_edits() -> io::Result<()
     Ok(())
 }
 
+#[test]
+fn profile_migration_ignores_missing_game_config() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let mut stored = false;
+    fixture.0.migrate_profile("new", |old| {
+        assert_eq!(old, None);
+        stored = true;
+        Ok(())
+    })?;
+    assert!(stored);
+    assert!(!fixture.0.root.join("games").try_exists()?);
+    Ok(())
+}
+
 /// 两个独立的管理器同时改同一文件的不同字段，验证读改写期间一直持有目录锁。
 #[test]
 fn concurrent_edits_keep_both_changes() -> io::Result<()> {
@@ -48,7 +62,7 @@ fn concurrent_edits_keep_both_changes() -> io::Result<()> {
     let barrier = Barrier::new(2);
     let apply = |key: &str| {
         // 每个管理器各自打开文件描述符；屏障让两个读改写操作从同一点竞争。
-        let config = Config { root: fixture.0.root.clone(), _layout: None };
+        let config = Fixture::reopen(fixture.0.root.clone())?;
         barrier.wait();
         config.save(Scope::Game("shared"), |fields| {
             fields.insert(key.into(), key.into());

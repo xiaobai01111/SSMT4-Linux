@@ -42,7 +42,7 @@ test('取消、空选择及导航后的文件回执均不修改工作区', async
   // 用可控回执模拟导航发生在用户确认之前，而不是依赖真实定时器。
   const selection = Promise.withResolvers()
   const choices = [{ canceled: true, filePaths: [] }, { canceled: false, filePaths: [] }, selection.promise]
-  const { request, contents, binary } = await migotoWindow(t, () => choices.shift())
+  const { request, contents, binary, events } = await migotoWindow(t, () => choices.shift())
   const input = requestMods({ kind: 'import', enabled: true })
   const canceled = await request('mods', input)
   assert.equal(canceled, null)
@@ -53,6 +53,7 @@ test('取消、空选择及导航后的文件回执均不修改工作区', async
   contents.mainFrame.url = 'file:///app/other.html'
   selection.resolve({ canceled: false, filePaths: ['/tmp/selected'] })
   assert.deepEqual(await pending, failed)
+  assert.deepEqual(events, [])
   await assert.rejects(() => readFile(binary + '.calls'), { code: 'ENOENT' })
 })
 

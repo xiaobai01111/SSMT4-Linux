@@ -14,6 +14,54 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs::File, io, path::Path};
 
+// 根锁覆盖全部资源键；程序目录锁只覆盖对应来源，不能挡住正常游戏比较。
+pub(in crate::server::metadata) const BUSY_REASON: &str = "dataRecovery.reason.resourceBusy";
+pub(in crate::server::metadata) const ROOT_SCOPE: (&str, &str) = ("resource", "*");
+const PROGRAM_SCOPE: (&str, &str) = (PROGRAM, "program");
+
+fn lock_available(directory: &File) -> io::Result<bool> {
+    match configuration::try_read_lock(directory) {
+        Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(false),
+        result => result.map(|()| true),
+    }
+}
+
+// 比较器和凭据核销共享同一标记；没有锁保护的读数不能作为删除证据。
+fn capture_lock(directory: &File, snapshot: &mut Snapshot, (kind, key): (&str, &str)) -> io::Result<bool> {
+    let available = lock_available(directory)?;
+    if !available {
+        snapshot.deferred.insert((kind.into(), key.into()));
+        snapshot.issues.push((kind.into(), key.into(), BUSY_REASON.into()));
+    }
+    Ok(available)
+}
+
+// 检查路径时用同一目录句柄持锁，不会介入首次创建或替换根目录。
+fn open_root(data: &Path) -> io::Result<Option<(File, File)>> {
+    let Some(data) = optional(open_existing(data))? else { return Ok(None) };
+    Ok(optional(Disk::open_directory(&data, "resource"))?.map(|root| (data, root)))
+}
+
+fn program_directory(root: &File) -> io::Result<Option<File>> {
+    Ok(optional(Disk::parent_at(root, PROGRAM_PATH, false))?.map(|(directory, _)| directory))
+}
+
+// 缓存报告只在原来等待的域可复查时重读；目录变化或其他读错交给完整扫描。
+pub(in crate::server::metadata) fn lock_still_busy(data: &Path, program_only: bool) -> bool {
+    let probe = || -> io::Result<bool> {
+        let Some((_, root)) = open_root(data)? else { return Ok(false) };
+        if !lock_available(&root)? {
+            return Ok(!program_only);
+        }
+        if !program_only {
+            return Ok(false);
+        }
+        let Some(directory) = program_directory(&root)? else { return Ok(false) };
+        Ok(!lock_available(&directory)?)
+    };
+    probe().unwrap_or(false)
+}
+
 // 单个见证通过资源根句柄打开父目录，不按用户可替换的绝对路径取原件。
 fn witness(root: &File, path: &str) -> io::Result<Option<String>> {
     let Some((parent, name)) = optional(Disk::parent_at(root, path, false))? else { return Ok(None) };
@@ -93,17 +141,20 @@ fn capture_tree((data, root): (&File, &File), config: &Path, snapshot: &mut Snap
 
 // 程序来源另有正常写者，资源根的共享锁不能替代对应父目录的共享锁。
 fn capture_program(root: &File, snapshot: &mut Snapshot) -> io::Result<()> {
-    let Some((directory, _)) = optional(Disk::parent_at(root, PROGRAM_PATH, false))? else { return Ok(()) };
-    let read = configuration::try_read_lock(&directory).and_then(|()| Disk::read_at(root, PROGRAM_PATH));
+    let Some(directory) = program_directory(root)? else { return Ok(()) };
+    let read = match capture_lock(&directory, snapshot, PROGRAM_SCOPE) {
+        Ok(false) => return Ok(()),
+        result => result.and_then(|_| Disk::read_at(root, PROGRAM_PATH)),
+    };
     match read.and_then(|bytes| bytes.as_deref().map(program_value).transpose()) {
-        Ok(value) => record_value(snapshot, (PROGRAM, "program"), value),
+        Ok(value) => record_value(snapshot, PROGRAM_SCOPE, value),
         Err(error) => record_program_error(root, snapshot, error),
     }
     Ok(())
 }
 
 fn record_program_error(root: &File, snapshot: &mut Snapshot, error: io::Error) {
-    // 写者持锁时不能采集活跃文件见证，因而不能对该次读取错误提供还原方向。
+    // 读取未完成时不为临时读错提供覆盖见证。
     if error.kind() != io::ErrorKind::WouldBlock
         && let Ok(Some(value)) = witness(root, PROGRAM_PATH)
     {
@@ -113,9 +164,10 @@ fn record_program_error(root: &File, snapshot: &mut Snapshot, error: io::Error) 
 }
 
 pub(in crate::server::metadata) fn capture(data: &Path, config: &Path, snapshot: &mut Snapshot) -> io::Result<()> {
-    let Some(data) = optional(open_existing(data))? else { return Ok(()) };
-    let Some(root) = optional(Disk::open_directory(&data, "resource"))? else { return Ok(()) };
-    configuration::try_read_lock(&root)?;
+    let Some((data, root)) = open_root(data)? else { return Ok(()) };
+    if !capture_lock(&root, snapshot, ROOT_SCOPE)? {
+        return Ok(());
+    }
     // 在同一共享锁内观察总索引、账本和本地包，避免截取业务发布的中间态。
     capture_tree((&data, &root), config, snapshot)?;
     capture_program(&root, snapshot)?;

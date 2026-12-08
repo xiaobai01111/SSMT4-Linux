@@ -7,7 +7,7 @@ import { errorText, replyValue, type GameDirectoryImport, type GameDirectoryUpda
 import { formatBytes } from '@/features/downloads/jobs'
 import { showNotification } from '@/features/feedback/notifications'
 import { gameErrorKey } from '@/features/games/error'
-import { startGameDirectoryUpdate } from '@/features/games/maintenance'
+import { gameResultError, startGameDirectoryUpdate } from '@/features/games/maintenance'
 import MeasuredProgress from '@/components/common/MeasuredProgress.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
 
@@ -20,9 +20,10 @@ const bridge = window.ssmt4Desktop?.downloads
 const pageSize = 100
 const plan = computed(() => props.status.externalUpdate)
 const active = computed(() => plan.value?.phase === 'checking' || plan.value?.phase === 'applying')
+// 入口确认缺失也能检查：宿主可用已冻结的正规文件恢复它，不需要先改成另一个 EXE。
+const online = computed(() => props.imported.state === 'ready' || props.imported.state === 'missingEntry')
 // 直接取当前令牌的快照，不保留上一轮或已结束阶段的计数。
 const progress = computed(() => active.value ? plan.value?.progress : undefined)
-const stageKey = computed(() => progress.value ? `game.update.progress.${progress.value.stage}` : `game.update.${plan.value?.phase}`)
 function byteProgress(done: number, total: number) {
   return t('game.update.progress.bytes', { done: formatBytes(done), total: formatBytes(total) })
 }
@@ -56,11 +57,14 @@ const reviewButton = useTemplateRef<HTMLButtonElement>('reviewButton')
 const cancel = useTemplateRef<HTMLButtonElement>('cancel')
 const page = shallowRef<GameDirectoryUpdatePage>()
 const review = computed(() => plan.value?.phase === 'ready' || plan.value?.phase === 'interrupted')
+const stageKey = computed(() => progress.value ? `game.update.progress.${progress.value.stage}`
+  : review.value && !online.value ? 'game.update.blocked' : `game.update.${plan.value?.phase}`)
+const resultError = computed(() => plan.value ? gameResultError(plan.value, t) : '')
 const changes = computed(() => (plan.value?.added ?? 0) + (plan.value?.replaced ?? 0))
 const hasFiles = computed(() => changes.value > 0 && (review.value || plan.value?.phase === 'complete'))
 const listToken = computed(() => resultOpen.value && hasFiles.value ? plan.value?.token : undefined)
-// 同一结果可回到原页；换令牌或进入执行阶段时，不能再确认旧界面。
-watch([() => plan.value?.token, active], ([token], [previous]) => {
+// 同一结果可回到原页；令牌或可访问性变更后不能再确认旧界面。
+watch([() => plan.value?.token, active, () => props.imported.state], ([token], [previous]) => {
   if (token !== previous) offset.value = 0
   resultDialog.value?.close()
   dismissResult()
@@ -91,8 +95,6 @@ useFeedbackNotice(() => pageError.value ? {
   action: { label: t('game.common.retry'), run: () => { attempt.value++ } },
 } : undefined)
 
-// 入口丢失也能检查：宿主可用已冻结的正规文件恢复它，不需要先改成另一个 EXE。
-const online = computed(() => props.imported.state === 'ready' || props.imported.state === 'missingEntry')
 const canCheck = computed(() => Boolean(bridge?.checkGameDirectoryUpdate && online.value && selected.value !== null && !props.locked))
 const canApply = computed(() => Boolean(bridge?.applyGameDirectoryUpdate && online.value && !props.locked && review.value
   && page.value?.total === changes.value))
@@ -135,11 +137,11 @@ function dismissResult() {
 </script>
 
 <template>
-  <section class="card card-border install-card" :aria-labelledby="`${id}-update`">
+  <section v-if="online || plan" class="card card-border install-card" :aria-labelledby="`${id}-update`">
     <h3 :id="`${id}-update`" class="card-title">{{ t('game.update.title') }}</h3>
-    <p class="editor-help">{{ t('game.update.hint') }}</p>
-    <p v-if="!qualities.length && !plan" class="editor-help">{{ t('game.update.sourceUnavailable') }}</p>
-    <div v-if="qualities.length" class="editor-fields">
+    <p v-if="online" class="editor-help">{{ t('game.update.hint') }}</p>
+    <p v-if="online && !qualities.length && !plan" class="editor-help">{{ t('game.update.sourceUnavailable') }}</p>
+    <div v-if="online && qualities.length" class="editor-fields">
       <label class="editor-field">{{ t('game.release.quality') }}
         <select v-model="selected" class="select select-sm" :disabled="locked">
           <option v-if="selected === null" disabled :value="null">{{ t('game.release.chooseQuality') }}</option>
@@ -198,7 +200,7 @@ function dismissResult() {
               <div class="result-status">
                 <p class="update-stage" :data-phase="plan.phase">{{ t(stageKey) }}</p>
                 <p v-if="plan.phase === 'complete' && !changes" class="result-muted">{{ t('game.update.noChanges') }}</p>
-                <p v-if="plan.error" class="result-muted">{{ plan.error }}</p>
+                <p v-if="resultError" class="result-muted">{{ resultError }}</p>
               </div>
               <dl class="result-metrics">
                 <div v-if="plan.version">
@@ -244,7 +246,7 @@ function dismissResult() {
             </template>
             <template v-else>
               <form method="dialog"><button class="btn btn-sm">{{ t('game.common.close') }}</button></form>
-              <button v-if="review" ref="reviewButton" type="button" class="btn btn-sm btn-primary" :disabled="!canApply" @click="confirming = true">
+              <button v-if="review && online" ref="reviewButton" type="button" class="btn btn-sm btn-primary" :disabled="!canApply" @click="confirming = true">
                 {{ t(plan.phase === 'interrupted' ? 'game.update.resume' : 'game.update.review') }}
               </button>
             </template>

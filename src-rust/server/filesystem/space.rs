@@ -1,8 +1,16 @@
 //! fstatvfs 使用已打开的目标句柄；块计数以 f_frsize 为单位。
 
 use super::{Root, Space};
-use rustix::fs::{OFlags, fstatvfs};
-use std::{io, path::Path};
+use rustix::fs::{OFlags, StatVfsMountFlags, fstatvfs};
+use std::{fs::File, io, path::Path};
+
+/// 检查实际写入目录，不用父卷代替嵌套挂载。检查通过不代表之后的写入一定成功。
+pub(crate) fn ensure_writable_mount(parent: &File) -> io::Result<()> {
+    if fstatvfs(parent)?.f_flag.contains(StatVfsMountFlags::RDONLY) {
+        return Err(rustix::io::Errno::ROFS.into());
+    }
+    Ok(())
+}
 
 /// 换算溢出显式报错，截断会让同一设备的总量与可用量失去可比性。
 fn bytes(blocks: u64, unit: u64) -> io::Result<u64> {

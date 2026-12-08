@@ -1,4 +1,4 @@
-import { cleanDiagnosticText, nativeEvent } from './native-events.mjs'
+import { nativeEvent, publicStackFrame } from './native-events.mjs'
 
 const maximum = 2048
 const stackLine = /^\s+(?:at\s|File\s)|^\s*#\d+\s|^\s+\d+:\s0x/i
@@ -43,8 +43,7 @@ export function lineCapture(origin, sink, inspect) {
     // 新的编号零与独立 Backtrace 属于当前来源，不附到相邻的异常或另一进程。
     if (wine && beginsWineStack(pending, line)) enqueue(nativeEvent('Backtrace:', origin))
     if (!sink.ready(line)) { sink.gap(); return }
-    const frame = visible ? cleanDiagnosticText(line).trim() : ''
-    appendStack(frame || '[DISCARDED]')
+    appendStack(visible ? publicStackFrame(line, sink.isPrivate) : '[DISCARDED]')
   }
   function completeLine(terminated = true) {
     if (skipping) { skipping = false; return }
@@ -57,7 +56,7 @@ export function lineCapture(origin, sink, inspect) {
   }
   function captureOutput(line, visible) {
     if (!visible || !sink.ready(line)) { publish(); sink.drop(); return }
-    const event = nativeEvent(line, origin)
+    const event = nativeEvent(line, origin, sink.isPrivate)
     if (event) enqueue(event)
     else publish()
   }

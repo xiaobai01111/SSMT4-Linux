@@ -8,13 +8,12 @@ mod worker;
 
 use super::{Service, State, status::require_game};
 use crate::server::{
-    config::DATABASE_FILE,
     database::{self, first_column},
-    game_install::{external_update::Change, guard, imports, manifest, registry, task_record},
+    game_install::{external_update::Change, guard, imports, manifest, registry},
 };
 use rusqlite::Connection;
 use serde::Serialize;
-use std::{collections::VecDeque, fs::File, io, path::Path};
+use std::{collections::VecDeque, fs::File, io};
 
 pub(super) use store::restore;
 
@@ -30,6 +29,8 @@ pub(super) struct Summary {
     added: i64,
     replaced: i64,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     progress: Option<progress::Progress>,
 }
@@ -97,10 +98,9 @@ pub(crate) fn check_external_update_idle(db: &Connection, game: &str) -> io::Res
     Ok(())
 }
 
-pub(crate) fn check_external_update_relocation(config: &Path) -> io::Result<()> {
-    let Some(db) = task_record::open_at(&config.join(DATABASE_FILE))? else { return Ok(()) };
+pub(crate) fn check_external_update_relocation(db: &Connection) -> io::Result<()> {
     // 目录迁移先于库升级；旧版本没有冻结外部计划，也不因搬家而创建新库。
-    if database::verify_history(&db).map_err(io::Error::other)? < 3 {
+    if database::verify_history(db).map_err(io::Error::other)? < 3 {
         return Ok(());
     }
     let sql = "SELECT EXISTS(SELECT 1 FROM game_directory_updates WHERE current=1
@@ -163,8 +163,13 @@ impl Service {
         require_game(game)?;
         // 接单前固定这代导入的游戏锁，落库成功后才把锁和任务一并交给工人。
         let lease = guard::game(game)?;
+        let binding = self.lock()?.update_binding((game, job))?;
+        // 外盘核验可阻塞；只有该游戏的租约跨过磁盘查询。
+        binding.update_root()?;
         let mut state = self.lock()?;
-        let binding = state.update_binding((game, job))?;
+        if state.update_binding((game, job))? != binding {
+            return Err(stale());
+        }
         let (token, action) = record(&mut state.receipts)?;
         // 状态与队列在同一把锁下交接；任何读者都不会错过已持久化的工作。
         state.external_updates.pending.push_back(Work { game: game.into(), binding, token, action, _lease: lease });

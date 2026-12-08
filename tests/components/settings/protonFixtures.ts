@@ -55,8 +55,9 @@ export async function mountVersions(desktop?: Record<string, unknown>, kind: Ver
 
 // 概览按标签找统计项，测试不依赖本地化后卡片的位置。
 export function summary(root: ParentNode, label: string) {
-  return [...root.querySelectorAll('.overview-stat')].find(el => el.querySelector('.overview-label')?.textContent === label)
-    ?.querySelector('.overview-value')?.textContent
+  // 概览是描述列表：标签在 dt，数值在同一格的 dd。
+  return [...root.querySelectorAll('.overview-stat')].find(el => el.querySelector('dt')?.textContent === label)
+    ?.querySelector('dd')?.textContent
 }
 
 // 以发行版名称查找面板；列表顺序会随扫描回执变化，不能拿数组下标当身份。

@@ -3,28 +3,21 @@ import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { autostart, installDesktopLauncher } from '../../desktop/autostart.mjs'
+import { autostart } from '../../desktop/autostart.mjs'
 
-test('登录项使用图形会话的配置目录，包含工作目录并保留特殊字符', async t => {
+test('便携包通过公开入口登录自启，保留路径特殊字符和用户自有文件', async t => {
   const root = await mkdtemp(join(tmpdir(), 'ssmt4 $folder% '))
   t.after(() => rm(root, { recursive: true, force: true }))
   const env = { HOME: root, XDG_CONFIG_HOME: join(root, 'xdg') }
   const file = join(env.XDG_CONFIG_HOME, 'autostart/ssmt4-linux-launcher.desktop')
-  // 模拟从生成的源码启动，与安装包的 launch 包装器不同。
-  await mkdir(join(root, 'target/debug'), { recursive: true })
-  await writeFile(join(root, 'target/debug/ssmt4-linux'), '', { mode: 0o700 })
-  await mkdir(join(root, 'target/release'), { recursive: true })
-  await writeFile(join(root, 'target/release/ssmt4-linux'), '', { mode: 0o700 })
-  await mkdir(join(root, '.output/public'), { recursive: true })
-  await writeFile(join(root, '.output/public/index.html'), '')
-  const menu = await installDesktopLauncher(root, env)
-  assert.match(await readFile(menu, 'utf8'), /target\/release\/ssmt4-linux" desktop$/m)
+  // 与真实 tar 布局一致：入口自行定位资源，不依赖登录时的工作目录。
+  await writeFile(join(root, 'SSMT4-Linux'), '', { mode: 0o700 })
   assert.equal(await autostart(root, undefined, env), false)
   await autostart(root, true, env)
   // 路径中包含空格和字段替换符，须按桌面项的两层转义编码。
   const contents = await readFile(file, 'utf8')
-  assert.match(contents, /^Exec=.*folder%% .*target\/release\/ssmt4-linux" desktop$/m)
-  assert.ok(contents.includes('Path=' + root.replaceAll(' ', '\\s')))
+  assert.match(contents, /^Exec=.*folder%% .*\/SSMT4-Linux"$/m)
+  assert.doesNotMatch(contents, /^Path=/m)
   assert.equal(await autostart(root, undefined, env), true)
   await autostart(root, false, env)
   assert.equal(await autostart(root, undefined, env), false)
@@ -60,12 +53,30 @@ test('安装态迁移旧受管登录项且仅使用稳定包装器，源码会�
   const migrated = await readFile(file, 'utf8')
   assert.match(migrated, /^Exec=\/usr\/bin\/env -- "[^"\n]+\/SSMT4 v1%% linux\.AppImage"$/m)
   assert.doesNotMatch(migrated, /temporary-mount|^Path=|^Icon=/m)
-  await assert.rejects(autostart(root, false, source), /已安装/)
+  await assert.rejects(autostart(root, false, source), { code: 'AUTOSTART_UNAVAILABLE' })
   assert.equal(await readFile(file, 'utf8'), migrated)
 
   assert.equal(await autostart(root, false, installed), false)
-  await assert.rejects(autostart(root, true, source), /已安装/)
+  await assert.rejects(autostart(root, true, source), { code: 'AUTOSTART_UNAVAILABLE' })
   assert.equal(await autostart(root, undefined, installed), false)
+})
+
+test('临时开发桌面不登记菜单，不读取或修改已有的登录项', async t => {
+  const home = await mkdtemp(join(tmpdir(), 'ssmt4-dev-login-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+  const file = join(home, 'autostart/ssmt4-linux-launcher.desktop')
+  const env = { HOME: home, XDG_DATA_HOME: home, XDG_CONFIG_HOME: home, SSMT4_DESKTOP_PORT: '3000' }
+  // 即使继承了安装环境，也不能在读取设置时迁移旧条目，或在切换开关时覆盖它。
+  const wrapper = join(home, 'SSMT4-Linux')
+  await writeFile(wrapper, '', { mode: 0o700 })
+  await mkdir(join(home, 'autostart'))
+  const legacy = '[Desktop Entry]\nX-SSMT4-Managed=true\nExec=/previous/launcher\n'
+  await writeFile(file, legacy)
+  for (const enabled of [undefined, true, false]) {
+    await assert.rejects(autostart(home, enabled, { ...env, SSMT4_INSTALLED_LAUNCHER: wrapper }), { code: 'AUTOSTART_UNAVAILABLE' })
+  }
+  assert.equal(await readFile(file, 'utf8'), legacy)
+  await assert.rejects(readFile(join(home, 'applications/ssmt4-linux.desktop')), { code: 'ENOENT' })
 })
 
 test('Flatpak 登录项明确不可用且不写沙盒文件', async t => {

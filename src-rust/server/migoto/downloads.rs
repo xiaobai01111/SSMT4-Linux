@@ -2,11 +2,11 @@
 
 use super::{
     invalid,
-    packages::{PackagePlan, valid_tag},
+    packages::{self, PackagePlan, PackageSource, valid_tag},
 };
 use crate::server::{
     download::{DownloadSpec, MemberPlan, TaskId, object_identity},
-    filesystem::{open_existing, remove_held_dir},
+    filesystem::{open_existing, remove_held_dir, storage_volume},
     game_install::{manifest::valid_id, transfer::Disposition},
     task_cache as cache, task_id,
 };
@@ -42,6 +42,8 @@ struct Record {
     phase: String,
     error: Option<String>,
     plan: Option<Plan>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection: Option<PackageSource>,
 }
 
 /// 持有父目录身份；没有冻结附件的排队记录不能授权底层传输。
@@ -68,8 +70,9 @@ fn digest(package: &PackagePlan, first: i64) -> io::Result<String> {
 }
 
 impl Record {
+    // 共用编号分配也会扫描旧资源包任务，只用原卷见证核对冻结目录。
     fn check(&self, id: i64, dir: &File) -> io::Result<()> {
-        if self.id != id || self.directory != object_identity(dir)? || !valid_id(&self.source) || !valid_tag(&self.version) {
+        if self.id != id || !storage_volume::matches_packed(dir, self.directory)? || !valid_id(&self.source) || !valid_tag(&self.version) {
             return Err(damaged());
         }
         self.check_plan()
@@ -148,16 +151,17 @@ impl Frozen {
     }
 
     // 先记录排队意图再向页面返回任务号；附件尚未解析时也能取消。
-    pub(crate) fn new_queued(root: &Path, id: i64, key: (&str, &str)) -> io::Result<Self> {
+    pub(crate) fn new_queued(root: &Path, id: i64, (source, version): (PackageSource, &str)) -> io::Result<Self> {
         let (_, dir) = cache::open_task(root, id)?;
         let record = Record {
             id,
             directory: object_identity(&dir)?,
-            source: key.0.into(),
-            version: key.1.into(),
+            source: source.id.clone(),
+            version: version.to_owned(),
             phase: "queued".into(),
             error: None,
             plan: None,
+            selection: Some(source),
         };
         let job = Self { root: root.to_owned(), dir, record };
         job.save()?;
@@ -167,7 +171,7 @@ impl Frozen {
     // 写回只改最初固定的父目录，不跟随被替换的路径。
     fn save(&self) -> io::Result<()> {
         let (_, current) = cache::open_task(&self.root, self.record.id)?;
-        if object_identity(&current)? != self.record.directory {
+        if !storage_volume::matches_packed(&current, self.record.directory)? {
             return Err(damaged());
         }
         cache::save(&self.dir, RECORD.as_ref(), &self.record)
@@ -176,7 +180,7 @@ impl Frozen {
     pub(crate) fn retire(&self) -> io::Result<()> {
         // 清理器先处理已证明的正文与子日志。此处只解绑父任务自己的提交点。
         let (_, current) = cache::open_task(&self.root, self.id())?;
-        if object_identity(&current)? != self.record.directory {
+        if !storage_volume::matches_packed(&current, self.record.directory)? {
             return Err(damaged());
         }
         // 遇到无法确权的子日志时保留父凭据，重启后也不把这些文件当作活动任务。
@@ -190,9 +194,15 @@ impl Frozen {
         remove_pinned_empty(&open_existing(&self.root)?, self.id().to_string().as_ref(), &current)
     }
 
+    // 新任务不再重读活动清单；只有升级前未冻结的旧记录缺少来源快照。
+    pub(crate) fn resolve_package(&mut self, data: &Path) -> io::Result<Option<PackagePlan>> {
+        packages::resolve_unless_cached(data, (&self.record.source, &self.record.version), self.record.selection.take())
+    }
+
     // 附件和区间已解析完成，必须一次写入，不暴露半份计划。
     pub(crate) fn freeze(&mut self, package: PackagePlan, first: i64) -> io::Result<()> {
         let digest = digest(&package, first)?;
+        self.record.selection = None;
         self.record.plan = Some(Plan { package, first, digest });
         self.record.check_plan()?;
         self.save()
@@ -207,6 +217,20 @@ impl Frozen {
     pub(crate) fn key(&self) -> (&str, &str) {
         (&self.record.source, &self.record.version)
     }
+
+    /// 已排队和已冻结的任务都不能为同标签、不同附件的新请求提供任务号。
+    pub(crate) fn check_reuse(&self, requested: &PackageSource) -> io::Result<()> {
+        let Some(expected) = &requested.pinned else { return Ok(()) };
+        let existing = match self.package() {
+            Some(plan) => plan.pinned_installer(),
+            None => self.record.selection.as_ref().and_then(|source| source.pinned.as_ref()).map(super::sources::PinnedRelease::installer),
+        };
+        if existing != Some(expected.installer()) {
+            return Err(invalid("已排队的 3DMigoto 任务与所请求的固定发行附件不符。"));
+        }
+        Ok(())
+    }
+
     pub(crate) fn id(&self) -> i64 {
         self.record.id
     }

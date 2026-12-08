@@ -239,6 +239,7 @@ test.each([
   let status = installStatus({ installed: launcher, imported: { ...original, state } })
   const entry = 'Another/Game.exe'
   const failure = '测试：所选主程序无效'
+  // 第一次只拒绝入口，第二次才更新登记；两次都不能移除原绑定。
   const forget = vi.fn()
   const bind = vi.fn().mockResolvedValueOnce({ error: failure }).mockImplementationOnce(async () => {
     status = { ...status, imported: { ...original, entry } }
@@ -249,7 +250,12 @@ test.each([
   const { root } = await mountInstall({ gameStatus: async () => ({ value: status }),
     bindGameDirectory: bind, forgetGameDirectory: forget }, pick)
   const correct = await vi.waitFor(() => button(root, 'game.import.correctEntry'))
-  expect(root.textContent).toContain(t(associated ? 'game.import.relinkAssociated' : 'game.import.relink'))
+  const relink = t(associated ? 'game.import.relinkAssociated' : 'game.import.relink')
+  if (state === 'ready') expect(root.textContent).toContain(relink)
+  else {
+    expect(root.textContent).toContain(t('game.import.missingEntryHint'))
+    expect(root.textContent).not.toContain(relink)
+  }
   correct.click()
   const path = await vi.waitFor(() => field<HTMLInputElement>(root, 'game.import.entry'))
   const save = button(root, 'game.import.saveEntry')
@@ -274,4 +280,44 @@ test.each([
   ])
   expect(forget).not.toHaveBeenCalled()
   expect(pick).not.toHaveBeenCalled()
+})
+
+test.each(['accessDenied', 'unknown'] as const)('外部绑定状态 %s 废弃旧入口草稿，恢复访问后保留原登记', async state => {
+  const choice = { channel: importedDirectory.channel, quality: 'high', version: '9.8.7' }
+  const options = { folder: 'Atlas', revision: 'r1', releases: [choice], default: choice }
+  let imported: NonNullable<GameInstallStatus['imported']> = importedDirectory
+  const bind = vi.fn(), forget = vi.fn(), check = vi.fn()
+  const { root } = await mountInstall({ gameStatus: async () => ({ value: installStatus({ imported, options }) }),
+    bindGameDirectory: bind, forgetGameDirectory: forget, checkGameDirectoryUpdate: check })
+  const correct = await vi.waitFor(() => button(root, 'game.import.correctEntry'))
+  correct.click()
+  await vi.waitFor(() => button(root, 'game.import.saveEntry'))
+  await enter(field(root, 'game.import.entry'), 'Other/Game.exe')
+  expect(button(root, 'game.import.saveEntry').disabled).toBe(false)
+
+  // 暂时无法核验根目录不是取消登记：只关闭依赖旧证据的写入表单。
+  imported = { ...imported, state }
+  button(root, 'game.install.refreshStatus').click()
+  const hint = t(`game.import.${state}Hint`)
+  await vi.waitFor(() => expect(root.querySelector('.alert-error')?.textContent).toContain(hint))
+  for (const key of ['correctEntry', 'saveEntry', 'relink', 'missingEntry', 'offline']) {
+    expect(root.textContent).not.toContain(t(`game.import.${key}`))
+  }
+  expect(root.textContent).not.toContain(t('game.update.check'))
+  expect(root.textContent).toContain(imported.root)
+  expect(root.textContent).toContain(imported.prefix)
+  button(root, 'game.import.forget').click()
+  await vi.waitFor(() => button(root, 'game.import.confirmForget'))
+  button(root, 'game.common.cancel').click()
+
+  // 恢复后重开的更正框使用宿主原入口，而不是故障前的未保存文字。
+  imported = importedDirectory
+  button(root, 'game.install.refreshStatus').click()
+  await vi.waitFor(() => expect(button(root, 'game.update.check').disabled).toBe(false))
+  button(root, 'game.import.correctEntry').click()
+  await vi.waitFor(() => expect(field<HTMLInputElement>(root, 'game.import.entry').value).toBe(imported.entry))
+  expect(button(root, 'game.import.saveEntry').disabled).toBe(true)
+  expect(bind).not.toHaveBeenCalled()
+  expect(forget).not.toHaveBeenCalled()
+  expect(check).not.toHaveBeenCalled()
 })

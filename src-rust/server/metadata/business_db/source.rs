@@ -1,24 +1,31 @@
 //! 业务库打开方式与损坏判定；锁冲突、权限异常和设备错误都不允许触发替换。
 
-use super::{DATABASE_FILE, Mark, invalid, sql};
-use crate::server::{database, filesystem::locations::backup_sqlite_snapshot};
-use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension};
-use std::{error::Error, fs::Permissions, io, os::unix::fs::PermissionsExt, path::Path};
+use super::{DATABASE_FILE, Mark, database_io, invalid, sql};
+use crate::server::{
+    database::{self, PinnedConnection},
+    metadata::storage_kind,
+};
+use rusqlite::{Connection, ErrorCode, OptionalExtension};
+use std::{
+    error::Error,
+    ffi::OsStr,
+    fs::{File, Permissions},
+    io,
+    os::unix::fs::PermissionsExt,
+    path::Path,
+};
 
-fn sqlite(path: &Path, open: OpenFlags, begin: &str) -> io::Result<Connection> {
-    let db = Connection::open_with_flags(path, open | OpenFlags::SQLITE_OPEN_NOFOLLOW).map_err(sql)?;
+fn sqlite(db: PinnedConnection, begin: &str) -> io::Result<PinnedConnection> {
     // 扫描不等待另一个会话；不信任磁盘上的函数、触发器和视图定义。
-    db.busy_timeout(std::time::Duration::ZERO).map_err(sql)?;
     db.pragma_update(None, "trusted_schema", false).map_err(sql)?;
     db.pragma_update(None, "foreign_keys", true).map_err(sql)?;
-    let started = db.execute_batch(begin);
-    started.map_err(sql)?;
+    db.execute_batch(begin).map_err(sql)?;
     Ok(db)
 }
 
-pub(super) fn readonly(path: &Path) -> io::Result<Connection> {
+pub(super) fn readonly(root: &File, name: &OsStr) -> io::Result<PinnedConnection> {
     // 延迟事务在首个查询建立包含已提交 WAL 的快照。
-    sqlite(path, OpenFlags::SQLITE_OPEN_READ_ONLY, "BEGIN DEFERRED")
+    sqlite(database::open_snapshot_in(root, name).map_err(database_io)?, "BEGIN DEFERRED")
 }
 
 fn reject_unmigrated_tasks(db: &Connection) -> io::Result<()> {
@@ -66,16 +73,18 @@ pub(super) fn settled(db: &Connection) -> io::Result<()> {
     Ok(())
 }
 
-pub(super) fn writer(path: &Path) -> io::Result<Connection> {
-    // 合并不重新打开只读句柄充当写者；发生竞争时由 SQLite 明确拒绝。
-    // 提前锁住活动库，预检、保全和逐行合并之前不能有新提交插入。
-    sqlite(path, OpenFlags::SQLITE_OPEN_READ_WRITE, "BEGIN IMMEDIATE")
+pub(super) fn writer(root: &File) -> io::Result<PinnedConnection> {
+    // 合并不重新打开只读句柄充当写者；写锁覆盖预检、保全和逐行合并。
+    let db = database::open_existing_in(root, DATABASE_FILE.as_ref()).map_err(database_io)?;
+    sqlite(db, "BEGIN IMMEDIATE")
 }
 
 pub(super) fn version(db: &Connection) -> io::Result<usize> {
     database::verify_snapshot(db).map_err(|error| {
         // 退役基线需手动移开，不作为可原地替换的损坏库处理。
-        let kind = error.source().and_then(|cause| cause.downcast_ref::<io::Error>()).map_or(io::ErrorKind::InvalidData, io::Error::kind);
+        let kind = storage_kind(&error)
+            .or_else(|| error.source().and_then(|cause| cause.downcast_ref::<io::Error>()).map(io::Error::kind))
+            .unwrap_or(io::ErrorKind::InvalidData);
         io::Error::new(kind, error)
     })
 }
@@ -83,9 +92,9 @@ pub(super) fn version(db: &Connection) -> io::Result<usize> {
 pub(super) fn migrated_view(db: &Connection, project: impl FnOnce(&Connection) -> io::Result<()>) -> io::Result<()> {
     // 使用同一个已核验的读事务备份；不能另开连接读到另一提交代次。
     let temporary = tempfile::Builder::new().permissions(Permissions::from_mode(0o700)).tempdir()?;
-    let copy = temporary.path().join(DATABASE_FILE);
-    backup_sqlite_snapshot(db, &copy).map_err(sql)?;
-    let migrated = database::Database::open_at(&copy).map_err(io::Error::other)?;
+    let root = File::open(temporary.path())?;
+    database::backup_snapshot_in(db, &root, DATABASE_FILE.as_ref()).map_err(io::Error::other)?;
+    let migrated = database::Database::open_named_in(&root, DATABASE_FILE.as_ref()).map_err(io::Error::other)?;
     migrated.read_connection().map_err(io::Error::other).and_then(|reading| {
         version(reading)?;
         project(reading)
@@ -123,44 +132,45 @@ fn safe_rebuild(error: &io::Error) -> bool {
     }
 }
 
+pub(super) fn unreadable(error: &io::Error) -> bool {
+    sqlite_code(error) == Some(ErrorCode::NotADatabase)
+}
+
+// 只有明确判定为损坏的原件进入坏库分支，无法访问不等于可替换。
 pub(super) enum Source {
     Absent,
     Current(Mark),
-    Earlier(Connection),
-    PreRefactor(Connection),
-    Damaged(Option<Connection>),
+    Earlier(PinnedConnection),
+    PreRefactor(PinnedConnection),
+    Damaged(Option<PinnedConnection>),
 }
 
 impl Source {
-    pub(super) fn inspect(path: &Path, main: Option<Mark>, rebuild: bool) -> io::Result<Self> {
+    pub(super) fn inspect(root: &File, main: Option<Mark>, rebuild: bool) -> io::Result<Self> {
         let Some(main) = main else {
             return Ok(Self::Absent);
         };
-        let reader = match readonly(path) {
+        let reader = match readonly(root, DATABASE_FILE.as_ref()) {
             Ok(reader) => reader,
-            Err(error) if safe_rebuild(&error) => return Ok(Self::Damaged(None)),
-            Err(error) => return Err(invalid(diagnostic(&error))),
+            Err(error) => return Self::damaged(None, error),
         };
-        // 能打开不等于健康：合法旧版保留整库内容供正常迁移，坏库只迁出可验证的行。
-        if rebuild && database::pre_refactor(&reader).map_err(io::Error::other)? {
-            return Ok(Self::PreRefactor(reader));
-        }
-        Self::classify(reader, main)
+        Self::classify(reader, main, rebuild)
     }
 
-    pub(super) fn replacement_base(self, path: &Path) -> io::Result<Option<Connection>> {
+    pub(super) fn replacement_base(self, root: &File, name: &OsStr) -> io::Result<Option<PinnedConnection>> {
         match self {
             // 已发布的旧结构可整库迁移，不能把它当作逐行重建。
             Self::Earlier(reader) => {
-                backup_sqlite_snapshot(&reader, path).map_err(sql)?;
+                database::backup_snapshot_in(&reader, root, name).map_err(database_io)?;
                 Ok(None)
             }
             Self::PreRefactor(reader) => {
-                database::stage_pre_refactor(&reader, path).map_err(io::Error::other)?;
+                database::stage_pre_refactor_in(&reader, root, name).map_err(database_io)?;
                 Ok(None)
             }
             Self::Damaged(reader) => {
-                reader.as_ref().map(reject_unmigrated_tasks).transpose()?;
+                // 有可读坏库时还须确认没有会因切换而遗失的未迁移任务。
+                reader.as_deref().map(reject_unmigrated_tasks).transpose()?;
                 Ok(reader)
             }
             Self::Absent => Ok(None),
@@ -168,12 +178,109 @@ impl Source {
         }
     }
 
-    fn classify(reader: Connection, main: Mark) -> io::Result<Self> {
+    fn classify(reader: PinnedConnection, main: Mark, rebuild: bool) -> io::Result<Self> {
         match version(&reader) {
-            Ok(v) if v == database::current_version() => Ok(Self::Current(main)),
+            Ok(v) if v == database::current_version() && !rebuild => Ok(Self::Current(main)),
             Ok(_) => Ok(Self::Earlier(reader)),
-            Err(error) if safe_rebuild(&error) => Ok(Self::Damaged(Some(reader))),
-            Err(error) => Err(invalid(diagnostic(&error))),
+            Err(error)
+                if rebuild
+                    && error.kind() == io::ErrorKind::Unsupported
+                    && database::pre_refactor(&reader).map_err(io::Error::other)? =>
+            {
+                Ok(Self::PreRefactor(reader))
+            }
+            Err(error) => Self::damaged(Some(reader), error),
         }
     }
+
+    fn damaged(reader: Option<PinnedConnection>, error: io::Error) -> io::Result<Self> {
+        if safe_rebuild(&error) {
+            return Ok(Self::Damaged(reader));
+        }
+        // 磁盘满和配额不足交给上层区分；其他拒绝只返回可公开的诊断。
+        if matches!(error.kind(), io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded) {
+            return Err(error);
+        }
+        Err(invalid(diagnostic(&error)))
+    }
+}
+
+pub(super) fn carry_registrations(db: (&Connection, &Connection), data: &Path, items: &[super::Item]) -> io::Result<()> {
+    use crate::server::{game_install::installed_metadata::recovery as game, proton::installation_recovery as component};
+    // 只携带投影时已核对发布证据的现有登记，不借此建立可信头。
+    for item in items {
+        match item.kind.as_str() {
+            game::KIND => carry_game(db, &item.key)?,
+            component::KIND => carry_component(db, &item.key)?,
+            _ => (),
+        }
+    }
+    // 原安装先进入候选，关联仍须验证同一任务和外部现场。
+    items.iter().filter(|item| item.kind == super::directory_imports::KIND).try_for_each(|item| carry_import(db.1, data, item))
+}
+
+fn carry_game(db: (&Connection, &Connection), key: &str) -> io::Result<()> {
+    let (game, job) = key.split_once('/').ok_or_else(|| invalid("原游戏任务键无效"))?;
+    let job = job.parse::<i64>().map_err(io::Error::other)?;
+    // 源投影已经验证此安装与原件匹配；只借用该任务对应的两行。
+    carry_row(
+        db,
+        (
+            "SELECT * FROM game_installations WHERE game_id=?1 AND job_id=?2",
+            "INSERT INTO game_installations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        ),
+        rusqlite::params![game, job],
+    )?;
+    carry_row(
+        db,
+        ("SELECT * FROM game_installed_metadata WHERE job_id=?1", "INSERT INTO game_installed_metadata VALUES (?,?,?,?,?,?,?,?,?)"),
+        [job],
+    )?;
+    // 只补原结算证明，不重放历史触发器或活动任务。
+    let proof = db.1.execute("INSERT INTO game_installation_proofs(job_id) VALUES (?1)", [job]);
+    proof.map(drop).map_err(sql)
+}
+
+fn carry_component(db: (&Connection, &Connection), key: &str) -> io::Result<()> {
+    // 组件必须引用其已核验的类别和原发行 ID，不从目录名重新识别归属。
+    let (kind, release) = key.split_once('/').ok_or_else(|| invalid("原组件键无效"))?;
+    carry_row(
+        db,
+        (
+            "SELECT * FROM managed_installations WHERE kind=?1 AND release_id=?2",
+            "INSERT INTO managed_installations VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ),
+        [kind, release],
+    )
+}
+
+fn carry_import(target: &Connection, data: &Path, item: &super::Item) -> io::Result<()> {
+    // 项目离线时只留在未修改的原件；目标写入失败仍中止暂存。
+    if super::directory_imports::preflight(data, item).is_err() {
+        return Ok(());
+    }
+    target.execute_batch("SAVEPOINT carry_import").map_err(sql)?;
+    if let Err(error) = super::directory_imports::restore(data, target, item) {
+        // 防止写后核验失败留下半条关联；其余可核验项仍可携带。
+        if super::directory_imports::reason_key(&error).is_none()
+            && !matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied)
+        {
+            return Err(error);
+        }
+        target.execute_batch("ROLLBACK TO carry_import").map_err(sql)?;
+    }
+    target.execute_batch("RELEASE carry_import").map_err(sql)
+}
+
+fn carry_row((source, target): (&Connection, &Connection), (lookup, insert): (&str, &str), key: impl rusqlite::Params) -> io::Result<()> {
+    // 源表已与嵌入定义比对；逐字段借用 SQLite 原值，内联校验 BLOB 不需要复制到 Rust。
+    let mut lookup = source.prepare(lookup).map_err(sql)?;
+    let mut insert = target.prepare(insert).map_err(sql)?;
+    let mut rows = lookup.query(key).map_err(sql)?;
+    let row = rows.next().map_err(sql)?.ok_or_else(|| invalid("准备期间原登记已改变"))?;
+    for col in 0..insert.parameter_count() {
+        let value = rusqlite::types::ToSqlOutput::Borrowed(row.get_ref(col).map_err(sql)?);
+        insert.raw_bind_parameter(col + 1, value).map_err(sql)?;
+    }
+    insert.raw_execute().map(drop).map_err(sql)
 }

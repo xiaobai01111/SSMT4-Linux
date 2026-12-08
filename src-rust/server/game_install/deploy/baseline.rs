@@ -2,7 +2,7 @@
 //! 后两者独立于日后清理的下载缓存。
 
 use super::{
-    Deployment, conflict,
+    Deployment, conflict, disk,
     journal::{Journal, Step},
     product::{self, Entry},
     receipt::Proof,
@@ -34,7 +34,8 @@ pub(super) struct Baseline {
 impl Deployment<'_> {
     pub(super) fn seal_blocks(&self, j: &mut Journal, game: &File, written: WrittenFiles<'_>) -> io::Result<Seal> {
         let mut meter = Meter::start(self.report, Stage::Indexing, (Some(written.len()), self.plan.install.unpacked_bytes()));
-        let (staged, digest, seal) = self.write_index(|out| super::block_index::capture(out, (game, written), &mut meter))?;
+        let (staged, digest, seal) =
+            self.write_index(|out| super::block_index::capture(out, ((game, Some(j.game)), written), &mut meter))?;
         // 调用者在同一次 Sealed 日志写入中提交索引和封印，
         // 中断前的临时文件没有发布权。
         j.integrity = Some(Baseline { staged, digest, product: Some(seal), prefix_product: None });
@@ -44,7 +45,7 @@ impl Deployment<'_> {
     pub(super) fn seal_patcher(&self, j: &mut Journal, game: &File, packs: &[super::super::manifest::Pak]) -> io::Result<Seal> {
         let mut meter = Meter::start(self.report, Stage::Hashing, (None, None));
         let (staged, digest, seal) =
-            self.write_index(|out| super::patcher_pak::capture((out, &mut meter), game, (&self.plan.assets, packs)))?;
+            self.write_index(|out| super::patcher_pak::capture((out, &mut meter), (game, j.game), (&self.plan.assets, packs)))?;
         // 有官方产物摘要的树只有在整体验收后才能成为安装时基线。
         j.integrity = Some(Baseline { staged, digest, product: Some(seal), prefix_product: None });
         Ok(seal)
@@ -59,11 +60,15 @@ impl Deployment<'_> {
         Ok((staged, digest, result))
     }
 
-    fn write_members(&self, out: &mut IndexWriter<'_>, roots: (&File, &File)) -> io::Result<(Option<Seal>, Option<Stamp>)> {
+    fn write_members(
+        &self,
+        out: &mut IndexWriter<'_>,
+        (game, prefix, expected): (&File, &File, disk::Id),
+    ) -> io::Result<(Option<Seal>, Option<Stamp>)> {
         if !matches!(self.plan.install, Install::Files {}) {
             let mut meter =
                 Meter::start(self.report, Stage::Hashing, (None, self.plan.install.unpacked_bytes().filter(|_| !self.interactive())));
-            let (seal, prefix) = Entry::from_plan(self.plan).capture(roots, (out, &mut meter))?;
+            let (seal, prefix) = Entry::from_plan(self.plan).capture((game, prefix, Some(expected)), (out, &mut meter))?;
             return Ok((Some(seal), prefix));
         }
         // 直装内容已由交接凭据证明，
@@ -77,9 +82,9 @@ impl Deployment<'_> {
         Ok((None, None))
     }
 
-    fn stage_index(&self, j: &mut Journal, roots: (&File, &File)) -> io::Result<()> {
+    fn stage_index(&self, j: &mut Journal, (game, prefix): (&File, &File)) -> io::Result<()> {
         let (staged, digest, (product, prefix_product)) = self.write_index(|out| {
-            let (product, prefix_product) = self.write_members(out, roots)?;
+            let (product, prefix_product) = self.write_members(out, (game, prefix, j.game))?;
             // 在暂存文件移交前检查解码封印。
             // 若已被更改，临时索引直接释放。
             if !self.interactive() && product.is_some() && product != j.seal {
@@ -139,7 +144,7 @@ impl Journal {
         let Some(index) = self.baseline()? else {
             return Ok(false);
         };
-        if index.product != Some(seal::tree(game, false)?) {
+        if index.product != Some(seal::tree((game, Some(self.game)), false)?) {
             return Err(conflict("向导完成后游戏文件已变更"));
         }
         if let Some((path, stamp)) = self.prefix_product(plan)? {

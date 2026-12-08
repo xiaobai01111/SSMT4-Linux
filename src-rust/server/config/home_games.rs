@@ -11,6 +11,27 @@ use std::{
 const IDS: &str = "home_game_ids";
 const SELECTED: &str = "home_game_selected";
 
+const FIELDS: [&str; 2] = [IDS, SELECTED];
+
+pub(in crate::server) fn is_field(key: &str) -> bool {
+    FIELDS.contains(&key)
+}
+
+// 复用首页规则，排除无效 ID 和不属于列表的旧选中项。
+pub(in crate::server) fn recovery_fields(fields: &Settings) -> Option<Settings> {
+    let games = HomeGames::from_settings(fields);
+    if games.ids.is_empty() {
+        return None;
+    }
+    let mut projected = Settings::new();
+    games.save(&mut projected);
+    Some(projected)
+}
+
+pub(in crate::server) fn recovery_changed(before: Option<&Settings>, after: &Settings) -> bool {
+    FIELDS.into_iter().any(|key| before.and_then(|fields| fields.get(key)) != after.get(key))
+}
+
 #[derive(Serialize)]
 struct HomeGames {
     ids: Vec<String>,
@@ -88,7 +109,7 @@ fn update(config: &Config, action: &OsStr, id: &OsStr) -> io::Result<Settings> {
 pub(super) fn command(args: &[OsString], out: impl io::Write) -> io::Result<()> {
     let config = Config::for_user()?;
     let fields = match args {
-        [] => config.load(Scope::Global)?,
+        [] => config.observe(Scope::Global)?,
         [action, id] => update(&config, action, id)?,
         _ => return Err(invalid("首页游戏操作需要一个游戏标识")),
     };

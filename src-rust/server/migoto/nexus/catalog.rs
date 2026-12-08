@@ -4,8 +4,8 @@
 use super::{
     CatalogImage, CatalogPage, Item,
     api::{api_request, client, decimal, decode_json, exchange},
-    config::{Config, check_game, endpoint},
-    invalid,
+    config::{Config, check_game},
+    endpoint, invalid,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -18,6 +18,11 @@ fn replay(fixture: &Fixture, item: &Item) -> io::Result<()> {
     committed.map_err(io::Error::other)
 }
 
+fn assert_preflight_reason(fixture: &Fixture, item: &Item, reason: &str) {
+    let error = recovery::preflight(&fixture.data, item).unwrap_err();
+    assert_eq!(recovery::reason_key(&error), Some(reason));
+}
+
 fn independent_binding(f: &Fixture, root: &Path) -> io::Result<Binding> {
     let source = source::Source::select(root)?;
     let token = "0123456789abcdef0123456789abcdef";
@@ -135,8 +140,11 @@ fn normal_association_can_reconfirm_directory_without_restoring_missing_entry() 
         let item = recovery_item(&original)?;
         let target = Fixture::new()?;
         managed_launcher(&target)?;
-        assert!(recovery::preflight(&original.data, &item).is_err());
-        assert!(replay(&target, &item).is_err());
+        assert_preflight_reason(&original, &item, "dataRecovery.reason.importMissingEntry");
+        assert_issue(replay(&target, &item), "GAME_IMPORT_MISSING_ENTRY");
+        symlink(root.join("save.dat"), root.join(ENTRY))?;
+        assert_preflight_reason(&original, &item, "dataRecovery.reason.importUnknown");
+        assert_issue(replay(&target, &item), "GAME_IMPORT_STATUS_UNKNOWN");
         assert!(lookup(&target.db, GAME)?.is_none());
         Ok(())
     })

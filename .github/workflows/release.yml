@@ -29,6 +29,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential gcc-multilib libvulkan-dev pkg-config
+          source scripts/linux/build-sources.sh
+          RUSTUP_DIST_SERVER=$(build_source '.rustup.dist_server | https_url')
+          export RUSTUP_DIST_SERVER
           rustup toolchain install stable --profile minimal --no-self-update
 
       - name: Build tagged Rust host

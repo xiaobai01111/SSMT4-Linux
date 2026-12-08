@@ -2,16 +2,27 @@
 
 use super::Inventory;
 use crate::server::{
-    config::DATABASE_FILE,
-    filesystem::{UserDirs, open_existing},
-    task_cache,
+    database::Database,
+    filesystem::{UserDirs, locations},
 };
-use rusqlite::{Connection, OpenFlags};
-use std::{io, os::unix::fs::MetadataExt, path::Path};
+use rusqlite::Connection;
+use std::{io, path::Path};
+
+// 生产持有经授权的只读库；测试夹具直接提供隔离的连接，不访问当前用户布局。
+pub(super) enum Catalog {
+    Active(Database),
+    #[cfg(test)]
+    Fixture(Connection),
+}
 
 impl Inventory {
     pub(crate) fn database(&self) -> Option<&Connection> {
-        self.catalog.as_ref()
+        // 所有借用仅在本轮盘点有效，不重新打开或升级文件。
+        match self.catalog.as_ref()? {
+            Catalog::Active(db) => db.read_connection().ok(),
+            #[cfg(test)]
+            Catalog::Fixture(db) => Some(db),
+        }
     }
 
     pub(crate) fn database_error(&self) -> io::Error {
@@ -20,41 +31,24 @@ impl Inventory {
 
     #[cfg(test)]
     pub(crate) fn with_database(db: Connection) -> Self {
-        Self { catalog: Some(db), ..Self::default() }
+        Self { catalog: Some(Catalog::Fixture(db)), ..Self::default() }
     }
 
     pub(super) fn open_catalog(&mut self, data: &Path) {
         // 普通下载不依赖安装库。仅需要数据库凭据的来源把故障计入自己的扫描结果。
         match catalog(data) {
-            Ok(db) => self.catalog = Some(db),
+            Ok(db) => self.catalog = Some(Catalog::Active(db)),
             Err(error) => self.catalog_issue = Some(format!("无法读取活动业务数据库：{error}")),
         }
     }
 }
 
-fn catalog(data: &Path) -> io::Result<Connection> {
+fn catalog(data: &Path) -> io::Result<Database> {
+    // 盘外的同名目录不能借用当前配置库作为它的业务证明。
     let dirs = UserDirs::current()?;
     if data != dirs.data_dir() {
         return Err(io::Error::other("数据目录与当前生效的配置不匹配"));
     }
-    let config = dirs.config_dir();
-    let directory = open_existing(&config)?;
-    let pin = || {
-        task_cache::open_record(&directory, DATABASE_FILE.as_ref())?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "安装凭据库文件缺失"))
-    };
-    // 数据库必须是经核对的当前用户普通文件，
-    // SQLite 仍从正常名称定位其 WAL。
-    let before = pin()?.metadata()?;
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let db = Connection::open_with_flags(config.join(DATABASE_FILE), flags).map_err(io::Error::other)?;
-    let after = pin()?.metadata()?;
-    let named = open_existing(&config)?.metadata()?;
-    let held = directory.metadata()?;
-    // 数据库备份还原和存储迁移都可能替换目录项，
-    // 两端身份只要变化就放弃这次读取。
-    if (before.dev(), before.ino(), held.dev(), held.ino()) != (after.dev(), after.ino(), named.dev(), named.ino()) {
-        return Err(io::Error::other("盘点期间业务数据库位置发生变化"));
-    }
-    Ok(db)
+    let directory = locations::read_config_root()?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "安装凭据库文件缺失"))?;
+    Database::open_read_only_in(&directory).map_err(io::Error::other)
 }

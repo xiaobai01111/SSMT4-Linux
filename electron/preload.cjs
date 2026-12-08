@@ -6,6 +6,7 @@ const value = process.argv.find(arg => arg.startsWith(key))?.slice(key.length)
 const sessionId = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i.test(value ?? '') ? value : undefined
 const recovery = process.argv.includes('--ssmt4-metadata-recovery')
 const develop = process.argv.includes('--ssmt4-desktop-dev')
+const databaseReady = !process.argv.includes('--ssmt4-database-unavailable')
 
 // 在隔离端转换有限的回执，主进程无需抛出会被 Electron 打印的处理器异常。
 const diagnostics = new Map([
@@ -28,7 +29,7 @@ async function writeEvent(event) {
 }
 
 // 单条与批量写入使用同一受控通道，主进程验证数量、来源及字段。
-if (!recovery) contextBridge.exposeInMainWorld('ssmt4Logging', {
+contextBridge.exposeInMainWorld('ssmt4Logging', {
   sessionId,
   write: writeEvent,
   writeBatch: writeEvent,
@@ -41,7 +42,7 @@ async function requestDiagnostics(channel, message, ...args) {
 }
 
 // 设置页只有这三个固定动作；不会收到 ipcRenderer 或历史读取接口。
-if (!recovery) contextBridge.exposeInMainWorld('ssmt4Diagnostics', {
+contextBridge.exposeInMainWorld('ssmt4Diagnostics', {
   async openViewer() {
     const result = await requestDiagnostics('ssmt4:diagnostics:open-viewer', '无法打开日志窗口')
     // 打开动作成功不携带数值；测试与未来宿主的额外字段也不交给页面。
@@ -52,7 +53,7 @@ if (!recovery) contextBridge.exposeInMainWorld('ssmt4Diagnostics', {
 })
 
 // 仅暴露本应用的界面偏好读写，主进程负责校验当前文档和允许的键值。
-if (!recovery) contextBridge.exposeInMainWorld('ssmt4Preferences', {
+contextBridge.exposeInMainWorld('ssmt4Preferences', {
   read: () => ipcRenderer.invoke('ssmt4:preferences'),
   set: (key, value) => ipcRenderer.invoke('ssmt4:preferences', key, value),
   githubToken: (...args) => ipcRenderer.invoke('ssmt4:github-token', ...args),
@@ -73,15 +74,27 @@ function versions(kind) {
 
 const metadata = {
   status: () => ipcRenderer.invoke('ssmt4:metadata', 'status'),
-  check: () => ipcRenderer.invoke('ssmt4:metadata', 'check'),
+  check: (...args) => ipcRenderer.invoke('ssmt4:metadata', 'check', ...args),
+  cancelCheck: (...args) => ipcRenderer.invoke('ssmt4:metadata:cancel-check', ...args),
+  safeRepair: (...args) => ipcRenderer.invoke('ssmt4:metadata', 'safe-repair', ...args),
   plan: selection => ipcRenderer.invoke('ssmt4:metadata', 'plan', selection),
+  // 将多余参数保留给主进程的精确校验，不能丢弃后误执行恢复写入。
   rebuild: (...args) => ipcRenderer.invoke('ssmt4:metadata', 'rebuild', ...args),
+  rebuildBrowserProfile: (...args) => ipcRenderer.invoke('ssmt4:metadata', 'rebuild-browser-profile', ...args),
   cancel: () => ipcRenderer.invoke('ssmt4:metadata', 'cancel'),
   history: (...args) => ipcRenderer.invoke('ssmt4:metadata', 'history', ...args),
   restart: () => ipcRenderer.invoke('ssmt4:metadata', 'restart'),
+  previewDiagnosticReport: async (...args) => args.length ? null : ipcRenderer.invoke('ssmt4:metadata:diagnostic-report', 'preview'),
+  saveDiagnosticReport: async (...args) => args.length !== 1 ? null : ipcRenderer.invoke('ssmt4:metadata:diagnostic-report', 'save', args[0]),
+  exportPortableSettings: (...args) => ipcRenderer.invoke('ssmt4:metadata:portable-settings', 'export', ...args),
+  choosePortableSettings: (...args) => ipcRenderer.invoke('ssmt4:metadata:portable-settings', 'choose', ...args),
+  verifyPortableSettings: (...args) => ipcRenderer.invoke('ssmt4:metadata:portable-settings', 'verify', ...args),
+  applyPortableSettings: (...args) => ipcRenderer.invoke('ssmt4:metadata:portable-settings', 'apply', ...args),
+  discardPortableSettings: (...args) => ipcRenderer.invoke('ssmt4:metadata:portable-settings', 'discard', ...args),
 }
 const quit = () => ipcRenderer.send('ssmt4:quit')
-if (!recovery) contextBridge.exposeInMainWorld('ssmt4BrowserStorage', {
+// 无原档案观测授权时不调用 IPC；应用仍可使用现有的本地存储路径。
+if (process.argv.includes('--ssmt4-observe-browser')) contextBridge.exposeInMainWorld('ssmt4BrowserStorage', {
   request: (action, payload) => ipcRenderer.invoke('ssmt4:browser-storage', action, payload),
   onClose: handler => {
     const listener = (_event, phase) => handler(phase)
@@ -91,10 +104,11 @@ if (!recovery) contextBridge.exposeInMainWorld('ssmt4BrowserStorage', {
 })
 
 // 登录项属于桌面会话，浏览器页面只展示系统设置的可用状态。
-contextBridge.exposeInMainWorld('ssmt4Desktop', recovery ? { recovery, metadata, quit } : {
-  recovery, metadata,
+contextBridge.exposeInMainWorld('ssmt4Desktop', {
+  recovery, databaseReady, metadata,
+  startupIssue: process.argv.includes('--ssmt4-startup-issue'),
   // 完成只由开发引导调用；多余参数不会被悄悄丢弃后执行写入。
-  ...(develop ? {
+  ...(develop && databaseReady ? {
     onboarding: () => ipcRenderer.invoke('ssmt4:onboarding'),
     completeOnboarding: async (...args) => args.length ? null : ipcRenderer.invoke('ssmt4:onboarding-complete'),
   } : {}),
@@ -111,6 +125,7 @@ contextBridge.exposeInMainWorld('ssmt4Desktop', recovery ? { recovery, metadata,
     read: id => ipcRenderer.invoke('ssmt4:game-profile', 'read', id),
     save: (id, json) => ipcRenderer.invoke('ssmt4:game-profile', 'save', id, json),
     preview: (id, json) => ipcRenderer.invoke('ssmt4:game-profile', 'preview', id, json),
+    migotoCheck: (id, json) => ipcRenderer.invoke('ssmt4:game-profile', 'migoto-check', id, json),
     paths: (id, json) => ipcRenderer.invoke('ssmt4:game-profile', 'paths', id, json),
     launch: id => ipcRenderer.invoke('ssmt4:game-profile', 'launch', id),
     session: (...args) => ipcRenderer.invoke('ssmt4:game-profile', 'session', ...args),
@@ -122,10 +137,12 @@ contextBridge.exposeInMainWorld('ssmt4Desktop', recovery ? { recovery, metadata,
     save: (...args) => ipcRenderer.invoke('ssmt4:migoto', 'save', ...args),
     local: source => ipcRenderer.invoke('ssmt4:migoto', 'local', { source }),
     releases: source => ipcRenderer.invoke('ssmt4:migoto', 'releases', { source }),
-    deploy: (importer, packages) => ipcRenderer.invoke('ssmt4:migoto', 'deploy', { importer, packages }),
-    undeploy: importer => ipcRenderer.invoke('ssmt4:migoto', 'undeploy', { importer }),
+    deploy: (importer, taskId, mode, packages) => ipcRenderer.invoke('ssmt4:migoto', 'deploy', { importer, taskId, mode, packages }),
+    undeploy: (importer, taskId, mode) => ipcRenderer.invoke('ssmt4:migoto', 'undeploy', { importer, taskId, mode }),
     mods: (game, task, operation) => ipcRenderer.invoke('ssmt4:migoto', 'mods', { game, task, operation }),
     openModFolder: (game, task, id) => ipcRenderer.invoke('ssmt4:migoto', 'mod-folder', id === undefined ? { game, task } : { game, task, id }),
+    inspectModAssets: (game, task) => ipcRenderer.invoke('ssmt4:migoto', 'inspect-mod-assets', { game, task }),
+    openModAssets: (game, task) => ipcRenderer.invoke('ssmt4:migoto', 'open-mod-assets', { game, task }),
   },
   remoteMods: {
     sources: game => ipcRenderer.invoke('ssmt4:migoto', 'remote-mods', { game, operation: { kind: 'sources' } }),

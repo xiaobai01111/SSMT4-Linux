@@ -29,13 +29,14 @@ pub(super) use representation::Representation;
 pub(super) use resume::RangeResume;
 pub(super) use retry::RetryBudget;
 
-use super::ChunkManifest;
+use super::{ChunkManifest, SourceRange};
 use manifest::Manifest;
 use range::Probe;
 use rate_limit::TaskLimiter;
 use received::{InFlight, Observer, Reading};
 use response::Stream;
 use retry::{RetryKey, Unit};
+use span::Span;
 use std::time::Duration;
 use std::{io, io::ErrorKind};
 use ureq::{
@@ -105,6 +106,7 @@ pub(super) struct TransferRequest<'a> {
     pub(super) chunks: Option<&'a ChunkManifest>,
     /// 即使服务端未给正文尺寸，也必须在字节交付和 EOF 上落实该约束。
     pub(super) expected_length: Option<u64>,
+    pub(super) source_range: Option<SourceRange>,
     pub(super) observer: Option<&'a Observer<'a>>,
     pub(super) limiter: Option<&'a TaskLimiter>,
 }
@@ -119,6 +121,7 @@ struct Run<'a> {
     chunk_size: usize,
     manifest: Option<Manifest<'a>>,
     expected_length: Option<u64>,
+    source_range: Option<(Span, u64)>,
     observer: Option<&'a Observer<'a>>,
     limiter: Option<&'a TaskLimiter>,
     source_index: usize,
@@ -148,6 +151,11 @@ impl<'a> Run<'a> {
         if !(1..=max_lanes).contains(&lanes) || !(1..=MAX_BLOCK_BYTES).contains(&options.chunk_size) {
             return Err(TransferError::Worker(io::Error::new(ErrorKind::InvalidInput, "连接数或块大小超出上限")));
         }
+        let source_range = request
+            .source_range
+            .map(|range| range.end(request.expected_length).map(|end| (Span { start: range.start, end }, range.total)))
+            .transpose()
+            .map_err(TransferError::Worker)?;
         Ok(Self {
             client,
             retry: request.retry,
@@ -156,6 +164,7 @@ impl<'a> Run<'a> {
             chunk_size,
             manifest,
             expected_length: request.expected_length,
+            source_range,
             observer: request.observer,
             limiter: request.limiter,
             source_index: 0,
@@ -176,6 +185,10 @@ impl<'a> Run<'a> {
     /// 恢复时依据原来源选择续传验证或跨镜像验证。
     fn transfer(&self, source: Url, sink: &mut dyn Sink) -> Result<u64, TransferError> {
         check_stop(self.stop)?;
+        // 成员只可从固定区间读取，不能探测、拼接旧文件或退回整文件请求。
+        if self.source_range.is_some() {
+            return self.sequential(source, sink);
+        }
         match sink.resume() {
             Some(resumed) if resumed.representation.source_index == self.source_index => {
                 let result = continuation::transfer(resumed, self, sink);
@@ -251,11 +264,16 @@ impl<'a> Run<'a> {
         result
     }
 
-    /// 降级重走原始来源，允许服务在无条件 GET 上返回新的有效地址。
+    /// 顺序传输从原始来源开始，镜像和重试仍须保留固定区间。
     fn sequential(&self, source: Url, sink: &mut dyn Sink) -> Result<u64, TransferError> {
         self.retry.once(self.key(Unit::Stream), self.stop, || {
-            let (effective, response) = self.client.open_stream(source, self.stop)?;
-            let (identity, stream) = range::whole(effective, response, self)?;
+            let (identity, stream) = match self.source_range {
+                Some(member) => range::member(source, member, self)?,
+                None => {
+                    let (effective, response) = self.client.open_stream(source, self.stop)?;
+                    range::whole(effective, response, self)?
+                }
+            };
             self.copy(identity, stream, sink)
         })
     }

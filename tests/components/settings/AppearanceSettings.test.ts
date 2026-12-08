@@ -4,7 +4,7 @@ import AppearanceSettings from '@/components/settings/appearance/AppearanceSetti
 import { defaults } from '@/desktop/preferences'
 import { usePreferencesStore } from '@/stores/preferences'
 import { mountSurface } from '../support/mount'
-import { button, enter, t } from './fixtures'
+import { button, enter, failure, notice, t } from './fixtures'
 
 // 区分浏览器正在显示的预览和宿主真正保存的值。
 function controls(root: HTMLElement) {
@@ -41,6 +41,24 @@ test('拖动仅更新内容预览，取消回到已保存值，松手才写入�
   await vi.waitFor(() => expect(opacity()).toBe('0.52'))
   expect(set).toHaveBeenCalledExactlyOnceWith('contentOpacity', 50)
   expect(root.querySelector('output[for="contentOpacity"]')?.textContent).toBe('52%')
+})
+
+test.each([
+  ['CONFIG_PUBLISHED_UNSYNCED', 'configSave.unsynced'],
+  ['METADATA_SAVE_UNPROTECTED', 'configSave.unprotected'],
+])('偏好收到 %s 后只读取实际值，不重复写入', async (errorCode, message) => {
+  const reply = failure('本机配置发布警告')
+  const set = vi.fn().mockResolvedValue({ ...reply, errorCode })
+  const read = vi.fn().mockResolvedValue({ ...defaults, appearance: { ...defaults.appearance, contentOpacity: 52 } })
+  const { root } = await mountSurface(AppearanceSettings, { globals: { ssmt4Preferences: { set, read } } })
+  const { range, opacity } = controls(root)
+  const input = range('contentOpacity')
+  await enter(input, '50')
+  input.dispatchEvent(new Event('change', { bubbles: true }))
+  await notice(`${t(message)} [诊断 ${reply.operationId}]`)
+  expect(opacity()).toBe('0.52')
+  expect(set).toHaveBeenCalledExactlyOnceWith('contentOpacity', 50)
+  expect(read).toHaveBeenCalledExactlyOnceWith()
 })
 
 test('只允许隐藏可选页面，恢复默认不修改主题和窗口行为', async () => {

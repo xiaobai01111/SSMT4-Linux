@@ -4,17 +4,21 @@ use rusqlite::{auto_extension, ffi};
 use std::{env, ffi::c_int, fs, path::Path, process::Command, ptr};
 
 fn run(scenario: &str) {
+    run_fixture("download.cases", &[scenario]);
+}
+
+fn run_fixture(module: &str, args: &[&str]) {
     // 同一套 HTTP、来源与真实归档也用于桌面手动验收。
     let status = Command::new("python3")
         .arg("-B")
         .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/src-rust/tests/fixtures"))
-        .arg("download.cases")
-        .arg(scenario)
+        .arg(module)
+        .args(args)
         .arg(env!("CARGO_BIN_EXE_ssmt4-linux"))
         .env("SSMT4_CHECKPOINT_EXE", env::current_exe().expect("定位事务切点测试宿主"))
         .status()
         .expect("启动真实宿主测试");
-    assert!(status.success(), "{scenario}: {status}");
+    assert!(status.success(), "{module} {args:?}: {status}");
 }
 
 #[test]
@@ -31,6 +35,17 @@ fn clearing_all_history_preserves_installs_and_live_jobs() {
 #[test]
 fn migoto_cached_packages_enter_shared_history_without_duplicate_tasks() {
     run("migoto_cached");
+}
+
+#[test]
+#[ignore = "需要直连 ReShade 官方 HTTPS 下载站点"]
+fn official_reshade_download_and_offline_reuse() {
+    run_fixture("download.official", &[]);
+}
+
+#[test]
+fn renumbered_migoto_failure_keeps_the_terminal_receipt_and_logs_once() {
+    run("migoto_renumbered");
 }
 
 #[test]

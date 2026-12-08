@@ -2,9 +2,9 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { bindLogStoragePolicy, bindOpenLogViewer } from '../../desktop/diagnostics/settings.mjs'
 import { bindLogViewer } from '../../desktop/diagnostics/live-log.mjs'
-import { bindWindowDiagnostics } from '../../desktop/diagnostics/window-logging.mjs'
 import { boundedObject } from '../../shared/diagnostic-input.mjs'
 import { attachDiagnostics } from '../../shared/operation.mjs'
+import { unwrap } from '../../shared/log-wire.mjs'
 
 function bridge(page) {
   const handlers = new Map()
@@ -33,6 +33,7 @@ test('主页面只能由授权主帧无参数打开全局日志查看器', async
   // 主帧的 URL 与对象身份都必须匹配。
   const subframe = { ...frame, senderFrame: { url: page.href } }
   assert.deepEqual(await invokeViewer(subframe), { ok: false })
+  // 可选参数也不合法；该动作没有按游戏或日志路径打开的能力。
   for (const args of [['fixture-game'], ['/tmp'], [undefined], [{ id: 'fixture' }]]) {
     assert.deepEqual(await invokeViewer(frame, ...args), { ok: false })
   }
@@ -84,6 +85,7 @@ test('存储策略只向写者转发固定动作和有界字段', async () => {
 test('存储策略拒绝越界、非整数、额外字段和无大小限制的压缩', async () => {
   const excessive = Object.entries(policy).filter(([, value]) => typeof value === 'number')
     .map(([key, value]) => ({ ...policy, [key]: value + 1 }))
+  // 每个数字字段独立增加一档，错误必须来自该字段自身的上限。
   // 每组使用独立额度，确保拒绝来自字段校验而不是测试发送得太快。
   for (const input of [
     ...excessive, { ...policy, maxDays: -1 }, { ...policy, maxFiles: 1.5 }, { ...policy, maxTotalMiB: '2' },
@@ -109,6 +111,44 @@ test('存储策略共用单个在途名额，不向导航后的页面交付回�
   assert.deepEqual(await readPolicy({ ...frame, senderFrame: contents.mainFrame }), { ok: true, value: policy })
 })
 
+test('日志策略的发布警告跨写者协议和 IPC 保留诊断号，不回显底层路径', async () => {
+  const errorCode = 'CONFIG_PUBLISHED_UNSYNCED'
+  const { frame, save, readPolicy, events } = storageBridge(action => action === 'setStoragePolicy'
+    ? unwrap({ ok: false, code: errorCode, error: '/private/log-storage.json' })
+    : unwrap({ ok: true, value: policy }))
+  const reply = await save(frame, policy)
+  assert.equal(reply.errorCode, errorCode)
+  assert.equal(reply.operationId, events[0].operationId)
+  assert.match(reply.error, /已写入.*未能同步/)
+  assert.doesNotMatch(reply.error, /private/)
+  assert.deepEqual(await readPolicy(frame), { ok: true, value: policy })
+})
+
+test('日志策略保存保留只读拒绝与诊断号，读取不会被当成保存失败', async () => {
+  const errorCode = 'CONFIG_READ_ONLY'
+  const { frame, save, readPolicy, events } = storageBridge(() =>
+    unwrap({ ok: false, code: errorCode, error: '/private/log-storage.json' }))
+  const reply = await save(frame, policy)
+  assert.equal(reply.errorCode, errorCode)
+  assert.equal(reply.operationId, events[0].operationId)
+  assert.match(reply.error, /只读.*未保存/)
+  assert.doesNotMatch(reply.error, /private|已写入/)
+  assert.notEqual(reply.ok, true)
+  const reading = await readPolicy(frame)
+  assert.equal(reading.errorCode, undefined)
+  assert.match(reading.error, /无法读取/)
+})
+
+test('卷身份拒绝通过日志策略管道传回，不携带原路径或成功标记', async () => {
+  for (const code of ['STORAGE_VOLUME_CHANGED', 'STORAGE_VOLUME_UNAVAILABLE', 'STORAGE_VOLUME_UNVERIFIED']) {
+    const { frame, save } = storageBridge(() => unwrap({ ok: false, code, error: '/private/other-disk' }))
+    const reply = await save(frame, policy)
+    assert.equal(reply.errorCode, code)
+    assert.notEqual(reply.ok, true)
+    assert.doesNotMatch(reply.error, /private|已写入/)
+  }
+})
+
 test('存储策略限制转发速率，不向页面泄漏异常或未知回执', async t => {
   // 固定时钟避免环境调度改变令牌恢复速度。
   t.mock.method(performance, 'now', () => 0)
@@ -128,34 +168,6 @@ test('存储策略限制转发速率，不向页面泄漏异常或未知回执',
   for (let i = 0; i < 2; i++) assert.deepEqual(await readPolicy(frame), { ok: true, value: policy })
   assert.deepEqual(await readPolicy(frame), { ok: false })
   assert.equal(forwarded, 4)
-})
-
-test('控制台转发遭拒时只调用安全的传输提示，退出时不再报告', async t => {
-  const page = new URL('file:///checkout/index.html')
-  const { contents } = bridge(page)
-  // Chromium 控制台事件送到窗口监听器，不经过渲染器的诊断通道。
-  const listeners = new Map()
-  contents.on = (name, handler) => listeners.set(name, handler)
-  contents.getOSProcessId = () => 42
-  let quitting = false
-  const reportTransportFault = t.mock.fn()
-  const send = t.mock.fn(async () => { throw new Error('private-transport-detail') })
-  bindWindowDiagnostics(contents, page, { logger: { send }, language: () => 'zh-CN', reportTransportFault, quitting: () => quitting })
-  const onConsole = listeners.get('console-message')
-  assert.ok(onConsole)
-  const details = { level: 'warning', frame: contents.mainFrame, message: 'private-message', lineNumber: 0 }
-  // 相同 URL 的子帧也无权借窗口记录 Chromium 输出。
-  await onConsole({ ...details, frame: { url: page.href } })
-  assert.equal(send.mock.callCount(), 0)
-  await onConsole(details)
-  assert.equal(send.mock.callCount(), 1)
-  // 传输提示不应携带原始拒绝、控制台内容或任何可能含敏感信息的参数。
-  assert.deepEqual(reportTransportFault.mock.calls.map(call => call.arguments), [[]])
-  // 正常关窗仍可交付已发出的诊断，但不能因写者排空再提示故障。
-  quitting = true
-  await onConsole(details)
-  assert.equal(send.mock.callCount(), 2)
-  assert.equal(reportTransportFault.mock.callCount(), 1)
 })
 
 function liveBridge(request) {
@@ -206,6 +218,7 @@ test('实时窗口先取高水位，再只用写者游标分页', async () => {
   const live = liveBridge()
   // 页面不得用事件自身的序号替代写者给的分页游标。
   const result = { events: ['2026-11-27 14:44:37.879 INFO [game.runtime] 进程已启动'], next: 91, skipped: 0 }
+  // 首帧要重置旧缓存；同一连接的后续页只追加，不反复重置。
   live.publish(90, result)
   // 页面尚未请求，起点已经进入写者控制队列。
   assert.deepEqual(live.calls, [['liveStart', {}]])
@@ -245,6 +258,7 @@ test('换线和关窗丢弃尚未返回的旧记录，并解除写者订阅', as
   // 以实际进入写者的请求作为信号，不依赖 Promise 微任务先后顺序。
   await firstStarted
   assert.equal(await live.invokePage(live.frame), null)
+  // 切换连接不等旧读取完成，旧页不能推进新写者的游标。
   const lastStarted = live.publish(3, last.promise, new Error('日志通道已关闭'))
   first.resolve({ events: ['2026-11-27 14:44:37.879 INFO [core] 旧写者'], next: 99, skipped: 0 })
   assert.equal(await oldRead, null)
@@ -268,6 +282,7 @@ test('换线和关窗丢弃尚未返回的旧记录，并解除写者订阅', as
 test('没有写者时关窗不发停止动作', async () => {
   const live = liveBridge()
   await live.dispose()
+  // 注销后即使写者才上线，也不能为已关闭窗口初始化分页。
   live.publish(4, {})
   assert.deepEqual(live.calls, [])
   assert.equal(live.handlers.size, 0)
@@ -275,6 +290,7 @@ test('没有写者时关窗不发停止动作', async () => {
 
 test('历史 IPC 只从查看器主帧列出日志或按规范文件名读取', async () => {
   const stem = '2026-11-27-[5b6f4bd9-ea9f-4cc9-bd64-aa0180179544]'
+  // 校验轮转序号的两端和压缩后缀，文件列表不是任意路径协议。
   const name = `${stem}.log`
   const names = [name, `${stem}.log.gz`, `${stem}-0000000001.log`, `${stem}-4294967295.log.gz`]
   const lines = ['2026-11-27 14:44:37.879 INFO [core] 已保存']

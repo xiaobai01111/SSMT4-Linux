@@ -2,8 +2,7 @@
 
 use crate::server::{
     config::storage::replace,
-    filesystem::{UserDirs, descriptor, open_existing},
-    metadata::{self, configuration},
+    filesystem::{UserDirs, descriptor, locations},
 };
 use rustix::fs::{Mode, OFlags, openat};
 use serde::{Deserialize, Serialize};
@@ -16,7 +15,7 @@ use std::{
 };
 
 // 策略有独立小文件；日志写者不需要打开数据库或等待它的迁移。
-pub(in crate::server) const NAME: &str = "log-storage.json";
+const NAME: &str = "log-storage.json";
 const MIB: u64 = 1024 * 1024;
 const MAX_POLICY_BYTES: u64 = 4096;
 
@@ -35,7 +34,7 @@ pub(in crate::server) struct StoragePolicy {
     pub max_total_mib: u64,
     pub max_days: u64,
     pub compress: bool,
-    // 关闭时保留旧策略的磁盘和恢复快照格式，旧快照无需改写。
+    // 关闭时保留旧策略的磁盘格式。
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub raw_game_capture: bool,
 }
@@ -71,41 +70,21 @@ impl StoragePolicy {
     }
 
     pub fn load() -> io::Result<Self> {
-        let dirs = UserDirs::current()?;
-        match open_existing(&dirs.config_dir()) {
-            Ok(dir) => Ok(Self::read_at(&dir)?.unwrap_or_default()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error),
-        }
+        let Some(dir) = locations::read_config_root()? else {
+            return Ok(Self::default());
+        };
+        Ok(Self::read_at(&dir)?.unwrap_or_default())
     }
 
     pub fn save(self) -> io::Result<Self> {
         // 先校验参数再创建目录，拒绝请求不能改变用户存储。
         self.validate()?;
-        let _layout = crate::server::filesystem::locations::storage_session(false)?;
-        let dirs = UserDirs::current()?;
-        let dir = dirs.open_config_dir(&dirs.open_data_dir()?)?;
+        let _layout = locations::writer_session()?;
+        let dir = UserDirs::current()?.open_config_root()?;
         check_owner(&dir)?;
         // 与同一配置目录的写入串行；临时文件落盘后才替换旧策略。
         dir.lock()?;
-        // 曾显式保存的默认值与从未保存不同；比较时不使用 load 的缺省策略。
-        let change = if metadata::initialized()? {
-            let before = Self::read_at(&dir)?.map(Self::recovery_value);
-            let after = self.recovery_value();
-            if before.as_ref() == Some(&after) {
-                return Ok(self);
-            }
-            metadata::prepare_change((configuration::LOG, "policy"), before.as_ref(), Some(&after))?
-        } else {
-            None
-        };
-        self.write_at(&dir)?;
-        // 提交后只回读已发布值，回执失败不重新替换活动策略。
-        if change.is_some() {
-            Self::read_at(&dir)
-                .and_then(|actual| metadata::finish(change, actual.map(Self::recovery_value).as_ref()))
-                .map_err(metadata::unprotected)?;
-        }
+        replace((&dir, NAME.as_ref()), &serde_json::to_string(&self)?)?;
         Ok(self)
     }
 
@@ -116,19 +95,7 @@ impl StoragePolicy {
         value
     }
 
-    // 恢复快照带独立的格式版本，避免把裸策略当成可回放的配置。
-    pub(in crate::server) fn recovery_value(self) -> serde_json::Value {
-        serde_json::json!({ "formatVersion": 1, "policy": self })
-    }
-
-    pub(in crate::server) fn write_at(self, dir: &File) -> io::Result<()> {
-        check_owner(dir)?;
-        replace(&descriptor(dir).join(NAME), &serde_json::to_string(&self)?)?;
-        // 替换后还要同步目录项，否则断电可能使已确认的策略回到旧版本。
-        dir.sync_all().map_err(metadata::unprotected)
-    }
-
-    pub(in crate::server) fn read_at(dir: &File) -> io::Result<Option<Self>> {
+    fn read_at(dir: &File) -> io::Result<Option<Self>> {
         let text = match read_policy(dir) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -193,7 +160,7 @@ fn read_policy(dir: &File) -> io::Result<String> {
     Ok(text)
 }
 
-pub(in crate::server) fn check_owner(dir: &File) -> io::Result<()> {
+fn check_owner(dir: &File) -> io::Result<()> {
     // 目录必须属于当前用户，其他账户不能替换私有策略。
     let meta = dir.metadata()?;
     if meta.uid() != rustix::process::geteuid().as_raw() || meta.mode() & 0o022 != 0 {
@@ -212,15 +179,14 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn legacy_log_policy_retains_its_recovery_snapshot() -> io::Result<()> {
-        // 恢复前后以原快照逐项比对；添加默认键也会改变已经记录的恢复内容。
-        let legacy = json!({"formatVersion":1,"policy":{"enabled":false,"compress":true,"maxFileMiB":4,
-            "maxFileAgeSeconds":90,"maxSessionMiB":12,"maxFiles":3,"maxTotalMiB":22,"maxDays":1}});
-        let policy: StoragePolicy = serde_json::from_value(legacy["policy"].clone())?;
-        assert_eq!(policy.recovery_value(), legacy);
+    fn legacy_log_policy_keeps_raw_capture_disabled_until_enabled() -> io::Result<()> {
+        // 旧策略没有原始日志采集许可，读取兼容配置不能自行开启。
+        let legacy = json!({"enabled":false,"compress":true,"maxFileMiB":4,
+            "maxFileAgeSeconds":90,"maxSessionMiB":12,"maxFiles":3,"maxTotalMiB":22,"maxDays":1});
+        let policy: StoragePolicy = serde_json::from_value(legacy)?;
         assert_eq!(policy.control_value()["rawGameCapture"], false);
         let enabled = StoragePolicy { raw_game_capture: true, ..policy };
-        assert_eq!(enabled.recovery_value()["policy"]["rawGameCapture"], true);
+        assert_eq!(enabled.control_value()["rawGameCapture"], true);
         Ok(())
     }
 }

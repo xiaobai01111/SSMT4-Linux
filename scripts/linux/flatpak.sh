@@ -7,17 +7,17 @@ payload=$(realpath -e -- "${1:?请指定已暂存的应用目录}")
 output=$(realpath -e -- "${2:?请指定已存在的输出目录}")
 version=${3:?请指定版本}
 [[ $version =~ ^v?[0-9][a-zA-Z0-9.+_-]*$ && -d $output ]] || { printf '%s\n' '无效的版本或输出目录。' >&2; exit 2; }
-asset=$(dirname -- "${BASH_SOURCE[0]}")/flatpak
+scripts=$(dirname -- "$(realpath -- "$0")")
+source "$scripts/build-sources.sh"
+asset=$scripts/flatpak
 arch=x86_64
-branch=25.08
 id=io.github.SSMT4Linux.SSMT4
-platform=org.freedesktop.Platform
-base=org.electronjs.Electron2.BaseApp
-remote=ssmt4-build-flathub
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 command -v flatpak >/dev/null || fail '构建 Flatpak 需要 flatpak CLI。'
 command -v jq >/dev/null || fail '组装 Electron 入口需要 jq。'
+components=$(build_source '.flatpak | [.branch, .platform, .base, .sdk] | map(ref_part) | @tsv')
+IFS=$'\t' read -r branch platform base sdk <<< "$components"
 convert=$(command -v magick || command -v convert) || fail '导出桌面图标需要 ImageMagick。'
 if ! host_arch=$(flatpak --default-arch) || ! [ "$host_arch" = "$arch" ]; then
   fail 'Flatpak 只支持在 x86_64 上打包。'
@@ -45,7 +45,11 @@ for ref in "runtime/$platform/$arch/$branch" "app/$base/$arch/$branch"; do
   fi
 done
 if ((${#missing_refs[@]})); then
-  flatpak remote-add --user --if-not-exists "$remote" https://dl.flathub.org/repo/flathub.flatpakrepo
+  url=$(build_source '.flatpak.remote_url | https_url')
+  # 配置切换时不能误用已登记的旧远端；仍复用同一分支已安装的本地部署。
+  remote=$(printf '%s' "$url" | sha256sum)
+  remote=ssmt4-build-${remote%% *}
+  flatpak remote-add --user --if-not-exists "$remote" "$url"
   flatpak install --user --noninteractive --no-deps --no-related --no-auto-pin "$remote" "${missing_refs[@]}"
 fi
 
@@ -80,7 +84,7 @@ mkdir -p -- "$files/lib/i386-linux-gnu/GL" "$files/lib/i386-linux-gnu/dri/intel-
 install -Dm644 -- "$asset/ld.so.conf" "$files/etc/ld.so.conf"
 
 # 把应用私有目录映射为沙盒 HOME：新旧索引在同一挂载内才能原子改名，不开放宿主 HOME。
-flatpak build-finish --sdk="org.freedesktop.Sdk/$arch/$branch" --command=ssmt4-linux \
+flatpak build-finish --sdk="$sdk/$arch/$branch" --command=ssmt4-linux \
   --require-version=1.14.0 --no-inherit-permissions \
   --share=ipc --share=network --socket=wayland --socket=fallback-x11 --socket=pulseaudio \
   --device=dri --allow=multiarch --persist=. \

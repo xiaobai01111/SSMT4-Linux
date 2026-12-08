@@ -9,6 +9,7 @@ pub(super) mod session;
 
 use crate::server::{
     database,
+    filesystem::{UserDirs, locations::storage_session},
     game_install::{guard, manifest},
     resource_updater::game,
 };
@@ -60,7 +61,6 @@ fn prefix_request((db, id): (&Connection, &str), action: &str, input: impl Read)
 fn operate((db, id): (&Connection, &str), action: &str, input: impl Read) -> io::Result<Value> {
     match action {
         "preview" | "paths" => runtime::inspect((db, id), profile::input(input)?, action),
-        "session" | "stop" => session_request(action, id, input),
         _ => saved_configuration((db, id), action, input),
     }
 }
@@ -85,15 +85,40 @@ fn session_request(action: &str, id: &str, input: impl Read) -> io::Result<Value
     session::stop(lease, &token)
 }
 
+fn migoto_check(id: &str, input: impl Read) -> io::Result<Value> {
+    let profile = profile::input(input)?;
+    // 预检只查已初始化的活动库，不会迁移旧配置、创建库或写入任何游戏设置。
+    let _storage = storage_session(false)?;
+    let config = crate::server::filesystem::locations::read_config_root()?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "业务数据库缺失"))?;
+    let database = database::Database::open_read_only_in(&config).map_err(io::Error::other)?;
+    let db = database.read_connection().map_err(io::Error::other)?;
+    registered(db, id)?;
+    runtime::migoto_check((db, id), profile)
+}
+
 /// 查询与保存共用入口，前缀路径从 stdin 读取。
 pub fn ui_game_profile(args: &[OsString], input: impl Read, out: impl Write) -> io::Result<()> {
     let (action, id) = arguments(args)?;
+    if action == "migoto-check" {
+        return serde_json::to_writer(out, &migoto_check(id, input)?).map_err(io::Error::from);
+    }
+    if matches!(action, "session" | "stop") {
+        return serde_json::to_writer(out, &session_request(action, id, input)?).map_err(io::Error::from);
+    }
+    let _layout = if matches!(action, "launch" | "backup-prefix" | "rebuild-prefix") {
+        let lease = crate::server::filesystem::locations::writer_session()?;
+        UserDirs::current()?.open_data_dir()?;
+        Some(lease)
+    } else {
+        None
+    };
     // 登记检查和随后的配置读取使用同一活动数据库，不在命令执行中途重新解析数据根。
     let db = database::for_user()?;
     let conn = db.read_connection().map_err(io::Error::other)?;
     registered(conn, id)?;
     if action == "launch" {
-        return runtime::operate((conn, id), || profile::load(conn, id), out);
+        return runtime::operate((conn, id), || profile::load_for_launch(conn, id), out);
     }
     serde_json::to_writer(out, &operate((conn, id), action, input)?)?;
     Ok(())

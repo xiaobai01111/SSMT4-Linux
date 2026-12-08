@@ -1,9 +1,12 @@
 //! 替换库与原件停在同一卷；清单记录已核验的前后态，不从现场生成第三种状态。
 
-use super::{DATABASE_FILE, Path, directory, identity, invalid};
-use crate::server::{filesystem::descriptor, metadata::configuration};
+use super::{DATABASE_FILE, directory, identity, invalid};
+use crate::server::{
+    filesystem::descriptor,
+    metadata::{configuration, plan::ReadOnly},
+};
 use rustix::{
-    fs::{AtFlags, FileType, RenameFlags, renameat_with, statat},
+    fs::{AtFlags, FileType, RenameFlags, StatxFlags, renameat_with, statat, statx},
     io::Errno,
 };
 use serde::{Deserialize, Serialize};
@@ -34,8 +37,43 @@ pub(super) struct Mark {
 }
 
 impl Mark {
-    pub(super) fn same_file(self, other: Self) -> bool {
-        (self.volume, self.inode) == (other.volume, other.inode)
+    pub(super) fn identity(self) -> (u64, u64) {
+        (self.volume, self.inode)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct MainFile {
+    mark: Mark,
+    pub(super) birth: Option<(i64, u32)>,
+}
+
+impl MainFile {
+    pub(super) fn inspect(root: &File, mark: Mark) -> io::Result<Self> {
+        // 查询目录项而不打开主库，避免释放进程已有的 SQLite 文件锁。
+        let fields = StatxFlags::TYPE | StatxFlags::INO;
+        let info = statx(root, DATABASE_FILE, AtFlags::SYMLINK_NOFOLLOW, fields | StatxFlags::BTIME)?;
+        let volume = libc::makedev(info.stx_dev_major, info.stx_dev_minor);
+        if info.stx_mask & fields.bits() != fields.bits()
+            || FileType::from_raw_mode(info.stx_mode.into()) != FileType::RegularFile
+            || (volume, info.stx_ino) != mark.identity()
+        {
+            return Err(invalid("业务库身份已改变"));
+        }
+        // 文件系统不提供创建时间时，仍核对固定目录里的设备号和 inode。
+        let birth = (info.stx_mask & StatxFlags::BTIME.bits() != 0).then_some((info.stx_btime.tv_sec, info.stx_btime.tv_nsec));
+        Ok(Self { mark, birth })
+    }
+
+    pub(super) fn identity(self) -> (u64, u64) {
+        self.mark.identity()
+    }
+
+    pub(super) fn verify(self, root: &File) -> io::Result<()> {
+        if Self::inspect(root, self.mark)?.birth != self.birth {
+            return Err(invalid("业务库身份已改变"));
+        }
+        Ok(())
     }
 }
 
@@ -102,16 +140,17 @@ fn group_hashes(root: &File, actual: &Group) -> io::Result<[Option<String>; FILE
     Ok(hashes)
 }
 
-pub(super) fn write_journal(work: &Path, root: &File, before: Group) -> io::Result<()> {
-    let staged = directory(work)?;
-    let replacement = mark(&staged, REPLACEMENT)?.ok_or_else(|| invalid("数据库暂存副本消失"))?;
+// 暂存同样是待发布状态，记录的是候选与原件双方的实际身份。
+pub(super) fn write_journal(staged: &File, root: &File, before: Group) -> io::Result<()> {
+    let work = descriptor(staged);
+    let replacement = mark(staged, REPLACEMENT)?.ok_or_else(|| invalid("数据库暂存副本消失"))?;
     let original = group(root)?;
     // SQLite 连接可能更新 SHM；主库、WAL 或回滚日志变化则报告过期。
     if core_changed(&before, &original) {
         return Err(invalid("准备期间数据库或随附日志已变化；请重新校验"));
     }
     let hashes = group_hashes(root, &original)?;
-    let replacement_hash = hash(&staged, REPLACEMENT)?.ok_or_else(|| invalid("数据库暂存副本消失"))?;
+    let replacement_hash = hash(staged, REPLACEMENT)?.ok_or_else(|| invalid("数据库暂存副本消失"))?;
     let journal = Journal { version: 1, parent: identity(root)?, original, hashes, replacement, replacement_hash };
     let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(work.join(MANIFEST))?;
     // 先同步清单和目录，调用者拿到发布标识时才有可恢复的前态证据。
@@ -191,7 +230,8 @@ impl Originals<'_> {
     fn preserve(&self, moves: [bool; FILES.len()]) -> io::Result<()> {
         // 每次移动都同步源目录和目的目录，重启时可以逐项判定是否已经保全。
         for (name, _) in FILES.into_iter().zip(moves).filter(|(_, needed)| *needed) {
-            renameat_with(self.active, name, &self.archive, name, RenameFlags::NOREPLACE)?;
+            renameat_with(self.active, name, &self.archive, name, RenameFlags::NOREPLACE)
+                .map_err(|error| ReadOnly::Config.classify(error.into()))?;
             self.archive.sync_all()?;
             self.active.sync_all()?;
         }
@@ -219,18 +259,19 @@ fn check_original_hash(journal: &Journal, index: usize, location: &File) -> io::
     }
 }
 
-pub(super) fn publish_with(root: &File, staged: &File, before: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+pub(super) fn publish_with(root: &File, staged: &File, before: impl FnOnce(&File, &OsStr) -> io::Result<()>) -> io::Result<(u64, u64)> {
     let journal = read_journal(root, staged)?;
     let archive = directory(&descriptor(staged).join(ORIGINAL))?;
     validate_private(&archive)?;
     let originals = Originals { active: root, archive };
     let (after, staged_present) = check_candidate(root, staged, &journal)?;
     let moves = originals.plan(&journal, after)?;
+    if !after {
+        ReadOnly::Config.check(root)?;
+    }
     // 整组身份与摘要通过后，才恢复数据库引用的外部校验文件。
-    // SQLite 的 NOFOLLOW 不接受 /proc/self/fd 的别名；父目录已固定，末级仍由 SQLite 禁止跟随。
     let (parent, leaf) = if after { (root, DATABASE_FILE) } else { (staged, REPLACEMENT) };
-    let candidate = fs::read_link(descriptor(parent))?.join(leaf);
-    before(&candidate)?;
+    before(parent, OsStr::new(leaf))?;
     // 外部安装证据或候选的整库回读可能耗时；不能用回读之前的原件检验结果移动文件。
     if check_candidate(root, staged, &journal)? != (after, staged_present) || originals.plan(&journal, after)? != moves {
         return Err(invalid("核验期间数据库或原件发生变化"));
@@ -238,7 +279,8 @@ pub(super) fn publish_with(root: &File, staged: &File, before: impl FnOnce(&Path
     originals.preserve(moves)?;
     // 同卷硬链接原子创建新主库；如果目标被第三方占用，不能悄悄覆盖。
     if !after {
-        fs::hard_link(descriptor(staged).join(REPLACEMENT), descriptor(root).join(DATABASE_FILE))?;
+        fs::hard_link(descriptor(staged).join(REPLACEMENT), descriptor(root).join(DATABASE_FILE))
+            .map_err(|error| ReadOnly::Config.classify(error))?;
         root.sync_all()?;
     }
     if staged_present {
@@ -246,17 +288,20 @@ pub(super) fn publish_with(root: &File, staged: &File, before: impl FnOnce(&Path
         fs::remove_file(descriptor(staged).join(REPLACEMENT))?;
         staged.sync_all()?;
     }
-    Ok(())
+    Ok(journal.replacement.identity())
 }
 
-pub(in crate::server::metadata) fn resume_with(config: &Path, id: &str, before: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+pub(in crate::server::metadata) fn resume_with(
+    root: &File,
+    id: &str,
+    before: impl FnOnce(&File, &OsStr) -> io::Result<()>,
+) -> io::Result<(u64, u64)> {
     // 上层只交付单个本程序标识，不接收路径组件或任意暂存位置。
     let valid =
         id.strip_prefix(PREFIX).is_some_and(|tail| tail.len() == NAME_BYTES && tail.bytes().all(|byte| byte.is_ascii_alphanumeric()));
     if !valid {
         return Err(invalid("数据库发布标识无效"));
     }
-    let root = directory(config)?;
-    let staged = directory(&descriptor(&root).join(id))?;
-    publish_with(&root, &staged, before)
+    let staged = directory(&descriptor(root).join(id))?;
+    publish_with(root, &staged, before)
 }

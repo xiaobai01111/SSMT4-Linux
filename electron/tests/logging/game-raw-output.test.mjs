@@ -27,6 +27,7 @@ async function run(directory, script, blocked = false) {
   const wire = new PassThrough(blocked ? { highWaterMark: 1 } : undefined)
   const capture = await diagnostics(plan, settings, null, wire)
   const child = spawn(process.execPath, ['-e', script], { env: capture.env, stdio: ['ignore', 'pipe', 'pipe'] })
+  // 等待监督器冲刷统计，再结束协议写端，避免提前退出丢失采集尾部。
   const status = await processStatus(child, capture)
   wire.end()
   // 读取实际终帧与退出状态，不能由测试输入推断写入是否完成。
@@ -78,6 +79,8 @@ test('文件打开失败不覆盖旧内容，不影响另一条流和真实退�
   assert.equal(status, 7)
   assert.equal(untouched, 'existing')
   assert.equal(stderr, 'warning: stderr still saved\n')
-  assert.ok(frames.some(frame => frame.event?.message === 'info: stdout still collected'))
+  assert.ok(frames.some(frame => frame.event?.module === 'application.stdout' && frame.event.message === '[REDACTED]'))
+  const published = JSON.stringify(frames)
+  assert.doesNotMatch(published, /stdout still collected|stderr still saved/, '普通日志不得回显任一管道的原始正文')
   assert.deepEqual(counts.rawOutput, { truncated: false, incomplete: true })
 })

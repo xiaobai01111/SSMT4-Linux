@@ -1,11 +1,6 @@
 //! 使用离线资源清单测试公开入口与凭据边界，不发网络请求。
 
-use super::{
-    Config, Description,
-    api::api_request,
-    config::{check_game, endpoint},
-    decode_description,
-};
+use super::{Config, Description, api::api_request, config::check_game, decode_description, endpoint};
 use serde_json::json;
 use std::io;
 use ureq::{Body, http::Response};

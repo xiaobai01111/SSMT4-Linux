@@ -10,12 +10,13 @@ import { bindWindowLifecycle, loadWindowIcon } from './window-lifecycle.mjs'
 import { bindAutostart } from './autostart.mjs'
 import { bindStorage } from './storage.mjs'
 import { bindMetadata } from './metadata.mjs'
+import { bindDiagnosticReport } from './diagnostic-report.mjs'
+import { bindPortableSettings } from './portable-settings.mjs'
 import { bindOnboarding } from './onboarding.mjs'
 import { bindBrowserStorage } from './browser-storage.mjs'
 import { bindDownloadConfig } from '../downloads/download-config.mjs'
 import { bindVersionCheck } from './version-check.mjs'
 import { bindSystemInfo } from './system-info.mjs'
-import { sameDocument } from '../shared/ipc.mjs'
 
 function pageURL(root) {
   // 开发端口来自 Rust 的就绪探测。静态产物保留原 file origin，以复用 Chromium 里的用户数据。
@@ -28,9 +29,7 @@ function pageURL(root) {
 
 function landingPage({ root, session, operations }) {
   const page = pageURL(root)
-  // 恢复优先于迁移提示，受限窗口不能调用存储迁移操作。
-  if (session.mode === 'recovery') page.hash = '/settings?section=data-recovery'
-  else if (session.needsAttention) {
+  if (session.needsAttention && !session.reportAttention && !session.reason && !session.profileIssue) {
     void operations('storage')('WARNING', 'layout_attention', '目录迁移尚未完成，引导用户核对存储设置')
     page.hash = '/settings?section=general'
   }
@@ -57,9 +56,14 @@ function bindBrowserShortcuts(window, devTools, language = 'zh-CN') {
 }
 
 function browserWindow({ root, icon, session, logger, initial, develop }) {
-  // 日志会话只交给普通预加载；受限页没有常规 IPC 和日志依赖。
-  const additionalArguments = session.mode === 'recovery' ? ['--ssmt4-metadata-recovery'] : [`--ssmt4-log-session=${logger.sessionId}`]
-  if (develop && session.mode === 'normal') additionalArguments.push('--ssmt4-desktop-dev')
+  // 档案隔离只移除原档案观测桥，窗口仍提供同样的业务导航。
+  const additionalArguments = [`--ssmt4-log-session=${logger.sessionId}`]
+  if (session.mode === 'recovery') additionalArguments.push('--ssmt4-metadata-recovery')
+  if (session.observeBrowser) additionalArguments.push('--ssmt4-observe-browser')
+  if (!session.databaseReady) additionalArguments.push('--ssmt4-database-unavailable')
+  // 只传故障标记；实际原因由维护页经原生报告读取。
+  if (session.reportAttention || session.reason || session.profileIssue) additionalArguments.push('--ssmt4-startup-issue')
+  if (develop && session.databaseReady) additionalArguments.push('--ssmt4-desktop-dev')
   if (session.resourceMissing) additionalArguments.push('--ssmt4-resource-missing')
   const window = new BrowserWindow({
     width: 1280, height: 720, minWidth: 640, minHeight: 400,
@@ -75,25 +79,12 @@ function browserWindow({ root, icon, session, logger, initial, develop }) {
   return window
 }
 
-function bindRecoveryWindow({ contents, page }, { quitting, fail, loadFailure }) {
-  // 只允许在受限文档内切换路由；不能借重定向加载其他页面。
-  for (const name of ['will-navigate', 'will-redirect']) {
-    contents.on(name, event => {
-      if (event.isMainFrame && !sameDocument(event.url, page)) event.preventDefault()
-    })
-  }
-  // 渲染器故障不会通过常规诊断绑定处理，但仍须让监督者收到非零退出。
-  contents.once('render-process-gone', (_event, { reason }) => {
-    if (reason !== 'clean-exit' && !quitting()) fail(loadFailure, new Error(reason))
-  })
-}
-
-function bindNormalWindow(view, { root, session, logger, downloads, restart, operations, ...diagnostics }) {
+function bindWindow(view, { root, session, logger, downloads, restart, operations, ...diagnostics }) {
   const { window, page, icon, contents, confirmRestart } = view
-  // 运行中的浏览器档案绑定到本轮原生会话；首次观测失败才转入监督者的恢复轮次。
-  const browserStorage = bindBrowserStorage(contents, page, {
+  // 只把真实原档案交给观测桥；报告中的其他源不触发 Chromium 重启。
+  const browserStorage = session.observeBrowser ? bindBrowserStorage(contents, page, {
     root, sessionId: session.sessionId, onRecovery: restart,
-  })
+  }) : undefined
   const language = bindWindowPreferences(view, { root, operations })
   // 窗口权限须在页面脚本运行前注册。重定向也要核对目的文档。
   bindDesktopDiagnostics(window, page, { ...diagnostics, logger, language, icon })
@@ -114,36 +105,35 @@ function bindNormalWindow(view, { root, session, logger, downloads, restart, ope
   return browserStorage
 }
 
-export function createMainWindow({ session, initial, logger, downloads, restart, quit, operations, preferencesFailure, loadFailure, ...diagnostics }) {
+export function createMainWindow({ session, initial, logger, downloads, restart, quit, operations, preferencesFailure, ...diagnostics }) {
   const root = app.getAppPath()
   const page = landingPage({ root, session, operations })
   const icon = loadWindowIcon()
   const develop = page.protocol === 'http:'
   const window = browserWindow({ root, icon, session, logger, initial, develop })
   const contents = window.webContents
-  // 恢复窗口仍用同一个原生关窗策略，但不会从损坏的配置载入退出偏好。
+  // 使用同一关窗策略；读不到已保存的偏好时保留窗口默认值。
   const lifecycle = bindWindowLifecycle(window, page, {
     icon, quit, isQuitting: diagnostics.quitting, reportFailure: error => diagnostics.report(preferencesFailure, error),
   })
   const confirmRestart = () => lifecycle.confirmQuit(restart)
   const view = { window, page, icon, contents, lifecycle, initial, confirmRestart }
-  let browserStorage
-  // 两种模式共同拥有窄恢复 IPC；只有普通窗口能请求 Chrome 档案的现场观测。
+  const browserStorage = bindWindow(view, { root, session, logger, downloads, restart, operations, ...diagnostics })
+  // 临时档案没有观测句柄，也不能把空的页面值交给恢复命令。
   bindMetadata(contents, page, {
-    root, session, restart: confirmRestart, checkBrowser: () => browserStorage?.check(),
+    root, session, restart: confirmRestart, checkBrowser: sample => browserStorage?.check(sample),
   })
-  if (session.mode === 'normal') {
-    if (develop) bindOnboarding(contents, page, root)
-    browserStorage = bindNormalWindow(view, { root, session, logger, downloads, restart, operations, ...diagnostics })
-    // 此监听在关窗策略之后：隐藏到托盘或取消退出时，不要求页面封存。
-    window.on('close', event => {
-      if (event.defaultPrevented || diagnostics.quitting()) return
-      event.preventDefault()
-      quit()
-    })
-  } else {
-    bindRecoveryWindow(view, { ...diagnostics, loadFailure })
-  }
+  bindDiagnosticReport(window, page, { root, dialog })
+  bindPortableSettings(window, page, { root, dialog })
+  // 缺库时没有可完成的开发引导，不能让它挡住应用与异常处理。
+  if (develop && session.databaseReady) bindOnboarding(contents, page, root)
+  // 此监听在关窗策略之后：隐藏到托盘或取消退出时，不要求页面封存。
+  window.on('close', event => {
+    if (event.defaultPrevented || diagnostics.quitting()) return
+    event.preventDefault()
+    // 等原关窗的取消交回 Electron，避免它撤销同步发起的退出。
+    setImmediate(quit)
+  })
   // 交回主进程后才 loadURL，确保页面首次观测前，退出路径已取得本窗口的封存句柄。
   return { window, page, lifecycle, browserStorage }
 }

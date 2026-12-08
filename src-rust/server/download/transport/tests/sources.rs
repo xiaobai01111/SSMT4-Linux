@@ -130,6 +130,7 @@ fn download(input: (&[String], Option<&ChunkManifest>), sink: &mut Bytes) -> Res
         retry: &RetryBudget::default(),
         chunks,
         expected_length: None,
+        source_range: None,
         observer: None,
         limiter: None,
     };

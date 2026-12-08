@@ -4,13 +4,29 @@ import { openLogChannel } from '../../../../electron/shared/channel.mjs'
 import { createLogger } from '../../../../src/diagnostics/logging.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { writeFile } from 'node:fs/promises'
+import { stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 // 专项夹具自己拥有通道与关闭屏障，不产生基础用例的合成页面事件。
 if (process.env.SSMT4_TEST_BUSINESS) {
   await import('./business.mjs')
   process.exit(0)
+}
+
+async function checkProfile(data) {
+  const { mode, profile } = JSON.parse(process.env.SSMT4_METADATA_HANDSHAKE)
+  assert.equal(process.argv[2], `--user-data-dir=${profile}`)
+  assert.notEqual(profile, join(data, 'electron'))
+  const id = s => [s.dev, s.ino]
+  const original = await stat(join(data, 'electron'), { bigint: true })
+  const view = await stat(profile, { bigint: true })
+  if (process.env.SSMT4_TEST_NO_VIEW) {
+    assert.equal(mode, 'recovery')
+    assert.notDeepEqual(id(view), id(original))
+  } else {
+    assert.equal(mode, 'normal')
+    assert.deepEqual(id(view), id(original))
+  }
 }
 
 const storageMode = process.env.SSMT4_TEST_STORAGE_MODE
@@ -21,10 +37,14 @@ if (storageMode) {
   const data = join(development ? project : home, '.SSMT4-Linux')
   assert.equal(process.env.SSMT4_DESKTOP_PORT, development ? '41236' : undefined)
   assert.equal(process.env.SSMT4_WORKTREE_RESOURCES, development ? join(project, 'resource') : undefined)
-  assert.equal(process.argv[2], `--user-data-dir=${join(data, 'electron')}`)
+  await checkProfile(data)
   // 助手不继承项目 cwd；只有宿主交给窗口的环境能让它加入开发存储。
   const { active } = JSON.parse(execFileSync(process.env.SSMT4_HOST_BINARY, ['ui-storage'], { cwd: home }))
   assert.deepEqual(active, { data, config: join(data, 'config'), logs: join(data, 'logs') })
+}
+
+if (process.env.SSMT4_TEST_DOWNLOAD_UNAVAILABLE) {
+  assert.equal(process.env.SSMT4_PROTON_SOCKET, undefined)
 }
 
 const writer = await openLogChannel(process.cwd())
@@ -32,6 +52,7 @@ const writer = await openLogChannel(process.cwd())
 if (process.env.SSMT4_TEST_PROCESS_OUTPUT) {
   process.stderr.write('[2590749:1121/044102.955596:ERROR:media/gpu/vaapi/vaapi_wrapper.cc:1801] vaInitialize failed: unknown libva error\n')
   process.stdout.write('[23:45:1121/044102.955596:WARNING:gpu/driver.cc(42)] driver warning\n')
+  process.stderr.write('2026-12-05 00:00:00.000 ERROR [electron] ELECTRON_DESKTOP_BOOTSTRAP 初始化桌面运行环境失败\n')
 }
 const log = createLogger({ sessionId: writer.sessionId, write: event => writer.send(event) })
 await log.warning({
@@ -50,10 +71,7 @@ const destination = process.env.SSMT4_TEST_STORAGE_RESTART
 if (destination) {
   const storage = (...args) => JSON.parse(execFileSync(process.env.SSMT4_HOST_BINARY, ['ui-storage', ...args]))
   const { active } = storage()
-  // 两次启动都必须在打开档案前收到当前主目录对应的 Chromium 参数。
-  if (process.argv[2] !== `--user-data-dir=${join(active.data, 'electron')}`) {
-    throw new Error('窗口启动参数缺少活动档案目录')
-  }
+  await checkProfile(active.data)
   if (active.data === destination) {
     await writeFile(join(destination, 'restarted'), active.config)
   } else {

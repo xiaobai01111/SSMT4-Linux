@@ -1,4 +1,4 @@
-//! 用固定发布响应覆盖两个上游的协议以及安装包和校验文件的匹配。
+//! 用固定发布响应覆盖分页、安装包和校验文件的匹配。
 //! 所有用例在 Linux 任意架构上验证夹具的 x86_64 附件规则。
 
 use super::{Config, Sources, remote::Reply};
@@ -10,7 +10,11 @@ use std::{
 use url::Url;
 
 // 固定来源和响应一起维护，外部分发清单升级不改变协议用例。
-const FIXTURE: &[u8] = br#"version = 1
+const FIXTURE: &[u8] = br#"version = "1.1.0"
+
+[api]
+github_releases = "https://github.example.test/mirror/repos"
+forgejo_releases = "https://{host}/service/api/repos/"
 
 [[sources]]
 id = "ge-proton"
@@ -39,6 +43,7 @@ name = "DW fixture"
 provider = "forgejo_releases"
 host = "forgejo.example.test"
 repo = "fixture/dwproton"
+package_type = "binary"
 assets.x86_64 = ["{tag}-x86_64.tar.xz", "{tag}.tar.xz"]
 "#;
 
@@ -61,10 +66,10 @@ fn reply(rows: &Value, last_page: bool) -> io::Result<Reply> {
 fn release_providers_use_their_listing_urls_and_asset_patterns() -> io::Result<()> {
     let config = Config::load(FIXTURE)?;
     assert_eq!(config.sources.len(), 4);
-    // 两个平台分别使用自己的 API 域名和分页键。
-    for source in config.sources {
+    // 新清单的两个平台分别使用自己的 API 域名、路径和分页键。
+    for source in &config.sources {
         assert!(!source.patterns("x86_64")?.is_empty());
-        let url = source.listing_url()?;
+        let url = config.project(source)?.listing(source.limit()?)?.url;
         let actual = (url.host_str(), url.query());
         assert_eq!(actual, fixture_endpoint(&source.id));
     }
@@ -75,7 +80,55 @@ fn fixture_endpoint(id: &str) -> (Option<&'static str>, Option<&'static str>) {
     if id == "dw" {
         return (Some("forgejo.example.test"), Some("limit=100"));
     }
-    (Some("api.github.com"), Some("per_page=100"))
+    (Some("github.example.test"), Some("per_page=100"))
+}
+
+#[test]
+fn undeclared_api_keeps_legacy_provider_routes() -> io::Result<()> {
+    let data = br#"version = "1.0.0"
+[[sources]]
+id = "github"
+provider = "github_releases"
+repo = "owner/project"
+[[sources]]
+id = "forgejo"
+provider = "forgejo_releases"
+host = "old.example.test"
+repo = "owner/project"
+limit = 27
+[[sources]]
+id = "gitlab"
+provider = "gitlab_releases"
+repo = "owner/project"
+"#;
+    let config = Config::load(data)?;
+    for (source, expected) in config.sources.iter().zip([
+        "https://api.github.com/repos/owner/project/releases?per_page=100",
+        "https://old.example.test/api/v1/repos/owner/project/releases?limit=27",
+        "https://gitlab.com/api/v4/projects/owner%2Fproject/releases?per_page=100",
+    ]) {
+        assert_eq!(config.project(source)?.listing(source.limit()?)?.url.as_str(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_explicit_root_never_queries_a_legacy_or_untrusted_address() -> io::Result<()> {
+    for entry in ["", "github_releases='http://mirror.test/api'", "github_releases='https://token@mirror.test/api'"] {
+        let data = format!(
+            "version='1.1.0'\n[api]\n{entry}\n[[sources]]\nid='mirror'\nprovider='github_releases'\nrepo='owner/project'\n\
+             assets.x86_64=['{{tag}}.tar.gz']"
+        );
+        // 不完整的新配置不能悄悄换回历史来源；非 HTTPS 或包含凭据的地址也不能进入请求。
+        let fetch = |_: &Url, _| panic!("无效端点不得发起发行查询");
+        let rows = Sources::new(Config::load(data.as_bytes())?, "x86_64", &fetch).list(&Default::default())?;
+        assert!(rows[0].error.is_some());
+    }
+    Ok(())
+}
+
+fn unexpected_head(_: &Url) -> io::Result<ureq::http::HeaderMap> {
+    panic!("只有 GitLab 会请求仓库文件元数据")
 }
 
 #[test]
@@ -118,6 +171,8 @@ fn variants_share_a_paginated_catalog_and_a_failed_source_is_isolated() -> io::R
 
 fn sarek_page(url: &Url, page: usize) -> io::Result<Reply> {
     let query = url.query();
+    assert_eq!(url.host_str(), Some("github.example.test"));
+    assert_eq!(url.path(), "/mirror/repos/fixture/Proton-Sarek/releases");
     assert_eq!(query, Some(format!("per_page=100&page={}", page + 1).as_str()));
     let mut first = sample("Sarek9", 20, &["Sarek9.tar.gz", "Sarek9-async.tar.gz"]);
     first["prerelease"] = json!(true);
@@ -134,13 +189,14 @@ fn sarek_page(url: &Url, page: usize) -> io::Result<Reply> {
 #[test]
 fn resolving_a_replaced_asset_fails_before_fetching_its_checksum() -> io::Result<()> {
     let fetch = |url: &Url, _| {
-        assert_eq!(url.path(), "/repos/fixture/Proton-Sarek/releases/20");
+        assert_eq!(url.host_str(), Some("github.example.test"));
+        assert_eq!(url.path(), "/mirror/repos/fixture/Proton-Sarek/releases/20");
         // 上游重传了相同文件名的包；
         // 它的 ID 已经不等于用户选中的 2。
         let replaced = sample("Sarek9", 20, &["Sarek9-async.tar.gz"]);
         reply(&replaced, false)
     };
-    let error = Sources::new(Config::load(FIXTURE)?, "x86_64", &fetch).resolve("sarek-async.20.2").err();
+    let error = Sources::new(Config::load(FIXTURE)?, "x86_64", &fetch).resolve("sarek-async.20.2", unexpected_head).err();
     assert!(error.is_some_and(|e| e.to_string().contains("附件已变化")));
     Ok(())
 }
@@ -157,7 +213,7 @@ fn metadata_and_sidecar_outages_reach_the_worker_without_losing_their_type() -> 
             Err(io::Error::other(ureq::Error::Io(io::ErrorKind::ConnectionReset.into())))
         };
         // 保留底层 I/O 分类，下载工作器才会把这种中断当成可重试错误。
-        let result = Sources::new(Config::load(FIXTURE)?, "x86_64", &fetch).resolve("dw.20.1");
+        let result = Sources::new(Config::load(FIXTURE)?, "x86_64", &fetch).resolve("dw.20.1", unexpected_head);
         assert!(result.is_err_and(|error| super::temporary(&error).is_some()));
     }
     Ok(())
@@ -175,7 +231,7 @@ fn sidecar_matches_the_archive_and_accepts_sha512() -> io::Result<()> {
 fn verify_sidecar(attachment: &str) -> io::Result<()> {
     let digest = "a".repeat(128);
     let fetch = |url: &Url, limit| dw_reply(url, limit, (&digest, attachment));
-    let release = Sources::new(Config::load(FIXTURE)?, "x86_64", &fetch).resolve("dw.20.1")?;
+    let release = Sources::new(Config::load(FIXTURE)?, "x86_64", &fetch).resolve("dw.20.1", unexpected_head)?;
     // 安装地址仍指向归档，校验文件只提供摘要。
     assert_eq!(release.url, "https://example.test/DW-Proton.tar.xz");
     assert_eq!(serde_json::to_value(&release.checksum)?, digest);
@@ -187,7 +243,7 @@ fn verify_sidecar(attachment: &str) -> io::Result<()> {
 fn dw_reply(url: &Url, limit: u64, (digest, attachment): (&str, &str)) -> io::Result<Reply> {
     // Forgejo 提供发布详情，附件可放在独立域名。
     if url.host_str() == Some("forgejo.example.test") {
-        assert_eq!(url.path(), "/api/v1/repos/fixture/dwproton/releases/20");
+        assert_eq!(url.path(), "/service/api/repos/fixture/dwproton/releases/20");
         let published = sample("DW-Proton", 20, &["DW-Proton.tar.xz", attachment]);
         return reply(&published, false);
     }
@@ -202,14 +258,15 @@ fn dw_reply(url: &Url, limit: u64, (digest, attachment): (&str, &str)) -> io::Re
 fn inline_sha256_avoids_an_extra_request_and_uses_architecture_preference() -> io::Result<()> {
     let digest = "A".repeat(64);
     let fetch = |url: &Url, _| {
-        assert_eq!(url.path(), "/repos/fixture/proton-ge/releases/20");
+        assert_eq!(url.host_str(), Some("github.example.test"));
+        assert_eq!(url.path(), "/mirror/repos/fixture/proton-ge/releases/20");
         // 带架构后缀的归档优先于兼容旧发布的通用名称。
         let mut published = sample("GE", 20, &["GE.tar.gz", "GE-x86_64.tar.gz"]);
         published["assets"][1]["digest"] = json!(format!("sha256:{digest}"));
         reply(&published, false)
     };
     // 只有发布详情请求符合上面的路径，额外请求校验文件会让测试失败。
-    let release = Sources::new(Config::load(FIXTURE)?, "x86_64", &fetch).resolve("ge-proton.20.2")?;
+    let release = Sources::new(Config::load(FIXTURE)?, "x86_64", &fetch).resolve("ge-proton.20.2", unexpected_head)?;
     assert_eq!(release.url, "https://example.test/GE-x86_64.tar.gz");
     assert_eq!(release.info.family_id.as_deref(), Some("ge-proton"));
     assert_eq!(
@@ -223,7 +280,7 @@ fn inline_sha256_avoids_an_extra_request_and_uses_architecture_preference() -> i
 #[test]
 fn source_only_policy_uses_repository_identity_and_fails_before_network() -> io::Result<()> {
     // 显示名和 ID 都与分发模板不同，仍能按完整旧仓库身份识别 WineHQ。
-    let legacy = "version=1\n[[sources]]\nid='renamed'\nprovider='forgejo_releases'\nhost='codeberg.org'\nrepo='vkd3d/vkd3d'\n";
+    let legacy = "version=1\n[[sources]]\nid='renamed'\nprovider='forgejo_releases'\nhost='Codeberg.org'\nrepo='vkd3d/vkd3d'\n";
     // 显式 binary 也可以覆盖历史默认；
     // 同名项目在别的仓库不应误判。
     for (manifest, expected) in [
@@ -235,7 +292,7 @@ fn source_only_policy_uses_repository_identity_and_fails_before_network() -> io:
     }
     let config = Config::load(legacy.as_bytes())?;
     let fetch = |_: &Url, _| panic!("源码安装不得请求发布或包体");
-    let error = Sources::new(config, "x86_64", &fetch).resolve("renamed.1.2").err().expect("源码不可安装");
+    let error = Sources::new(config, "x86_64", &fetch).resolve("renamed.1.2", unexpected_head).err().expect("源码不可安装");
     assert!(error.to_string().contains("仅提供源码"));
     Ok(())
 }

@@ -4,7 +4,24 @@ use rustix::{
     io::Errno,
     process::{Pid, Signal, getpid, getppid, set_parent_process_death_signal},
 };
-use std::{io, os::unix::process::CommandExt, process::Command};
+use std::{
+    fs::File,
+    io,
+    os::{fd::AsRawFd, unix::process::CommandExt},
+    path::Path,
+    process::Command,
+};
+
+/// Chromium 必须通过已打开的目录访问档案，不能在派生或退出时重新解析公共路径。
+pub fn profile_view(directory: File, view: &Path) -> Command {
+    let mut command = Command::new("bwrap");
+    // Chromium 用 PID 查找自己的辅助进程；procfs 必须与私有 PID 空间一致。
+    command.args(["--die-with-parent", "--unshare-pid", "--bind", "/", "/", "--dev-bind", "/dev", "/dev", "--proc", "/proc", "--bind-fd"]);
+    command.arg(directory.as_raw_fd().to_string()).arg(view).arg("--");
+    // SAFETY: fork 后只为这个目录关闭 CLOEXEC；不会影响父进程或同时启动的业务助手。
+    unsafe { command.pre_exec(move || rustix::io::fcntl_setfd(&directory, rustix::io::FdFlags::empty()).map_err(Into::into)) };
+    command
+}
 
 /// 父进程即使被强制终止，也不能留下仍向暂存目录写数据的解包器。
 pub fn stop_with_parent(command: &mut Command) {

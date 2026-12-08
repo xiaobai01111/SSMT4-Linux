@@ -2,7 +2,6 @@
 
 use super::super::ChunkManifest;
 use super::super::integrity::{hash_bytes, hash_span};
-use super::super::storage::identity;
 use super::ledger::{self, Row, Slot, commit_block, read_layout, read_rows};
 use super::{Generation, TransferJournal};
 use serde::{Deserialize, Serialize};
@@ -219,19 +218,17 @@ impl TransferJournal {
     pub(in super::super) fn checkpoint(&self, key: Generation, file: &File, block: Block<'_>) -> io::Result<bool> {
         // 同步和摘要计算不持有任务锁。同步错误不会留下可重放的回执。
         file.sync_data()?;
-        let file_id = identity(file)?;
         let row = Row { offset: block.offset, length: block.bytes.len() as u64, digest: hash_bytes(block.bytes) };
         self.with_record(key, |dir, record| {
             record.writable()?;
-            commit_block(dir, Slot::checked(record, file_id)?, &row)
+            commit_block(dir, Slot::checked(record, file)?, &row)
         })
     }
 
     /// 停止写入的任务才能读回这些字节。恢复中断时保留此前已提交的回执。
     pub(in super::super) fn resume(&self, key: Generation, input: ResumeFile<'_>) -> io::Result<Option<RangeResume>> {
-        let file_id = identity(input.file)?;
         let snapshot = self.with_record(key, |dir, record| {
-            let slot = Slot::checked(record, file_id)?;
+            let slot = Slot::checked(record, input.file)?;
             SavedLayout::snapshot(dir, slot, key)
         })?;
         let Some((saved, rows)) = snapshot else {
@@ -242,7 +239,7 @@ impl TransferJournal {
         if !damaged.is_empty() {
             self.with_record(key, |dir, record| {
                 record.writable()?;
-                let slot = Slot::checked(record, file_id)?;
+                let slot = Slot::checked(record, input.file)?;
                 saved.retract(dir, slot, &damaged)
             })?;
         }

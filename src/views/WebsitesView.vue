@@ -27,6 +27,7 @@ const bookmarks = shallowRef<Bookmark[]>([])
 const query = ref('')
 const term = computed(() => query.value.trim().toLowerCase())
 const loaded = ref(false)
+useInitialPageLoad(() => !loaded.value)
 const readFailed = ref('')
 useHead(() => ({ title: t('websites.title') }))
 

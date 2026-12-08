@@ -4,6 +4,7 @@ node_modules/
 /.nitro/
 /.output/
 /.data/
+/coverage/
 .cache/
 /dist
 /.agents/dist
@@ -13,13 +14,10 @@ node_modules/
 /build/
 /electron/build/
 
-# 仅本地使用的文档、外部项目和资源副本；源码中的同名目录仍可跟踪。
+# 文档仅在本地保留，不纳入 Git 跟踪。
 docs/
-!/docs/
-/docs/*
-!/docs/database-migrations.md
-!/docs/database-recovery.md
-!/docs/raw-game-logs.md
+
+# 外部项目和资源副本仅在本地使用；源码中的同名目录仍可跟踪。
 /resource/
 /Github/
 /Windows/
@@ -42,3 +40,4 @@ logs/
 .env
 .env.*
 !.env.example
+.archify/

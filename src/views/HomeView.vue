@@ -12,6 +12,7 @@ const pins = useTemplateRef<HTMLElement>('pins')
 const scrollEdges = reactive({ left: false, right: false })
 const desktop = import.meta.client ? window.ssmt4Desktop : undefined
 const { loaded, games, pinned, current, busy, change } = useHomeGames()
+useInitialPageLoad(() => !loaded.value)
 const background = useGameArtwork(() => current.value, 'background')
 const saved = useSavedGameInfo(games)
 const customBackground = computed(() => gameBackground(saved.infoFor(current.value)))
@@ -25,13 +26,15 @@ const { available, configured, phase, start, stop } = useGameStart(
   () => current.value, () => settingsSection.value !== null,
 )
 const launchable = computed(() => {
+  // 未读到宿主登记时，不能用配置的自定义路径推断没有外部绑定。
+  if (desktop?.downloads && !status.value) return false
   // 正文离线不影响独立的 C: 启动器；普通外部绑定必须通过宿主的根目录和入口检查。
   if (installed.value?.entryInPrefix) return installed.value.online
   if (imported.value) return !imported.value.associated && imported.value.state === 'ready'
   return configured.value || installed.value?.online
 })
 const showGameAction = computed(() => available && current.value && (phase.value !== 'idle' || launchable.value))
-const launchLocked = computed(() => status.value?.maintenance?.phase === 'running' ||
+const launchLocked = computed(() => reading.value || status.value?.maintenance?.phase === 'running' ||
   ['checking', 'applying'].includes(status.value?.externalUpdate?.phase ?? ''))
 const gameActionEnabled = computed(() => !busy.value && (phase.value === 'running' || (phase.value === 'idle' && !launchLocked.value)))
 const gameActionLabels: Record<typeof phase.value, string> = {
@@ -142,7 +145,7 @@ useHead(() => ({ title: t('game.home.title') }))
 
       <div class="launch-bar__actions">
         <button v-if="showGameAction" class="launch-bar__download" type="button" aria-live="polite"
-          :disabled="!gameActionEnabled" @click="phase === 'running' ? stop() : start()">
+          :disabled="!gameActionEnabled" @click="phase === 'running' ? stop() : launchable && start()">
           {{ t(phase === 'idle' && (installed?.entryInPrefix || imported?.prefixLauncher) ? 'game.import.startLauncher' : gameActionLabels[phase]) }}
         </button>
         <button
@@ -150,6 +153,7 @@ useHead(() => ({ title: t('game.home.title') }))
           class="launch-bar__download"
           :class="{ 'launch-bar__download--secondary': showGameAction }"
           aria-haspopup="dialog"
+          aria-live="polite"
           :disabled="!loaded || busy || !current"
           @click="settingsSection = 'install'"
         >

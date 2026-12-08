@@ -66,12 +66,14 @@ pub(super) fn event(module: &str, text: &str, level: Level) -> Event {
         // 面向用户的操作说明固定，底层诊断按原文进入 cause。
         diagnostic_cause(&mut entry, detail);
     }
-    // Electron 在私有通道断开时已退回 stderr。保留静态诊断，仍由宿主分配会话和来源。
-    if module == "electron" && is_channel_failure(text) {
-        entry.event = "log_channel_failed".into();
+    // 本地兜底是固定诊断；进入宿主管道后仍应按真实等级记录。
+    if module == "electron"
+        && let Some((event, code, message)) = electron_fallback(text)
+    {
+        entry.event = event.into();
         entry.level = Level::Error;
-        entry.code = Some("ELECTRON_LOG_CHANNEL".into());
-        entry.message = "原生日志通道不可用".into();
+        entry.code = Some(code.into());
+        entry.message = message.into();
         entry.cause = None;
     }
     entry
@@ -118,6 +120,13 @@ pub(super) fn extract_stack(event: &mut Event) {
     }
 }
 
-fn is_channel_failure(text: &str) -> bool {
-    text.get(23..).is_some_and(|tail| tail == " ERROR [electron] 原生日志通道不可用")
+fn electron_fallback(text: &str) -> Option<(&'static str, &'static str, &str)> {
+    let message = text.get(23..)?.strip_prefix(" ERROR [electron] ")?;
+    let (event, code) = match message {
+        "原生日志通道不可用" => ("log_channel_failed", "ELECTRON_LOG_CHANNEL"),
+        "ELECTRON_DESKTOP_HANDOFF 交接原生桌面启动器失败" => ("desktop_handoff_failed", "ELECTRON_DESKTOP_HANDOFF"),
+        "ELECTRON_DESKTOP_BOOTSTRAP 初始化桌面运行环境失败" => ("desktop_bootstrap_failed", "ELECTRON_DESKTOP_BOOTSTRAP"),
+        _ => return None,
+    };
+    Some((event, code, message))
 }

@@ -125,7 +125,9 @@ test('目录导入保留所选路径、显式渠道与代次；外盘离线仍�
   const imported = { jobId, root, gameDir: `/data/Game/${jobId}/Managed`, prefix, entry: '', channel, associated: true,
     state: 'offline', windowsPath: 'Z:\\媒体盘\\游戏库 A', prefixLauncher: false }
   const status = { gameId, imported, importChannels: [channel], externalUpdate: null, error: null }
-  const replies = [{ ok: true }, status, { ...status, imported: { ...imported, jobId: Number(jobId) } }, { ok: false }, { ok: true }]
+  const snapshots = ['offline', 'accessDenied', 'unknown', 'ready'].map(state => ({ ...status, imported: { ...imported, state } }))
+  const replies = [{ ok: true }, ...snapshots, { ...status, imported: { ...imported, state: 'unrecognized' } },
+    { ...status, imported: { ...imported, jobId: Number(jobId) } }, { ok: false }, { ok: true }]
   const { client, requests } = await fixture(t, { reply(stream) { respond(stream, replies.shift()) } })
   const { call, invoke, event } = windowFor(client)
   // 即便知道根路径，子帧也不能登记；故意混用参数检验拦截发生在 RPC 前。
@@ -139,12 +141,33 @@ test('目录导入保留所选路径、显式渠道与代次；外盘离线仍�
   assert.deepEqual(requests, [])
   assert.deepEqual(await call(bind, gameId, root, channel, ''), { value: { ok: true } })
   assert.deepEqual(requests[0], { op: bind, gameId, root, channel, entry: '' })
-  assert.deepEqual(await call('gameStatus', gameId), { value: status })
+  // 不可访问仍保留登记的所有路径和原任务号；恢复访问后同一关联可重新就绪。
+  for (const snapshot of snapshots) assert.deepEqual(await call('gameStatus', gameId), { value: snapshot })
+  assert.equal((await call('gameStatus', gameId)).errorCode, 'DOWNLOAD_INVALID_REPLY')
   // 只验证坏回执一个字段，确保十进制序号的精度检查没有被其他字段的错误掩盖。
   assert.equal((await call('gameStatus', gameId)).errorCode, 'DOWNLOAD_INVALID_REPLY')
   assert.equal((await call(forget, gameId, jobId)).errorCode, 'DOWNLOAD_INVALID_REPLY')
   assert.deepEqual(await call(forget, gameId, jobId), { value: { ok: true } })
   assert.deepEqual(requests.at(-1), { op: forget, gameId, jobId })
+})
+
+test('安装状态部分不可读时保留游戏快照，编号属于快照内的故障', async t => {
+  const state = { gameId: 'demo', importChannels: [], imported: null, externalUpdate: null, error: '无法读取安装位置' }
+  const { client } = await fixture(t, { reply: stream => respond(stream, state) })
+  const { contents, call } = windowFor(client)
+  const events = []
+  attachDiagnostics(contents, { electron: event => events.push(event) })
+  const query = () => call('gameStatus', state.gameId)
+  const first = await query()
+  const id = events[0].operationId
+  assert.deepEqual(first, { value: { ...state, operationId: id, error: `${state.error} [诊断 ${id}]` } })
+  const repeated = await query()
+  assert.deepEqual(repeated, first)
+  // 恢复正常时只清除对应游戏的轮询故障，不改变安装目录登记。
+  state.error = null
+  const recovered = await query()
+  assert.deepEqual(recovered, { value: state })
+  assert.deepEqual(events.map(event => event.level), ['ERROR', 'INFO'])
 })
 
 test('维护操作必须同时绑定游戏和精确安装号，不能传文件路径', async t => {

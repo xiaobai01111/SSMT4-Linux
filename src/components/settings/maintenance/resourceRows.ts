@@ -1,5 +1,7 @@
 import type { ResourceCheck } from '@/desktop/bridge'
 
+type ResourceRow = { name: string, local: string | undefined, remote: string | undefined, status: RowStatus }
+
 function manifestVersionKey(version: string) {
   const parts = version.split('.')
   // 三段点分版本排在旧整数之后；u64 的每个分量补齐 20 位后可精确排序。
@@ -14,7 +16,7 @@ function manifestStatus(local?: string, remote?: string) {
 }
 
 export function resourceRows(report: ResourceCheck | undefined, preview: ResourceCheck['preview'],
-  finished: Map<string, string | null>) {
+  finished: Map<string, string | null>): ResourceRow[] {
   const local = new Map(Object.entries(report?.local ?? {}))
   const remote = new Map(Object.entries(preview?.remote ?? {}))
   const games = new Map(Object.entries(preview?.games ?? {}).map(([name, changed]) => [`Game/${name}`, changed]))
@@ -48,18 +50,38 @@ export const statusKey = {
   notChecked: 'resource.status.notChecked', syncing: 'resource.status.syncing', failed: 'resource.status.failed',
 } as const
 type RowStatus = keyof typeof statusKey
-const tones: Partial<Record<RowStatus, string>> = {
-  synced: 'badge-success', pending: 'badge-warning', remoteNewer: 'badge-warning', notRegistered: 'badge-warning',
-  syncing: 'badge-info', failed: 'badge-error',
+type Count = 'synced' | 'pending' | 'failed'
+const pending = { tone: 'badge-warning', count: 'pending' } as const
+// 状态决定统计归属，不从徽章颜色反推；未检测、本地较新等中性状态不计入待同步。
+const display: Partial<Record<RowStatus, { tone: string, count?: Count }>> = {
+  synced: { tone: 'badge-success', count: 'synced' }, pending, remoteNewer: pending, notRegistered: pending,
+  syncing: { tone: 'badge-info' }, failed: { tone: 'badge-error', count: 'failed' },
 }
 
 export function statusTone(status: RowStatus) {
-  return tones[status] ?? 'badge-ghost'
+  return display[status]?.tone ?? 'badge-ghost'
 }
 
-// 概览只统计已同步与待处理两类；未检测时待处理数量无意义，交由调用方显示占位。
-export function rowSummary(rows: { status: RowStatus }[]) {
-  const synced = rows.filter(row => row.status === 'synced').length
-  const pending = rows.filter(row => statusTone(row.status) === 'badge-warning').length
-  return { total: rows.length, synced, pending }
+function summarizeGroup(title: string, rows: ResourceRow[] = []) {
+  const counts = { synced: 0, pending: 0, failed: 0 }
+  // 组头和页面摘要按同一份逐项状态计数，不按版本号重新推断游戏是否已同步。
+  for (const { status } of rows) {
+    const counter = display[status]?.count
+    if (counter) counts[counter]++
+  }
+  return { title, rows, ...counts }
+}
+
+export function rowSummary(rows: ResourceRow[]) {
+  // 用完整的包键归组，游戏与普通清单即使显示名相同也不会混用进度。
+  const parts = Object.groupBy(rows, ({ name }) => {
+    if (name === 'resource') return 'index'
+    return name.startsWith('Game/') ? 'games' : 'manifests'
+  })
+  const index = summarizeGroup('resource.index', parts.index)
+  const games = summarizeGroup('resource.group.games', parts.games)
+  const manifests = summarizeGroup('resource.group.manifests', parts.manifests)
+  // 总索引参与总计但单独展示，没有本地或仓库记录时不造占位行。
+  return { total: rows.length, index: index.rows[0], groups: [games, manifests].filter(group => group.rows.length),
+    synced: index.synced + games.synced + manifests.synced, pending: index.pending + games.pending + manifests.pending }
 }

@@ -4,6 +4,7 @@ mod disk;
 mod media;
 mod publish;
 mod slots;
+mod sources;
 #[cfg(test)]
 mod tests;
 
@@ -13,6 +14,7 @@ pub(crate) use media::{Media, media_high_water};
 pub(crate) use publish::publish;
 use serde::{Deserialize, Serialize};
 pub(crate) use slots::finish;
+use sources::Sources;
 use std::{fs::File, io};
 
 // 仅保存改动及所需的原始传输序号；未改动文件仍由完整冻结计划约束。
@@ -51,7 +53,9 @@ fn at(path: &str, error: io::Error) -> io::Error {
 
 fn mark(plan: &Plan, index: usize, needed: &mut [bool]) -> io::Result<()> {
     let Install::Blocks { files, .. } = &plan.install else {
-        needed[index] = true;
+        if Sources::new(plan).download(index).is_some() {
+            needed[index] = true;
+        }
         return Ok(());
     };
     // 一个压缩块可重复出现，也可被几个不同的目标文件共同引用。
@@ -87,18 +91,16 @@ fn difference(root: &File, (index, target): (usize, Target<'_>), report: &mut dy
     Ok(Some(change))
 }
 
-fn byte_count(plan: &Plan, assets: &[usize]) -> io::Result<u64> {
-    assets.iter().try_fold(0u64, |sum, &index| sum.checked_add(plan.assets[index].size).ok_or_else(|| invalid("更新下载量溢出")))
-}
-
 // 只读取目标列举的名称，预览不创建目录，也不扫描存档等其他成员。
 pub(crate) fn scan(root: &File, plan: &Plan, report: &mut dyn FnMut(usize, usize, &str, u64, u64)) -> io::Result<Delta> {
     let mut changes = Vec::new();
     // 位表只含冻结原序号，不复制大型清单的路径或把重复引用计入下载量。
-    let mut needed = vec![false; plan.assets.len()];
+    let sources = Sources::new(plan);
+    let mut needed = vec![false; sources.slots()];
     let table = Table::new(plan)?;
-    for (index, target) in table.iter() {
-        visit((index, table.len(), target.path), report, |report| {
+    let total = table.len();
+    for (done, (index, target)) in table.iter().enumerate() {
+        visit((done, total, target.path), report, |report| {
             if let Some(change) = difference(root, (index, target), report)? {
                 mark(plan, index, &mut needed)?;
                 changes.push(change);
@@ -108,7 +110,7 @@ pub(crate) fn scan(root: &File, plan: &Plan, report: &mut dyn FnMut(usize, usize
     }
     // 冻结表顺序在恢复和分页中始终稳定；下载位表同时保留原资产顺序。
     let assets: Vec<_> = needed.into_iter().enumerate().filter_map(|(index, take)| take.then_some(index)).collect();
-    let download_bytes = byte_count(plan, &assets)?;
+    let download_bytes = sources.bytes(&assets)?;
     Ok(Delta { changes, assets, download_bytes })
 }
 
@@ -124,7 +126,9 @@ fn verify_target(root: &File, target: &Target<'_>, report: &mut dyn FnMut(u64, u
 pub(crate) fn verify(root: &File, plan: &Plan, report: &mut dyn FnMut(usize, usize, &str, u64, u64)) -> io::Result<()> {
     // 预览时没变的文件也可能在下载期间被其他程序修改，不能只复查改动。
     let table = Table::new(plan)?;
+    let total = table.len();
     table
         .iter()
-        .try_for_each(|(index, target)| visit((index, table.len(), target.path), report, |report| verify_target(root, &target, report)))
+        .enumerate()
+        .try_for_each(|(done, (_, target))| visit((done, total, target.path), report, |report| verify_target(root, &target, report)))
 }

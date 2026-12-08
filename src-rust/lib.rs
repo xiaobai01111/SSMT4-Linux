@@ -3,22 +3,30 @@
 mod checksum;
 mod child_process;
 mod distribution;
+mod project_version;
 mod server;
-pub use child_process::stop_with_parent;
+pub use child_process::{profile_view, stop_with_parent};
 pub use server::development::{RESOURCE_ENV, development_resources, select_desktop_resources};
 pub use server::metadata;
 
 use logging::{Event, Level, Logger, Policy};
 #[cfg(ssmt4_database_dev)]
 pub use server::ui_onboarding;
-pub use server::{
-    database_command, desktop_profile, download, logging, program_version, proton, resource_command, storage_bootstrap, storage_session,
-    ui_game_profile, ui_migoto, ui_preferences, ui_storage, ui_system_dependencies, ui_system_info, update_resources_from_git,
-    with_download_service,
-};
 #[doc(hidden)]
-pub use server::{DATABASE_USAGE, RESOURCE_UPDATE_USAGE};
+pub use server::{DATABASE_USAGE, RESOURCE_UPDATE_USAGE, system_electron};
+pub use server::{
+    database_command, desktop_bootstrap, download, logging, program_version, proton, resource_command, storage_bootstrap, storage_session,
+    ui_game_profile, ui_migoto, ui_preferences, ui_storage, ui_system_dependencies, ui_system_info, update_resources_from_git,
+    with_download_service, writer_session,
+};
 use std::{process::ExitCode, time::Instant};
+
+/// 完整构建标识仅用于展示和定位构建，不能作为升级顺序或恢复授权依据。
+pub const BUILD_ID: &str = concat!(env!("SSMT4_VERSION"), "-", env!("SSMT4_BUILD_HASH"));
+
+/// 只由本轮桌面宿主向业务助手传递写入禁令；独立救援使用自己的校验和授权。
+#[doc(hidden)]
+pub const DESKTOP_DATABASE_UNAVAILABLE: &str = "SSMT4_DESKTOP_DATABASE_UNAVAILABLE";
 
 /// 界面按稳定的错误码和参数选择本地化文案，后端保留原始诊断。
 #[doc(hidden)]
@@ -47,6 +55,15 @@ impl UiIssue {
     /// 只恢复已经分类的业务错误，不把普通 I/O 失败映射为业务代码。
     pub fn from_io(error: &std::io::Error) -> Option<&Self> {
         error.get_ref()?.downcast_ref()
+    }
+
+    pub(crate) fn volume_reason(&self) -> Option<&'static str> {
+        match self.code {
+            "STORAGE_VOLUME_CHANGED" => Some("dataRecovery.reason.volumeChanged"),
+            "STORAGE_VOLUME_UNAVAILABLE" => Some("dataRecovery.reason.volumeUnavailable"),
+            "STORAGE_VOLUME_UNVERIFIED" => Some("dataRecovery.reason.volumeUnverified"),
+            _ => None,
+        }
     }
 }
 

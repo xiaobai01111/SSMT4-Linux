@@ -2,19 +2,22 @@
 //! 启动握手可以登记尚无记录的来源；普通复查和实际关窗只能更新已有观测。
 //! 准备与完成是独立回执，页面存储事务不跨进程持有索引锁。
 use super::{
+    RECOVERY_ORIGIN,
     identity::{Endpoint, Live, Origin, Profile, store},
     observation,
     payload::{Records, bad_record, read_json, validate},
     projection::{Projection, View},
-    unavailable,
+    rebuild, unavailable,
 };
-use crate::server::metadata::{Snapshot, finish_batch, fixed::Store, groups, invalid, prepare_change, roots, scan, session};
-use serde::Deserialize;
+use crate::server::{
+    filesystem::UserDirs,
+    metadata::{Snapshot, finish_batch, fixed::Store, groups, invalid, prepare_change, scan, session},
+};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
     io::{self, Read, Write},
-    path::Path,
 };
 
 // 空的前后值表示真实未保存/删除，不是请求宿主替换成默认值。
@@ -43,14 +46,17 @@ pub(in crate::server::metadata) fn command(args: &[OsString], input: impl Read, 
     };
     let origin = Origin::new(address)?;
     let store = store()?;
-    let (data, _) = roots()?;
-    let profile = Profile::locate(&data)?;
+    let dirs = UserDirs::current()?;
+    let data = dirs.data_dir();
+    let root = dirs.open_data_dir()?;
+    let profile = Profile::active(&data, &root)?;
     // 在读取请求正文前拒绝过期会话，避免旧页面提交观测或写入。
     check_session(&store, id)?;
-    profile.check_binding(&data, &store)?;
+    profile.require_binding(&store)?;
     let live = Live { endpoint: Endpoint { origin: &origin, profile: &profile }, id };
-    let mut command = Command { data: &data, live, store };
+    let mut command = Command { live, store };
     let reply = command.dispatch(action, rest, input)?;
+    profile.verify_handoff()?;
     serde_json::to_writer(out, &reply).map_err(Into::into)
 }
 
@@ -64,7 +70,6 @@ fn check_session(store: &Store, id: &str) -> io::Result<()> {
 }
 
 struct Command<'a> {
-    data: &'a Path,
     live: Live<'a>,
     store: Store,
 }
@@ -72,8 +77,22 @@ struct Command<'a> {
 #[derive(Clone, Copy)]
 enum Phase {
     Start,
+    Sample,
     Check,
     Close,
+}
+
+// 这些值决定何时允许建立来源、更新读数或结算回执，未知阶段一律拒绝。
+impl Phase {
+    fn from_argument(phase: &str) -> io::Result<Self> {
+        match phase {
+            "start" => Ok(Self::Start),
+            "check" => Ok(Self::Check),
+            "sample" => Ok(Self::Sample),
+            "close" => Ok(Self::Close),
+            _ => Err(bad_record()),
+        }
+    }
 }
 
 enum Action {
@@ -86,9 +105,7 @@ impl Action {
     // 参数形状也是协议的一部分；检查阶段不能由任意字符串冒充。
     fn from_arguments(action: &str, args: &[&str]) -> io::Result<Self> {
         match (action, args) {
-            ("browser-observe", ["start"]) => Ok(Self::Observe(Phase::Start)),
-            ("browser-observe", ["check"]) => Ok(Self::Observe(Phase::Check)),
-            ("browser-observe", ["close"]) => Ok(Self::Observe(Phase::Close)),
+            ("browser-observe", [phase]) => Phase::from_argument(phase).map(Self::Observe),
             ("browser-prepare", []) => Ok(Self::RecordIntent),
             ("browser-finish", []) => Ok(Self::Finish),
             _ => Err(bad_record()),
@@ -99,27 +116,49 @@ impl Action {
 impl Command<'_> {
     fn dispatch(&mut self, action: &str, args: &[&str], input: impl Read) -> io::Result<Value> {
         match Action::from_arguments(action, args)? {
-            Action::Observe(phase) => self.observe(phase, read_json(input)?),
-            Action::RecordIntent => self.record_intent(read_json(input)?),
-            Action::Finish => self.finish(read_json(input)?),
+            Action::Observe(phase) => self.observe(phase, self.receive(input)?),
+            Action::RecordIntent => self.record_intent(self.receive(input)?),
+            Action::Finish => self.finish(self.receive(input)?),
         }
+    }
+
+    fn receive<T: DeserializeOwned>(&self, input: impl Read) -> io::Result<T> {
+        let request = read_json(input)?;
+        // 等待读数时，档案位置或会话都可能已经改变。
+        check_session(&self.store, self.live.id)?;
+        self.live.endpoint.profile.require_binding(&self.store)?;
+        self.live.endpoint.profile.verify_handoff()?;
+        Ok(request)
     }
 
     fn observe(&mut self, phase: Phase, records: Records) -> io::Result<Value> {
         let endpoint = self.live.endpoint;
         records.validate()?;
+        // 整份应用观测突然为空时保留旧读数和可信头，先退出当前档案再独占核对。
+        if rebuild::empty_records(&records) && rebuild::has_lost_values(&self.store.db, endpoint.profile, Some(endpoint.origin.address))? {
+            scan::save(&self.store.db, RECOVERY_ORIGIN, endpoint.origin.address)?;
+            if matches!(phase, Phase::Sample) {
+                return Ok(json!({"mode":"recovery", "profileNeedsRecovery":true}));
+            }
+            let report = scan::build(&self.store, scan::capture()?)?;
+            let mut reply = session::publish(&mut self.store, &report)?;
+            reply["profileNeedsRecovery"] = json!(true);
+            return Ok(reply);
+        }
         self.register(phase, &records)?;
-        // 库里的首次来源登记先于普通观测发布；失败不允许后续页面写得出回执。
-        endpoint.profile.bind(self.data, &self.store)?;
         let closed = matches!(phase, Phase::Close);
         observation::save(&mut self.store, observation::Current { live: self.live, closed, records })?;
-        self.report(closed)
+        // 可取消的检查只采样；不在检查取得发布许可前替换报告或结算可信头。
+        if matches!(phase, Phase::Sample) {
+            return Ok(json!({"mode":"normal"}));
+        }
+        self.report(phase)
     }
 
     // 新来源只在启动握手后建立基线，不能把复查或退出时的首次读数当作可信旧值。
     fn register(&mut self, phase: Phase, records: &Records) -> io::Result<()> {
         let endpoint = self.live.endpoint;
-        let mut catalog = observation::origins(&self.store)?;
+        let mut catalog = observation::origins(&self.store.db)?;
         if catalog.contains(endpoint.origin.address) {
             return Ok(());
         }
@@ -129,20 +168,32 @@ impl Command<'_> {
         let mut snapshot = Snapshot::default();
         let projection = Projection::new(endpoint.origin, Some(&self.store))?;
         projection.project(&mut snapshot, View { identity: &endpoint.profile.identity, records: records.clone() })?;
-        scan::seed(&mut self.store, &mut snapshot, true)?;
+        endpoint.profile.verify_handoff()?;
+        scan::seed(&mut self.store, &mut snapshot)?;
         catalog.insert(endpoint.origin.address.into());
-        observation::save_origins(&self.store, catalog)
+        observation::save_origins(&self.store.db, catalog)
     }
 
     // 先存本轮读数，再和其他业务域的快照比较；关闭不把变化补写成回执。
-    fn report(&mut self, closed: bool) -> io::Result<Value> {
-        let snapshot = scan::capture()?;
-        if !closed {
-            let origin = self.live.endpoint.origin;
-            groups::reconcile_where(&mut self.store, &snapshot, |kind, key| origin.owns(kind, key))?;
+    fn report(&mut self, phase: Phase) -> io::Result<Value> {
+        let mut snapshot = scan::capture()?;
+        let origin = self.live.endpoint.origin;
+        if !matches!(phase, Phase::Close) {
+            self.live.endpoint.profile.verify_handoff()?;
+            groups::reconcile_where(&mut self.store, &mut snapshot, |kind, key| origin.owns(kind, key))?;
         }
         let report = scan::build(&self.store, snapshot)?;
-        session::publish(&mut self.store, &report)
+        // 重启会换会话 ID；只交接确实阻断当前来源的差异，不把历史来源的未读当故障。
+        let here = |r: &scan::Row| origin.owns(&r.kind, &r.key) || (r.kind == "browser" && r.key == origin.digest);
+        let restricted = matches!(phase, Phase::Start) && report.rows.iter().any(|r| report.blocks(r) && here(r));
+        if restricted {
+            scan::save(&self.store.db, RECOVERY_ORIGIN, origin.address)?;
+        }
+        let mut reply = session::publish(&mut self.store, &report)?;
+        if restricted {
+            reply["profileNeedsRecovery"] = json!(true);
+        }
+        Ok(reply)
     }
 
     // 先登记规范化前后值，实际 Chromium 事务还未提交，可信头不能在这里推进。
@@ -163,6 +214,7 @@ impl Command<'_> {
             validate(&request.role, value)?;
         }
         self.require_writable(&request.role)?;
+        self.live.endpoint.profile.verify_handoff()?;
         finish_batch(request.change, &[(kind, &key, request.actual.as_ref())])?;
         // 可信头已结算后才更新缓存；缓存失败不能撤销已落地的页面事务。
         let edit = observation::RecordUpdate { live: self.live, role: &request.role, value: request.actual.as_ref() };
@@ -172,7 +224,8 @@ impl Command<'_> {
 
     // 会话有效不代表此角色可写，关窗标记和角色不可读状态还要单独检查。
     fn require_writable(&self, role: &str) -> io::Result<()> {
-        if !observation::can_write(&self.store.db, self.live, role)? {
+        let required = scan::state::<String>(&self.store.db, RECOVERY_ORIGIN)?;
+        if required.as_deref() == Some(self.live.endpoint.origin.address) || !observation::can_write(&self.store.db, self.live, role)? {
             return Err(unavailable());
         }
         Ok(())

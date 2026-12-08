@@ -45,6 +45,28 @@ pub(crate) fn child(parent: &File, name: &OsStr) -> io::Result<File> {
     local_child(parent, name)
 }
 
+/// 持久记录使用正常路径；实际打开受管路径时从本次核验的数据根解析。
+pub(crate) fn open_business_path(path: &Path) -> io::Result<File> {
+    if let Some(opened) = super::filesystem::storage_volume::with_data_path(path, open_relative_directory) {
+        return opened;
+    }
+    let dirs = UserDirs::current()?;
+    let data = dirs.data_dir();
+    let Ok(relative) = path.strip_prefix(&data) else {
+        return open_existing(path);
+    };
+    open_relative_directory(&dirs.open_data_dir()?, relative)
+}
+
+fn open_relative_directory(root: &File, relative: &Path) -> io::Result<File> {
+    if relative.as_os_str().is_empty() {
+        return root.try_clone();
+    }
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+    let policy = ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH;
+    Ok(File::from(openat2(root, relative, flags, Mode::empty(), policy)?))
+}
+
 // 每次从活动布局取主数据根，不从配置目录推断；用户可将两者设在不同磁盘。
 pub(crate) fn root() -> io::Result<PathBuf> {
     let dirs = UserDirs::current()?;
@@ -106,16 +128,16 @@ pub(crate) fn save<T: Serialize>(dir: &File, name: &OsStr, value: &T) -> io::Res
 // 只有叶文件不存在才是缓存未命中。
 // 解析失败必须上报，不能把损坏的记录当成新任务。
 pub(crate) fn read_json<T: DeserializeOwned>(dir: &Path, name: &str) -> io::Result<Option<T>> {
-    load(&open_existing(dir)?, OsStr::new(name))
+    load(&open_business_path(dir)?, OsStr::new(name))
 }
 
 pub(crate) fn write_json<T: Serialize>(dir: &Path, name: &str, value: &T) -> io::Result<()> {
-    save(&open_existing(dir)?, OsStr::new(name), value)
+    save(&open_business_path(dir)?, OsStr::new(name), value)
 }
 
 // 只解绑给定叶名而不遍历；调用方负责证明业务所有权，父目录在解绑和同步期间固定。
 pub(crate) fn remove_file(dir: &Path, name: &str) -> io::Result<()> {
-    remove_at(&open_existing(dir)?, name)
+    remove_at(&open_business_path(dir)?, name)
 }
 
 pub(crate) fn remove_at(parent: &File, name: &str) -> io::Result<()> {
@@ -129,7 +151,7 @@ pub(crate) fn remove_at(parent: &File, name: &str) -> io::Result<()> {
 const SEQUENCE: &str = "sequence.json";
 
 fn lock_allocator(root: &Path) -> io::Result<File> {
-    let parent = open_existing(root)?;
+    let parent = open_business_path(root)?;
     parent.lock()?;
     Ok(parent)
 }
@@ -139,11 +161,12 @@ pub(crate) fn allocate(root: &Path) -> io::Result<i64> {
     allocate_for_download(root, None)
 }
 
-pub(crate) fn allocate_for_download(root: &Path, database: Option<&Path>) -> io::Result<i64> {
+pub(crate) fn allocate_for_download(root: &Path, database: Option<&File>) -> io::Result<i64> {
     allocate_with(root, 0, || {
         // 只有编号高水位丢失才读取共享库；不创建配置或改变普通下载协议。
-        let db = database.map(task_record::open_at).transpose()?.flatten();
-        occupied_high_water(root, db.as_ref())
+        let db = database.map(task_record::open_in).transpose()?.flatten();
+        let conn = db.as_ref().map(|database| database.read_connection().map_err(io::Error::other)).transpose()?;
+        occupied_high_water(root, conn)
     })
 }
 
@@ -220,13 +243,13 @@ pub(crate) fn open_task(root: &Path, id: i64) -> io::Result<(PathBuf, File)> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "任务编号必须为正数"));
     }
     let name = id.to_string();
-    let directory = local_child(&open_existing(root)?, OsStr::new(&name))?;
+    let directory = local_child(&open_business_path(root)?, OsStr::new(&name))?;
     Ok((root.join(name), directory))
 }
 
 // 数字名称不是删除凭据；这里只枚举真实目录，读者再以对应状态文件验证归属。
 pub(crate) fn entries(root: &Path) -> io::Result<Vec<i64>> {
-    let parent = open_existing(root)?;
+    let parent = open_business_path(root)?;
     let mut ids = Vec::new();
     for entry in fs::read_dir(descriptor(&parent))? {
         let entry = entry?;
@@ -251,7 +274,8 @@ mod tests {
     fn recovers_reserved_snowflakes_when_high_water_file_is_lost() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let root = temp.path();
-        let database = crate::server::database::Database::open_at(&root.join("fixture.sqlite3")).map_err(io::Error::other)?;
+        let database =
+            crate::server::database::Database::open_at(&root.join(crate::server::config::DATABASE_FILE)).map_err(io::Error::other)?;
         let db = database.read_connection().map_err(io::Error::other)?;
         let parent = allocate_after(root, 0, db)?;
         let (path, dir) = open_task(root, parent)?;
@@ -265,7 +289,7 @@ mod tests {
         // 缓存父目录也清掉，仍由共享库保留没有创建过的成员编号。
         fs::remove_dir(path)?;
         remove_file(root, "sequence.json")?;
-        assert!(allocate_for_download(root, Some(&root.join("fixture.sqlite3")))? > range_end(first, count, true)?);
+        assert!(allocate_for_download(root, Some(&open_existing(root)?))? > range_end(first, count, true)?);
         Ok(())
     }
 

@@ -19,8 +19,8 @@ export type NotificationOptions = {
   action?: { label: string, run: () => unknown, disabled?: () => boolean }
   persistent?: boolean
   id?: string
-  // 带用户名、路径等插值的通知可给日志指定未插值的文案键。
-  logKey?: string
+  // 带插值的通知可指定日志文案键；false 表示宿主已在终态记录同一故障。
+  logKey?: string | false
   // 后台通知不随当前恰好打开的原生弹窗一起关闭。
   windowScope?: boolean
 }
@@ -70,10 +70,10 @@ function feedbackEntry(type: LoggedFeedback, { text, logKey }: { text: string; l
 function logFeedback(type: FeedbackType, body: NotificationBody, title = '') {
   // 普通 info/primary 同时承载等待或说明，不能当成成功；浏览器预览不需要后备提示。
   if (type === 'info' || type === 'primary' || typeof window === 'undefined' || !window.ssmt4Logging) return
-  const content = typeof body === 'string' ? { text: body } : body
-  if (diagnosticReference(content.text) || diagnosticReference(title)) return
+  const { text, logKey } = typeof body === 'string' ? { text: body } : body
+  if (logKey === false || diagnosticReference(text) || diagnosticReference(title)) return
   const log = createLogger(window.ssmt4Logging)
-  void log[type === 'success' ? 'info' : type]({ module: 'ui', ...feedbackEntry(type, content, title) })
+  void log[type === 'success' ? 'info' : type]({ module: 'ui', ...feedbackEntry(type, { text, logKey }, title) })
 }
 
 // 普通消息沿用标题栏偏移；原生弹窗内使用独立位置，避免按同文案跨层合并。

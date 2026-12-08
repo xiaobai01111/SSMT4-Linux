@@ -9,7 +9,7 @@ mod supervisor;
 mod tests;
 
 use super::{layout, manifest::Plan, verification::hex};
-use crate::server::task_cache;
+use crate::server::{filesystem::storage_volume, task_cache};
 pub(crate) use attempt::Observation;
 pub(super) use attempt::retire_attempt;
 use media::Evidence;
@@ -36,7 +36,8 @@ fn bad(s: &'static str) -> io::Error {
 
 fn directory(id: i64) -> io::Result<File> {
     // 使用存储布局下现存的任务目录，确认和观察共享同一份锁与尝试凭据。
-    Ok(task_cache::open_task(&task_cache::root()?, id)?.1)
+    let dirs = crate::server::filesystem::UserDirs::current()?;
+    Ok(task_cache::open_task(&dirs.data_dir().join("cache"), id)?.1)
 }
 
 // 确认页也要绑定冻结修订；不从资源服务器重新取得显示信息。
@@ -48,20 +49,19 @@ fn evidence(task: &File, sha: &str) -> io::Result<Evidence> {
     Ok(data)
 }
 
-pub(crate) fn prepare<'a>(job: Job<'a>, plan: &'a Plan, dirs: (&File, &File)) -> io::Result<()> {
-    prepare_at(&directory(job.0)?, (job.1, plan), dirs)
-}
-
-pub(super) fn prepare_at(task: &File, (sha, plan): (&str, &Plan), dirs: (&File, &File)) -> io::Result<()> {
-    let (data, _bound) = Evidence::capture(sha, plan, dirs)?;
-    // 下载完成先备好执行锁；此步骤可以恢复重放，还没有消耗向导授权。
-    attempt::create_lock(task)?;
+pub(super) fn prepare_at(task: &File, (sha, plan): (&str, &Plan), (dirs, roots): ((&File, &File), [[u8; 16]; 4])) -> io::Result<()> {
     // 恢复准备阶段只能补齐同一组 inode 的凭据，不为后来出现的同名目录续签。
-    match task_cache::load::<Evidence>(task, EVIDENCE.as_ref())? {
-        Some(prior) if prior == data => Ok(()),
-        Some(_) => Err(bad("先前确认的安装现场已改变")),
-        None => task_cache::save(task, EVIDENCE.as_ref(), &data),
+    if let Some(prior) = task_cache::load::<Evidence>(task, EVIDENCE.as_ref())? {
+        if prior.sha != sha {
+            return Err(bad("安装器凭据不属于当前冻结计划"));
+        }
+        prior.bind(dirs, plan)?;
+        return attempt::create_lock(task);
     }
+    // 已恢复的部署沿用部署根的历史身份；没有执行授权，只建立专用锁和确认回执。
+    let (data, _) = Evidence::capture((sha, plan), dirs, (roots.map(storage_volume::unpack), None))?;
+    attempt::create_lock(task)?;
+    task_cache::save(task, EVIDENCE.as_ref(), &data)
 }
 
 // 解包完成并成功登记后，只认领已逐件认证的 setup，旁边的未知文件不继承这个凭据。

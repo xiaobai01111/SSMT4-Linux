@@ -1,18 +1,16 @@
 import { BrowserSaveUnprotected, writeDraftStorage } from '@/features/storage/browser'
-import { handledFailure } from '@/diagnostics/operations'
+import { configPublicationNotice, configReadOnlyNotice, handledFailure } from '@/diagnostics/operations'
 import { useModPreferences } from '@/composables/mods/useModPreferences'
 import { useRemoteMods } from '@/composables/mods/useRemoteMods'
 import type { GameResource } from '@/desktop/bridge'
 import { showNotification } from '@/features/feedback/notifications'
-import { profileDefaults, profileKey, readDesktopProfile, readProfile, type GameProfile } from '@/features/games/profile'
+import { gameErrorKey } from '@/features/games/error'
+import type { MigotoMode } from '@/features/games/launch'
+import { patchMigotoLaunch, sameMigotoInputs } from '@/features/games/migoto'
+import { parseProfile, profileDefaults, profileKey, readDesktopProfile, readDesktopProfileRecord, readProfile, type GameProfile } from '@/features/games/profile'
 import type { MigotoBridge, MigotoSnapshot } from '@/features/mods/migoto'
-import {
-  formatGameDataSubdir,
-  isGameMigotoEnabled,
-  type GameModSummary,
-  type LocalModEntry,
-} from '@/features/mods/model'
-import type { ComputedRef, Ref } from 'vue'
+import type { LocalModEntry } from '@/features/mods/model'
+import { useWorkspaceDerived } from '@/features/mods/workspace'
 
 /**
  * 单款游戏配置读取结果：保留可选配置与诊断消息，
@@ -55,7 +53,7 @@ async function readGameProfileSafe(game: GameResource): Promise<ProfileReadResul
  * 从桌面桥或浏览器存储写入单款游戏配置。
  * 序列化、配额超限或宿主校验失败均上抛统一 Error。
  */
-async function writeGameProfile(gameId: string, profile: GameProfile): Promise<void> {
+async function writeGameProfile(gameId: string, profile: Record<string, unknown>) {
   const bridge = import.meta.client ? window.ssmt4Desktop?.gameProfiles : undefined
   try {
     const payload = JSON.stringify(profile)
@@ -64,24 +62,14 @@ async function writeGameProfile(gameId: string, profile: GameProfile): Promise<v
       return
     }
     const reply = await bridge.save(gameId, payload)
-    if ('error' in reply) throw new Error(reply.error, { cause: reply })
+    if ('error' in reply) {
+      const published = configPublicationNotice(reply)
+      if (published) return handledFailure('profile_save', reply, { notice: published, gameId })
+      throw new Error(reply.error, { cause: reply })
+    }
   } catch (cause) {
     throw cause instanceof Error ? cause : new Error(String(cause), { cause })
   }
-}
-
-/**
- * 决定工作区默认选中的游戏。
- * 优先沿用首页当前工作区，其次选择首个已登记 3DMigoto 导入器的游戏。
- */
-function pickDefaultGameId(
-  games: readonly GameResource[],
-  pinnedCurrentId: string | undefined,
-  importerGameIds: ReadonlySet<string>,
-): string {
-  if (pinnedCurrentId && games.some(game => game.id === pinnedCurrentId)) return pinnedCurrentId
-  const supported = games.find(game => importerGameIds.has(game.id))
-  return supported?.id ?? games[0]?.id ?? ''
 }
 
 /**
@@ -97,117 +85,10 @@ function collectProfileResults(results: readonly ProfileReadResult[]) {
   return { record, firstError }
 }
 
-/**
- * 构建单款游戏在 Mod 工作区中的展示与启用状态摘要。
- * 非 Proton 运行模式视为未启用 3DMigoto 加载。
- */
-function buildGameSummary(
-  game: GameResource,
-  context: {
-    displayName: string
-    importer?: MigotoSnapshot['importers'][number]
-    profile?: GameProfile
-  },
-): GameModSummary {
-  const { displayName, importer, profile } = context
-  const runtimeMode = profile?.runtime.mode === 'native' ? 'native' : 'proton'
-  return {
-    game,
-    displayName,
-    importer,
-    migotoEnabled: isGameMigotoEnabled(profile),
-    runtimeMode,
-    profileLoaded: profile !== undefined,
-  }
-}
-
 /** 拉取桌面端最新的 3DMigoto 快照，非桌面环境下直接返回空值。 */
 async function fetchMigotoSnapshot(bridge: MigotoBridge | undefined): Promise<MigotoSnapshot | undefined> {
   if (!bridge) return undefined
   return unwrapMigotoReply(await bridge.read())
-}
-
-/** 从当前游戏和 3DMigoto 快照推导工作区统计指标与受管目录路径。 */
-function computeWorkspaceStats(context: {
-  games: readonly GameResource[]
-  gameEntries: readonly GameModSummary[]
-  migotoSnapshot: MigotoSnapshot | undefined
-  selectedEntry: GameModSummary | undefined
-  localMods: readonly LocalModEntry[]
-}) {
-  const { games, gameEntries, migotoSnapshot, selectedEntry, localMods } = context
-  const dataDir = migotoSnapshot?.dataDir ?? ''
-  const taskId = selectedEntry?.importer?.taskId
-  return {
-    totalGamesCount: games.length,
-    migotoEnabledGamesCount: gameEntries.filter(entry => entry.migotoEnabled).length,
-    supportedImportersCount: migotoSnapshot?.importers.length ?? 0,
-    loadedModsCount: localMods.filter(entry => entry.enabled).length,
-    disabledModsCount: localMods.filter(entry => !entry.enabled).length,
-    disabledModsDirectory: formatGameDataSubdir(dataDir, taskId, '.Mod'),
-    modsDirectory: formatGameDataSubdir(dataDir, taskId, 'Mod'),
-    shaderFixesDirectory: formatGameDataSubdir(dataDir, taskId, 'ShaderFixes'),
-  }
-}
-
-/** 集中派生当前选中游戏、统计卡片计数及受管目录路径，缩短主组合式函数长度。 */
-function useWorkspaceDerived(context: {
-  games: Ref<GameResource[]>
-  current: ComputedRef<GameResource | undefined>
-  requestedGameId: () => string
-  manualGameId: Ref<string>
-  migotoSnapshot: Ref<MigotoSnapshot | undefined>
-  profiles: Ref<Record<string, GameProfile>>
-  localModsByTask: Ref<Record<string, LocalModEntry[]>>
-  resolveDisplayName: (game: GameResource) => string
-}) {
-  const { games, current, requestedGameId, manualGameId, migotoSnapshot, profiles, localModsByTask, resolveDisplayName } = context
-  // 选定游戏顺序：URL 显式指定 > 页面下拉手动选择 > 首页工作区或首个支持导入器的游戏。
-  const selectedGameId = computed(() => {
-    const requested = requestedGameId()
-    if (requested && games.value.some(game => game.id === requested)) return requested
-    if (manualGameId.value && games.value.some(game => game.id === manualGameId.value)) return manualGameId.value
-    const importerGames = new Set(migotoSnapshot.value?.importers.map(entry => entry.gameId) ?? [])
-    return pickDefaultGameId(games.value, current.value?.id, importerGames)
-  })
-  const importerByGame = computed<Record<string, MigotoSnapshot['importers'][number]>>(() =>
-    Object.fromEntries((migotoSnapshot.value?.importers ?? []).map(entry => [entry.gameId, entry])),
-  )
-  const gameEntries = computed<GameModSummary[]>(() => games.value.map(game =>
-    buildGameSummary(game, {
-      displayName: resolveDisplayName(game),
-      importer: importerByGame.value[game.id],
-      profile: profiles.value[game.id],
-    }),
-  ))
-  const selectedEntry = computed(() => gameEntries.value.find(entry => entry.game.id === selectedGameId.value))
-  const selectedProfile = computed(() => profiles.value[selectedGameId.value])
-  const selectedImporter = computed(() => selectedEntry.value?.importer)
-  // 任务号唯一对应一次安装，重装后不能用上一次扫描的条目发起卸载。
-  const currentLocalMods = computed(() => localModsByTask.value[selectedImporter.value?.taskId ?? ''] ?? [])
-  const stats = computed(() => computeWorkspaceStats({
-    games: games.value,
-    gameEntries: gameEntries.value,
-    migotoSnapshot: migotoSnapshot.value,
-    selectedEntry: selectedEntry.value,
-    localMods: currentLocalMods.value,
-  }))
-  return {
-    selectedGameId,
-    gameEntries,
-    selectedEntry,
-    selectedProfile,
-    selectedImporter,
-    currentLocalMods,
-    totalGamesCount: computed(() => stats.value.totalGamesCount),
-    migotoEnabledGamesCount: computed(() => stats.value.migotoEnabledGamesCount),
-    supportedImportersCount: computed(() => stats.value.supportedImportersCount),
-    loadedModsCount: computed(() => stats.value.loadedModsCount),
-    disabledModsCount: computed(() => stats.value.disabledModsCount),
-    modsDirectory: computed(() => stats.value.modsDirectory),
-    disabledModsDirectory: computed(() => stats.value.disabledModsDirectory),
-    shaderFixesDirectory: computed(() => stats.value.shaderFixesDirectory),
-  }
 }
 
 /** 集中维护 Mod 管理页所需的游戏列表、3DMigoto 状态、页面偏好与本地 Mod 统计。 */
@@ -223,6 +104,20 @@ export function useModWorkspace(requestedGameId: () => string) {
   const localModsByTask = ref<Record<string, LocalModEntry[]>>({})
   const manualGameId = ref('')
   const togglingGameMigoto = ref(false)
+  const cleanupWarning = shallowRef<{ text: string, partial: boolean }>()
+  const cleanupReadFailed = ref(false)
+  useFeedbackNotice(() => {
+    const issue = cleanupWarning.value
+    if (!issue) return
+    const stale = cleanupReadFailed.value
+    return {
+      type: 'warning', title: t('mods.settings.title'), persistent: true,
+      text: stale ? `${t(issue.text)} ${t('migoto.cleanup.statusUnavailable')}` : t(issue.text),
+      action: stale ? {
+        label: t('migoto.cleanup.refresh'), run: loadWorkspaceDetails, disabled: () => migotoLoading.value,
+      } : undefined,
+    }
+  })
 
   // 递增修订号防止慢响应覆盖用户后续切换或手动刷新得到的最新快照。
   let loadRevision = 0
@@ -247,9 +142,26 @@ export function useModWorkspace(requestedGameId: () => string) {
   )
   const busy = computed(() => gamesBusy.value || migotoLoading.value || togglingGameMigoto.value)
 
+  function markCleanupRead(cleanup: typeof cleanupWarning.value, failed: boolean) {
+    if (cleanup && cleanup === cleanupWarning.value) cleanupReadFailed.value = failed
+  }
+
+  function applyProfileResults(results: readonly ProfileReadResult[], cleanup: typeof cleanupWarning.value) {
+    const { record, firstError } = collectProfileResults(results)
+    // 读失败时保留上次已确认的开关，不把未能确认当成已经关闭。
+    markCleanupRead(cleanup, !!firstError)
+    profiles.value = cleanup && firstError ? { ...profiles.value, ...record } : record
+    if (firstError) showNotification('error', t('mods.title'), t(firstError))
+  }
+
+  function reportWorkspaceReadFailure(cause: unknown) {
+    showNotification('error', t('mods.title'), t(handledFailure('migoto_read', cause, 'migoto.readFailed')))
+  }
+
   /** 重新拉取 3DMigoto 状态与全部已登记游戏的启动配置。 */
   async function loadWorkspaceDetails() {
     const revision = ++loadRevision
+    const cleanup = cleanupWarning.value?.partial ? cleanupWarning.value : undefined
     migotoLoading.value = true
     try {
       const [snapshot, loadedProfiles] = await Promise.all([
@@ -258,14 +170,12 @@ export function useModWorkspace(requestedGameId: () => string) {
       ])
       if (revision !== loadRevision) return
       migotoSnapshot.value = snapshot
-      const collected = collectProfileResults(loadedProfiles)
-      profiles.value = collected.record
-      if (collected.firstError) showNotification('error', t('mods.title'), t(collected.firstError))
+      applyProfileResults(loadedProfiles, cleanup)
     } catch (cause) {
       // 慢响应的失败不能覆盖较新的工作区刷新。
-      if (revision === loadRevision) {
-        showNotification('error', t('mods.title'), t(handledFailure('migoto_read', cause, 'migoto.readFailed')))
-      }
+      if (revision !== loadRevision) return
+      markCleanupRead(cleanup, true)
+      reportWorkspaceReadFailure(cause)
     } finally {
       if (revision === loadRevision) migotoLoading.value = false
     }
@@ -278,7 +188,7 @@ export function useModWorkspace(requestedGameId: () => string) {
       await Promise.all([loadWorkspaceDetails(), refreshInstallStatus()])
       await local.refreshLocalMods()
     } catch (cause) {
-      showNotification('error', t('mods.title'), t(handledFailure('migoto_read', cause, 'migoto.readFailed')))
+      reportWorkspaceReadFailure(cause)
     }
   }
 
@@ -287,29 +197,66 @@ export function useModWorkspace(requestedGameId: () => string) {
     manualGameId.value = gameId
   }
 
+  // 部分清理才需要补读实际部署；未开始清理时保留先前状态。
+  function reportToggleFailure(cause: unknown, gameId: string) {
+    const key = gameErrorKey(cause)
+    if (key === 'migoto.cleanup.kept' || key === 'migoto.cleanup.partial') {
+      const partial = key === 'migoto.cleanup.partial'
+      cleanupWarning.value = { text: handledFailure('profile_save', cause, { notice: key, gameId }), partial }
+      return partial
+    }
+    const message = handledFailure('profile_save', cause, { notice: configReadOnlyNotice(cause) ?? 'game.profile.desktopSaveFailed', gameId })
+    showNotification('error', t('mods.settings.title'), t(message))
+    return false
+  }
+
+  function publishProfile(gameId: string, profile: GameProfile, warning?: string) {
+    profiles.value = { ...profiles.value, [gameId]: profile }
+    if (warning) showNotification('warning', t('mods.settings.title'), t(warning))
+  }
+
+  function reconcileToggleProfile(gameId: string, record: Record<string, unknown> | null, context: {
+    base: GameProfile, defaults: GameProfile, pending: GameProfile,
+    patch: { migotoEnabled: boolean, migotoMode?: MigotoMode },
+  }) {
+    const { base, defaults, pending, patch } = context
+    if (!record) return pending
+    const latest = parseProfile(JSON.stringify(record), defaults)
+    if (!patch.migotoEnabled || sameMigotoInputs(base, latest))
+      return { ...latest, launch: { ...latest.launch, ...patch } }
+    publishProfile(gameId, latest, 'migoto.check.profileChanged')
+  }
+
   /** 切换当前选中游戏的 3DMigoto 启动开关并同步刷新部署状态。 */
-  async function toggleSelectedGameMigoto(enabled: boolean): Promise<boolean> {
+  async function toggleSelectedGameMigoto(enabled: boolean, mode?: MigotoMode): Promise<boolean> {
     const entry = derived.selectedEntry.value
-    if (!entry || togglingGameMigoto.value) return false
-    // 固定提交的游戏和草稿，等待写盘时切换选中项不能改变本笔保存结果。
-    const base = derived.selectedProfile.value ?? profileDefaults(entry.game.id, entry.game.name)
-    const updated: GameProfile = { ...base, launch: { ...base.launch, migotoEnabled: enabled } }
+    const base = derived.selectedProfile.value
+    if (!entry || !base || togglingGameMigoto.value) return false
+    const gameId = entry.game.id
+    const defaults = profileDefaults(gameId, entry.game.name)
+    const patch = mode ? { migotoEnabled: enabled, migotoMode: mode } : { migotoEnabled: enabled }
+    let updated: GameProfile = { ...base, launch: { ...base.launch, ...patch } }
     togglingGameMigoto.value = true
+    cleanupWarning.value = undefined
+    cleanupReadFailed.value = false
     try {
-      await writeGameProfile(entry.game.id, updated)
-      profiles.value = { ...profiles.value, [entry.game.id]: updated }
+      // 保存前读取最新原始档案，避免快捷操作覆盖其他字段或使用过期的检测结果。
+      const record = await readDesktopProfileRecord(gameId)
+      const latest = reconcileToggleProfile(gameId, record, { base, defaults, pending: updated, patch })
+      if (!latest) return false
+      updated = latest
+      const warning = await writeGameProfile(gameId, patchMigotoLaunch(record ?? base, patch))
+      publishProfile(gameId, updated, warning)
       // 禁用单游戏开关会触发后端清理部署目录，需要同步刷新快照。
       const refreshed = await fetchMigotoSnapshot(bridge)
-      if (refreshed) migotoSnapshot.value = refreshed
+      migotoSnapshot.value = refreshed ?? migotoSnapshot.value
       return true
     } catch (cause) {
       if (cause instanceof BrowserSaveUnprotected) {
-        profiles.value = { ...profiles.value, [entry.game.id]: updated }
-        showNotification('warning', t('mods.settings.title'), t('dataRecovery.browserSaveUnprotected'))
+        publishProfile(gameId, updated, 'dataRecovery.browserSaveUnprotected')
         return true
       }
-      const message = handledFailure('profile_save', cause, { notice: 'game.profile.desktopSaveFailed', gameId: entry.game.id })
-      showNotification('error', t('mods.settings.title'), t(message))
+      if (reportToggleFailure(cause, gameId)) await loadWorkspaceDetails()
       return false
     } finally {
       togglingGameMigoto.value = false

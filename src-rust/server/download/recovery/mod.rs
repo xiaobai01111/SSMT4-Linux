@@ -13,9 +13,10 @@ mod version_jobs;
 
 use super::storage::{Identity, Stage, Target, identity};
 use super::{DownloadSpec, MemberPlan, Phase, TaskId};
-use crate::server::{game_install::task_record, task_cache as cache};
+use crate::server::{filesystem::storage_volume, game_install::task_record, task_cache as cache};
 use metadata::{Record, StoredStage};
 use std::{
+    fs::File,
     io,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -93,7 +94,7 @@ pub(crate) fn cache_transfer_shard(id: i64) -> usize {
 struct Journal {
     root: PathBuf,
     // 生产使用活动配置；脱离用户布局的独立测试队列可没有共享库。
-    game_database: Option<PathBuf>,
+    game_database: Option<File>,
     // 服务已持有跨进程独占租约。
     // 登记串行判重，分片锁避免无关任务互等磁盘同步。
     reservations: Mutex<()>,
@@ -107,6 +108,15 @@ fn lock(mutex: &Mutex<()>) -> io::Result<MutexGuard<'_, ()>> {
 
 fn checked_record(dir: &Path, key: Generation) -> io::Result<Record> {
     Record::load_committed(dir, key.task)?.filter(|r| r.key == key).ok_or_else(|| invalid("下载任务缺失或回执属于陈旧代"))
+}
+
+impl Record {
+    fn stage_matches(&self, file: &std::fs::File) -> io::Result<bool> {
+        match &self.stage {
+            Some(stage) => storage_volume::matches(file, stage.data),
+            None => Ok(false),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -134,7 +144,7 @@ impl TransferJournal {
         Self::with_database(root, None)
     }
 
-    pub(super) fn with_database(root: PathBuf, game_database: Option<PathBuf>) -> Self {
+    pub(super) fn with_database(root: PathBuf, game_database: Option<File>) -> Self {
         Self {
             journal: Arc::new(Journal {
                 root,
@@ -234,7 +244,7 @@ impl TransferJournal {
             None if target.path().starts_with(root) => {
                 return Err(invalid("普通下载不能写入任务缓存"));
             }
-            None => (TaskId(cache::allocate_for_download(root, self.journal.game_database.as_deref())?), None),
+            None => (TaskId(cache::allocate_for_download(root, self.journal.game_database.as_ref())?), None),
         };
         self.commit_reservation(task, (target, spec), (owner, None))
     }
@@ -288,14 +298,15 @@ impl TransferJournal {
         if let Some(owner) = &record.game {
             index.slots.insert(task, (owner.slot, owner.kind()));
         }
-        index.hold(&record)?;
+        index.hold(&record, record.location.clone())?;
         Ok(task)
     }
 
     /// 在同一个原子记录里切换暂存身份和代号；
     /// 旧代回执不会作用于新文件。
     pub(super) fn register_stage(&self, previous: Generation, stage: &Stage) -> io::Result<Generation> {
-        let saved = StoredStage { name: stage.name().to_owned(), directory: stage.directory_identity()?, data: identity(stage.file())? };
+        let saved =
+            StoredStage { name: stage.name().to_owned(), directory: stage.directory_identity()?, data: stage.registered_data_identity() };
         let dir = self.dir(previous.task)?;
         let (key, cleanup) = self.update(previous, |record| {
             record.writable()?;

@@ -1,6 +1,6 @@
 //! 使用真实文件锁和 ZIP 提交检验文件名额、成组归档和容量淘汰。
 
-use super::{Session, bundle, maintenance, read_in};
+use super::{Session, bundle, maintenance, read_in, tests::history_record};
 use crate::logging::storage_policy::StoragePolicy;
 use std::{
     fs::{self, File, FileTimes, OpenOptions},
@@ -31,7 +31,7 @@ fn add_closed_logs(root: &Path, start: usize, end: usize) -> io::Result<Vec<Stri
         let name = format!("2026-11-27-[00000000-0000-4000-8000-{n:012x}].log");
         let mut file = OpenOptions::new().write(true).create_new(true).mode(0o600).open(root.join(&name))?;
         // 写入真实正文，归档可读性断言不能误测成空文件。
-        io::Write::write_all(&mut file, format!("日志内容 {n}\n").as_bytes())?;
+        io::Write::write_all(&mut file, format!("{}\n", history_record(&format!("日志内容 {n}"))).as_bytes())?;
         // 人工固定 mtime，既检验顺序也不依赖文件系统的时间精度。
         file.set_times(FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(n as u64 + 1)))?;
         names.push(name);
@@ -56,7 +56,7 @@ fn pending_group_waits_for_active_tenth_log() -> io::Result<()> {
     active.finish()?;
     let dir = File::open(root)?;
     assert_eq!(archives(root)?.len(), 1);
-    assert_eq!(read_in(&dir, &names[0])?, ["日志内容 0"]);
+    assert_eq!(read_in(&dir, &names[0])?, [history_record("日志内容 0")]);
     assert!(!root.join(&names[0]).exists());
     Ok(())
 }
@@ -78,7 +78,7 @@ fn sixth_bundle_replaces_oldest_then_byte_budget_reclaims_another() -> io::Resul
     assert_eq!(archives(root)?.len(), 5);
     assert!(!oldest.exists());
     assert!(read_in(&dir, &first[0]).is_err());
-    assert_eq!(read_in(&dir, &next[0])?, ["日志内容 10"]);
+    assert_eq!(read_in(&dir, &next[0])?, [history_record("日志内容 10")]);
 
     // 只留足其余四包的空间，验证在未超包数时也会淘汰最旧包。
     let mut sizes = Vec::new();

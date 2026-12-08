@@ -52,7 +52,7 @@ export function remoteHost() {
     details: vi.fn<RemoteModBridge['details']>().mockResolvedValue(fileDetails),
     nexusToken: vi.fn<RemoteModBridge['nexusToken']>().mockImplementation(async (_game, token) => token !== null),
   }
-  return { ...workspace, remoteMods, active, history, downloads: { ...workspace.downloads, ...bridge, enqueueRemoteMod } }
+  return { ...workspace, databaseReady: true, remoteMods, active, history, downloads: { ...workspace.downloads, ...bridge, enqueueRemoteMod } }
 }
 
 // 挂载根组件才能启动窗级下载轮询，并让它独立于 Mod 路由存活。

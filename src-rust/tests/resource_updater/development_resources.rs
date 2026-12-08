@@ -1,6 +1,6 @@
 //! 工作树与用户资源故意使用不同版本；断网即可区分检测来源和业务读者。
 use super::{App, PROTON, fixture_bytes, game_resources, receipt, save, success};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::{fs, io, path::Path, process::Command};
 use tempfile::{TempDir, tempdir, tempdir_in};
 
@@ -78,17 +78,27 @@ fn worktree_checks_and_game_readers_leave_both_resource_trees_untouched() -> io:
 
 #[test]
 fn worktree_version_is_local_and_missing_files_do_not_fall_back() -> io::Result<()> {
-    let (_project, app) = worktree()?;
+    let (project, app) = worktree()?;
     app.status()?;
+    let dev_db = project.path().join(".SSMT4-Linux/config/ssmt4.sqlite3");
+    assert!(!dev_db.try_exists()?);
+    let version_file = project.path().join(".version");
+    save(&version_file, r#"{"version":"7.1.0","added":["新增条目"],"fixed":[],"removed":[]}"#)?;
     let file = "SSMT4-Linux/sources.toml";
     let working = app.repo.path().join(file);
-    for (path, version) in [(&working, "7.1.0"), (&app.active(file), "2.0.0")] {
+    for (path, version) in [(&working, "9.0.0"), (&app.active(file), "2.0.0")] {
         fs::create_dir_all(path.parent().unwrap())?;
         save(path, format!("version = '{version}'\nsources = []\n"))?;
     }
-    let dev = receipt(helper(&app).args(["ui-version", "check"]).output())?;
-    assert_eq!(dev["sources"][0]["release"]["tag"], "7.1.0");
-    assert_eq!(dev["configuration"], json!(working));
+    let check = || receipt(helper(&app).args(["ui-version", "check"]).output());
+    let dev = check()?;
+    assert_eq!(dev["local"], env!("SSMT4_VERSION"));
+    assert_eq!(dev["build"], ssmt4_linux::BUILD_ID);
+    assert_eq!(dev["sources"][0]["release"], json!({"tag":"7.1.0","status":"update"}));
+    assert_eq!(dev["configuration"], json!(version_file));
+    assert_eq!(receipt(helper(&app).args(["ui-version", "edit"]).output())?, json!(version_file));
+    // 工作树软件版本检查无需读取发布源，也不初始化开发业务库。
+    assert!(!dev_db.try_exists()?);
     // 只有资源变量、没有宿主的开发端口时，普通助手不能被切换到工作树。
     let prod = receipt(
         app.command()
@@ -98,11 +108,19 @@ fn worktree_version_is_local_and_missing_files_do_not_fall_back() -> io::Result<
             .output(),
     )?;
     assert_eq!(prod["configuration"], json!(app.active(file)));
+    assert_eq!(prod["build"], dev["build"]);
     assert_eq!(prod["sources"], json!([]));
-    // 即使生产资源仍然完好，开发源被移走也必须报告缺失路径，不可用生产数据冒充成功。
     fs::remove_file(&working)?;
+    assert_eq!(check()?, dev);
+    save(&version_file, r#"{"version":"0.0.0-alpha","added":["新增条目"],"fixed":[],"removed":[]}"#)?;
+    assert_eq!(check()?["sources"][0]["release"], json!({"tag":"0.0.0-alpha","status":"local_newer"}));
+    // 即使生产配置仍然完好，项目版本文件缺失或损坏也不能回退。
+    save(&version_file, r#"{"version":"v7.1.0"}"#)?;
+    let invalid = helper(&app).args(["ui-version", "check"]).output()?;
+    assert!(!invalid.status.success() && String::from_utf8_lossy(&invalid.stderr).contains(version_file.to_str().unwrap()));
+    fs::remove_file(&version_file)?;
     let failure = helper(&app).args(["ui-version", "check"]).output()?;
-    assert!(!failure.status.success() && String::from_utf8_lossy(&failure.stderr).contains(working.to_str().unwrap()));
+    assert!(!failure.status.success() && String::from_utf8_lossy(&failure.stderr).contains(version_file.to_str().unwrap()));
     let missing = app.repo.path().join("absent");
     let failure = helper(&app).env(ssmt4_linux::RESOURCE_ENV, &missing).args(["resource-update", "check"]).output()?;
     assert!(!failure.status.success() && String::from_utf8_lossy(&failure.stderr).contains(missing.to_str().unwrap()));
@@ -230,25 +248,24 @@ fn development_bootstrap_and_layout_changes_reject_production_overlap() -> io::R
     receipt(dev(&bootstrap))?;
     overlap(dev(&["ui-storage", "set", "config", config.to_str().unwrap()])?);
     let index = dev_root.join("locations/locations.json");
-    let pending = serde_json::to_vec(&json!({
-        "active": {}, "pending": {"id": "test-overlap", "next": {"config": &config}, "parents": []},
-        "error": null,
-    }))?;
-    let written = fs::write(&index, pending);
-    written?;
+    let baseline = fs::read(&index)?;
+    // 先保存合法待办，再只改目标路径，保留索引中的认证信息。
+    let destination = project.path().join("custom-development-config");
+    fs::create_dir(&destination)?;
+    receipt(dev(&["ui-storage", "set", "config", destination.to_str().unwrap()]))?;
+    let mut pending: Value = serde_json::from_reader(fs::File::open(&index)?)?;
+    pending["pending"]["next"]["config"] = json!(&config);
+    save(&index, serde_json::to_vec(&pending)?)?;
     // 模拟离线编辑绕过界面后，启动仍须独立验证待生效布局。
     let boot = receipt(dev(&bootstrap))?;
     assert_eq!(boot["active"]["config"], json!(dev_root.join("config")));
     assert!(boot["error"].as_str().unwrap().contains("重叠"));
-    let edited = serde_json::to_vec(&json!({
-        "active": {"config": &config}, "pending": null, "error": null,
-    }))?;
-    let written = fs::write(&index, edited);
-    written?;
+    let mut active: Value = serde_json::from_slice(&baseline)?;
+    active["active"]["config"] = json!(&config);
+    save(&index, serde_json::to_vec(&active)?)?;
     overlap(dev(&bootstrap)?);
     // 恢复合法的默认布局，下一次启动失败才可归因于文件身份而非索引格式。
-    let restored = fs::write(index, br#"{"active":{}}"#);
-    restored?;
+    save(&index, baseline)?;
     let dev_database = dev_root.join("config/ssmt4.sqlite3");
     fs::remove_file(&dev_database)?;
     // 两个目录虽不同但主文件是同一 inode，须在打开 SQLite 前拒绝。

@@ -2,29 +2,28 @@
 //! 快照状态和角色摘要在同一事务中发布；其他读取者不能看到半份观测。
 //! 关闭状态禁止后续单角色变更，但保留给关闭扫描读取。
 use super::{
-    identity::{Endpoint, Live},
+    identity::{Endpoint, Live, Origin},
     payload::{Records, blocked},
     unavailable,
 };
-use crate::server::metadata::{fixed::Store, objects, scan, sql};
+use crate::server::metadata::{fixed::Store, objects, scan, sql, witness::ObjectDirectory};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::File,
     io,
 };
 
 // 来源目录与观测索引分开：已登记但无法读取的来源仍需报告。
 const ORIGINS: &str = "browserOrigins";
 
-pub(super) fn origins(store: &Store) -> io::Result<BTreeSet<String>> {
-    scan::state(&store.db, ORIGINS).map(Option::unwrap_or_default)
+pub(super) fn origins(db: &Connection) -> io::Result<BTreeSet<String>> {
+    scan::state(db, ORIGINS).map(Option::unwrap_or_default)
 }
 
-pub(super) fn save_origins(store: &Store, origins: BTreeSet<String>) -> io::Result<()> {
-    scan::save(&store.db, ORIGINS, origins)
+pub(super) fn save_origins(db: &Connection, origins: BTreeSet<String>) -> io::Result<()> {
+    scan::save(db, ORIGINS, origins)
 }
 
 // 使用既有序列化字段，恢复库升级时不能把未识别的状态解释为有效观测。
@@ -38,8 +37,24 @@ struct Observation {
     credentials: BTreeSet<String>,
 }
 
-fn observation_key(endpoint: Endpoint<'_>) -> String {
-    format!("browser-observation-{}", endpoint.origin.digest)
+fn observation_key(origin: &Origin<'_>) -> String {
+    format!("browser-observation-{}", origin.digest)
+}
+
+// 只展示未归档凭据的存在，不使用历史观测授权重放任何值。
+pub(super) fn credential_warning(db: &Connection, origin: &Origin<'_>, profile: &str) -> io::Result<Option<(&'static str, bool)>> {
+    let raw = db
+        .query_row("SELECT value FROM state WHERE name=?", [observation_key(origin)], |r| r.get::<_, String>(0))
+        .optional()
+        .map_err(sql)?;
+    let Some(raw) = raw else { return Ok(None) };
+    Ok(match serde_json::from_str::<Observation>(&raw) {
+        Ok(seen) if seen.profile == profile && seen.credentials.contains("bookmarks") => {
+            Some(("原档案中的书签凭据未归档，需重新配置", true))
+        }
+        Ok(_) => None,
+        Err(_) => Some(("上次观测的凭据状态无法核对", false)),
+    })
 }
 
 /// 读事务与对象共享锁一起固定摘要和对象的代次，不能在回收后再打开原摘要。
@@ -54,13 +69,14 @@ pub(super) fn load(store: &Store, endpoint: Endpoint<'_>, closing: Option<&str>)
 fn read_locked(store: &Store, endpoint: Endpoint<'_>, closing: Option<&str>) -> io::Result<Option<Records>> {
     let tx = store.db.unchecked_transaction().map_err(sql)?;
     let id = scan::state::<String>(&tx, "sessionId")?;
-    let observation = scan::state::<Observation>(&tx, &observation_key(endpoint))?;
+    let observation = scan::state::<Observation>(&tx, &observation_key(endpoint.origin))?;
     let Some(observation) = observation.filter(|seen| seen.matches(endpoint, id.as_deref(), closing)) else {
         return Ok(None);
     };
     let query = ObservationRows { db: &tx, objects: &store.objects, origin: endpoint.origin.address };
     let records = Records { records: query.read_values()?, unreadable: observation.unreadable, credentials: observation.credentials };
     records.validate()?;
+    endpoint.profile.verify_handoff()?;
     Ok(Some(records))
 }
 
@@ -74,24 +90,25 @@ impl Observation {
 
 /// 可写性是观测的属性，不等价于档案路径存在或角色名合法。
 pub(super) fn can_write(db: &Connection, live: Live<'_>, role: &str) -> io::Result<bool> {
-    let observation = scan::state::<Observation>(db, &observation_key(live.endpoint))?;
+    let observation = scan::state::<Observation>(db, &observation_key(live.endpoint.origin))?;
     Ok(observation.is_some_and(|obs| obs.matches(live.endpoint, Some(live.id), None) && !obs.closed && !blocked(&obs.unreadable, role)))
 }
 
 /// 先验证/保存内容，再提交索引引用。锁仍在时只回收不再被索引或可信历史引用的对象。
-fn update(store: &mut Store, origin: &str, write: impl FnOnce(&ObservationRows<'_>) -> io::Result<BTreeSet<String>>) -> io::Result<()> {
-    store.with_objects(|store| update_locked(store, origin, write))
+fn update(store: &mut Store, live: Live<'_>, write: impl FnOnce(&ObservationRows<'_>) -> io::Result<BTreeSet<String>>) -> io::Result<()> {
+    store.with_objects(|store| update_locked(store, live, write))
 }
 
 // 尽早取得事务写权限，避免在需要发布对象后才发现 SQLite 写锁争用。
 fn update_locked(
     store: &mut Store,
-    origin: &str,
+    live: Live<'_>,
     write: impl FnOnce(&ObservationRows<'_>) -> io::Result<BTreeSet<String>>,
 ) -> io::Result<()> {
     let tx = store.db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(sql)?;
-    let rows = ObservationRows { db: &tx, objects: &store.objects, origin };
+    let rows = ObservationRows { db: &tx, objects: &store.objects, origin: live.endpoint.origin.address };
     let replaced = write(&rows)?;
+    live.endpoint.profile.verify_handoff()?;
     let () = tx.commit().map_err(sql)?;
     for digest in replaced {
         objects::release(store, &digest)?;
@@ -107,8 +124,7 @@ pub(super) struct Current<'a> {
 }
 
 pub(super) fn save(store: &mut Store, current: Current<'_>) -> io::Result<()> {
-    let endpoint = current.live.endpoint;
-    update(store, endpoint.origin.address, |rows| rows.replace_all(current))
+    update(store, current.live, |rows| rows.replace_all(current))
 }
 
 /// 单角色更新只能随其已确认业务回执发布；缺值代表已确认删除。
@@ -119,13 +135,13 @@ pub(super) struct RecordUpdate<'a> {
 }
 
 pub(super) fn save_record(store: &mut Store, edit: RecordUpdate<'_>) -> io::Result<()> {
-    update(store, edit.live.endpoint.origin.address, |rows| rows.replace_record(edit))
+    update(store, edit.live, |rows| rows.replace_record(edit))
 }
 
 // 固定既有索引协议：每个来源/角色只引用一个已经按摘要校验的内容对象。
 struct ObservationRows<'a> {
     db: &'a Connection,
-    objects: &'a File,
+    objects: &'a ObjectDirectory,
     origin: &'a str,
 }
 
@@ -138,7 +154,7 @@ impl ObservationRows<'_> {
         while let Some(row) = rows.next().map_err(sql)? {
             let role: String = row.get(0).map_err(sql)?;
             let digest: String = row.get(1).map_err(sql)?;
-            let value = objects::value(self.objects, &digest)?;
+            let value = objects::value(self.db, self.objects, &digest)?;
             records.insert(role, value);
         }
         Ok(records)
@@ -167,7 +183,7 @@ impl ObservationRows<'_> {
             unreadable: current.records.unreadable,
             credentials: current.records.credentials,
         };
-        scan::save(self.db, &observation_key(current.live.endpoint), observation)?;
+        scan::save(self.db, &observation_key(current.live.endpoint.origin), observation)?;
         Ok(replaced)
     }
 

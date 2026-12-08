@@ -3,9 +3,12 @@
 use super::{
     super::{GAME, Item, PACKAGE, PROGRAM, PROGRAM_PATH, changes, game, invalid, manifest, tree},
     files::{self, Original},
-    journal::{self, Journal, PREFIX, Swap, VERSION},
+    journal::{self, Journal, Swap, VERSION},
 };
-use crate::server::resource_updater::{ledger::Ledger, manifest::FULL_LIMIT};
+use crate::server::{
+    filesystem::FileMark,
+    resource_updater::{ledger::Ledger, manifest::FULL_LIMIT},
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -17,19 +20,67 @@ pub(super) fn changed() -> io::Error {
     io::Error::other("Resource file changed during recovery")
 }
 
-// 原件用身份和字节双重核对；后态按内容确认，因此已发布的新 inode 可以重放。
-pub(super) fn reached(swap: &Swap, actual: Option<&Original>) -> bool {
-    actual.map(|file| &file.hash) == swap.after.as_ref()
+pub(super) enum Position {
+    Ready,
+    Published(Option<File>),
+}
+
+// 摘要用于判别前态，原句柄还要留给后态同步，不能在发布后按名字重开。
+type Observed = (Original, File);
+
+pub(super) fn position((root, directory): (&File, &File), item: &Item, (index, swap): (usize, &Swap)) -> io::Result<Position> {
+    // 即使暂存项已损坏，也先固定和核对现场，且不把读错解释为删除。
+    let live = files::live(root, item, &swap.path)?.map(|file| Original::capture(&file).map(|mark| (mark, file))).transpose()?;
+    let staged = files::staged(directory, "publish", index)?;
+    let removed = files::staged(directory, "removed", index)?;
+    match (&swap.after, &swap.publication, removed) {
+        (Some(hash), Some(mark), None) => replacement(swap, live, (staged, hash, mark)),
+        (None, None, removed) if staged.is_none() => deletion(swap, live, removed),
+        _ => Err(changed()),
+    }
+}
+
+fn replacement(swap: &Swap, live: Option<Observed>, (staged, hash, mark): (Option<File>, &str, &FileMark)) -> io::Result<Position> {
+    if let Some(source) = staged {
+        // 前态、待改名的 inode 和正文三者都须匹配日志。
+        let original = live.as_ref().map(|(original, _)| original);
+        if original == swap.before.as_ref() && FileMark::capture(&source)? == *mark && files::file_hash(&source)? == hash {
+            return Ok(Position::Ready);
+        }
+        return Err(changed());
+    }
+    let Some((original, file)) = live else { return Err(changed()) };
+    // 已改名的 inode 必须是原本固定的后态，不凭同一摘要接纳陌生文件。
+    if original.hash == hash && mark.after_rename(&FileMark::capture(&file)?) {
+        return Ok(Position::Published(Some(file)));
+    }
+    Err(changed())
+}
+
+fn deletion(swap: &Swap, live: Option<Observed>, removed: Option<File>) -> io::Result<Position> {
+    if let Some(file) = removed {
+        // 归档槽中的原 inode 同时证明发布删除已经发生、字节仍然可找回。
+        if live.is_none() && Some(Original::capture(&file)?) == swap.before {
+            return Ok(Position::Published(None));
+        }
+        return Err(changed());
+    }
+    if live.as_ref().map(|(original, _)| original) == swap.before.as_ref() {
+        return Ok(Position::Ready);
+    }
+    Err(changed())
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) enum Progress {
+    Ready,
+    Partial,
+    Published,
 }
 
 // 归档名最终用于相对改名，只接受应用生成的单层暂存名。
 fn header(item: &Item, record: &Journal) -> io::Result<()> {
-    let leaf = record.archive.strip_prefix(PREFIX).ok_or_else(invalid)?;
-    if record.version != VERSION
-        || record.candidate != journal::candidate(item)?
-        || leaf.is_empty()
-        || !leaf.bytes().all(|b| b.is_ascii_alphanumeric())
-    {
+    if record.version != VERSION || record.candidate != journal::candidate(item)? || !journal::valid_archive(&record.archive) {
         return Err(invalid());
     }
     Ok(())
@@ -59,8 +110,8 @@ fn paths(item: &Item, record: &Journal) -> io::Result<()> {
         if !seen.insert(swap.path.as_str()) {
             return Err(invalid());
         }
-        // 不在候选里的路径只能是删除，且随后还要由原账本证明归属。
-        if expected.remove(swap.path.as_str()) != swap.after.is_some() {
+        let in_candidate = expected.remove(swap.path.as_str());
+        if !consistent_swap(swap, in_candidate) {
             return Err(invalid());
         }
     }
@@ -70,10 +121,17 @@ fn paths(item: &Item, record: &Journal) -> io::Result<()> {
     Ok(())
 }
 
+fn consistent_swap(swap: &Swap, expected: bool) -> bool {
+    // 不在候选里的路径只能是删除，且随后还要由原账本证明归属。
+    expected == swap.after.is_some()
+        && swap.after.is_some() == swap.publication.is_some()
+        && (swap.after.is_some() || swap.before.is_some())
+}
+
 // 不应存在的副本也要检查，不能默默接纳日志声明之外的文件。
 fn check_copy(directory: &File, (prefix, index): (&str, usize), wanted: Option<&String>) -> io::Result<()> {
-    let mut file = files::staged(directory, prefix, index)?;
-    let found = file.as_mut().map(files::file_hash).transpose()?;
+    let file = files::staged(directory, prefix, index)?;
+    let found = file.as_ref().map(files::file_hash).transpose()?;
     if found.as_ref() != wanted {
         return Err(invalid());
     }
@@ -107,31 +165,47 @@ fn deletions(directory: &File, item: &Item, record: &Journal) -> io::Result<()> 
         return Err(invalid());
     }
     let index = record.files.len().checked_sub(1).ok_or_else(invalid)?;
+    // 最后一个槽绑定旧账本原件，不用当前已经更新的账本追认删除。
+    // 文件内容需再次通过原账本的清单校验，而不是只比对路径名字。
     let ledger = Ledger::from_bytes(&original_bytes(directory, index)?).map_err(|_| invalid())?;
-    removed.try_for_each(|(index, file)| {
-        manifest::child_id(&file.path)?;
-        let raw = original_bytes(directory, index)?;
-        if !tree::can_remove(&ledger, &file.path, &raw)? {
-            return Err(invalid());
-        }
-        Ok(())
-    })
+    removed.try_for_each(|entry| owned_deletion(directory, &ledger, entry))
+}
+
+fn owned_deletion(directory: &File, ledger: &Ledger, (index, swap): (usize, &Swap)) -> io::Result<()> {
+    manifest::child_id(&swap.path)?;
+    let raw = original_bytes(directory, index)?;
+    if !tree::can_remove(ledger, &swap.path, &raw)? {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 // 在发布任何一步之前核对整组现场；任一第三态都会保全全部原件。
-pub(super) fn journal((root, directory): (&File, &File), item: &Item, record: &Journal) -> io::Result<()> {
+pub(super) fn journal((root, directory): (&File, &File), item: &Item, record: &Journal) -> io::Result<Progress> {
     header(item, record)?;
     paths(item, record)?;
     deletions(directory, item, record)?;
     for (index, file) in record.files.iter().enumerate() {
         copies(directory, index, file)?;
-        let actual = files::read_original(root, item, &file.path)?;
-        // 后态可能是中断前已完成的一步，不要求它复用原文件的 inode。
-        if actual != file.before && !reached(file, actual.as_ref()) {
-            return Err(changed());
+    }
+    progress((root, directory), item, record)
+}
+
+pub(super) fn progress((root, directory): (&File, &File), item: &Item, record: &Journal) -> io::Result<Progress> {
+    // 用同一位置判定器汇总，部分发布并不允许跳过未验证的项。
+    let mut published = 0;
+    for entry in record.files.iter().enumerate() {
+        if matches!(position((root, directory), item, entry)?, Position::Published(_)) {
+            published += 1;
         }
     }
-    Ok(())
+    Ok(if published == record.files.len() {
+        Progress::Published
+    } else if published == 0 {
+        Progress::Ready
+    } else {
+        Progress::Partial
+    })
 }
 
 fn expected_digest(swap: &Swap, raw: Option<Vec<u8>>) -> io::Result<()> {

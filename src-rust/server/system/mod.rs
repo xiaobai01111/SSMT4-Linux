@@ -2,7 +2,7 @@
 
 mod dependencies;
 pub(crate) use dependencies::getent_path;
-pub use dependencies::ui_system_dependencies;
+pub use dependencies::{system_electron, ui_system_dependencies};
 mod display_session;
 mod distribution;
 mod driver;
@@ -173,6 +173,14 @@ impl System {
     /// 只创建查询所需的实例，返回前释放所有 Vulkan 对象。
     pub(crate) fn detect_vulkan() -> VulkanInfo {
         vulkan::detect(Path::new("libvulkan.so.1"))
+    }
+
+    /// DX12 只用 64 位宿主进程的实际物理设备证据，不从其他 ABI 推断。
+    pub(crate) fn vulkan64_status() -> &'static str {
+        if usize::BITS != 64 {
+            return "unknown";
+        }
+        report::native_status(&Self::detect_vulkan().devices)
     }
 
     /// 返回按物理设备路径排序的快照，枚举过程中的热插拔可能使快照不完整。

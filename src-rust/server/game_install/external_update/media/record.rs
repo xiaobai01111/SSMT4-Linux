@@ -3,7 +3,11 @@
 use super::{PAYLOAD, invalid};
 use crate::{
     checksum::hex,
-    server::{download::object_identity, filesystem::write_new_at, task_cache as cache},
+    server::{
+        download::object_identity,
+        filesystem::{storage_volume, write_new_at},
+        task_cache as cache,
+    },
 };
 use rustix::fs::{Mode, mkdirat};
 use serde::{Deserialize, Serialize};
@@ -36,8 +40,8 @@ impl Record {
 
     fn decode_record(id: i64, task: &File, file: &File) -> io::Result<Self> {
         let record: Self = serde_json::from_reader(BufReader::new(file))?;
-        // 复制旧日志或只改文件名都不能取得另一个任务的磁盘授权。
-        if record.id != id || record.task != object_identity(task)? {
+        // 同卷改号只在核对时解释；旧字节仍属于子传输摘要，不能随盘面重写。
+        if record.id != id || !storage_volume::matches_packed(task, record.task)? {
             return Err(invalid("外部更新任务缓存已换绑"));
         }
         record.range_end()?;

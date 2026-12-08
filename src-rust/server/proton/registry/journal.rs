@@ -59,7 +59,7 @@ fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 }
 
 fn existing(data: &Path) -> io::Result<File> {
-    task_cache::local_child(&open_existing(data)?, OsStr::new("cache"))
+    task_cache::local_child(&task_cache::open_business_path(data)?, OsStr::new("cache"))
 }
 
 // task_cache 先固定文件并核实普通文件类型及链接数，此处再解码业务所有权。
@@ -92,10 +92,13 @@ pub(crate) fn check_relocation(data: &Path) -> io::Result<()> {
 }
 
 pub(super) fn current(kind: Kind) -> io::Result<Option<Row>> {
-    let Some(journal) = Journal::existing(kind)? else {
-        return Ok(None);
-    };
-    journal.load()
+    let data = UserDirs::current()?.data_dir();
+    // 查询可查看离线前的登记；只进入真实缓存的写者才要求活动根授权。
+    let cache = open_existing(&data).and_then(|root| task_cache::local_child(&root, OsStr::new("cache")));
+    match optional(cache)? {
+        Some(cache) => read_intent(&cache, kind),
+        None => Ok(None),
+    }
 }
 
 /// 句柄限定写入位置；绝对路径仅用来发现移除或更名的活动缓存根。

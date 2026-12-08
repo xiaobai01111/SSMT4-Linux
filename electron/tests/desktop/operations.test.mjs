@@ -16,7 +16,7 @@ const helper = `#!/bin/sh
 case "$1:$2" in
   resource-update:desktop-status) echo '{"sources":[],"local":{"resources":{}}}';;
   resource-update:games) echo '[{"id":"demo","name":"示例","revision":"v1","iconPath":"/活动 数据/Game/Demo/icon.png","backgroundPath":"","catalog":"manifests/index.json"}]';;
-  ui-version:check) echo '{"sources":[{"release":{"status":"unavailable"}}]}';;
+  ui-version:check) echo '{"sources":[{"release":{"status":"unavailable"}},{"release":{"status":"prerelease_only","tag":"v1.0.0-alpha"}}]}';;
   ui-preferences:home-games) echo '{"ids":["demo"],"selected":"demo"}';;
   *) exit 1;;
 esac
@@ -50,7 +50,7 @@ async function setup(t, program = helper, send) {
 }
 
 test('成功的 Dock 写入记录 INFO，缺少发布和资源来源不是基础设施故障', async t => {
-  const { call, events, diagnostics } = await setup(t)
+  const { call, events, diagnostics, opened } = await setup(t)
   // 无读取登记的写入被拒绝，不应报告成功。高频读取也不写 INFO。
   assert.equal(await call('home-games', 'add', 'demo'), null)
   assert.deepEqual(await call('game-resources'), [{
@@ -62,13 +62,14 @@ test('成功的 Dock 写入记录 INFO，缺少发布和资源来源不是基础
   // 尚无发布属于来源状态，不应分配操作诊断号。
   await call('version-check', 'check')
   assert.deepEqual(events.map(([level, name]) => [level, name]), [
-    ['DEBUG', 'catalog_loaded'], ['INFO', 'dock_add'], ['WARNING', 'no_sources'], ['WARNING', 'check_finished'],
+    ['DEBUG', 'catalog_loaded'], ['INFO', 'dock_add'], ['WARNING', 'no_sources'], ['INFO', 'check_finished'],
   ])
   assert.deepEqual(diagnostics, [])
-  // 没有可更新发布时，缓存里的来源序号不能用来打开浏览器。
-  assert.deepEqual(await call('version-check', 'open', 0), {
-    error: '请重新检测程序版本。', errorCode: 'VERSION_CHECK_REQUIRED',
-  })
+  // 空列表和预发布标签都是信息，不授权从来源序号打开更新页。
+  for (const index of [0, 1]) {
+    assert.equal((await call('version-check', 'open', index)).errorCode, 'VERSION_CHECK_REQUIRED')
+  }
+  assert.deepEqual(opened, [])
   const apply = await call('resource-check', 'apply')
   assert.equal(apply.error, '请先检测资源。')
   assert.equal(apply.errorCode, 'RESOURCE_CHECK_REQUIRED')

@@ -1,10 +1,12 @@
 //! 在同一文件系统暂存新库，旧库直到备份同步后才离开活动路径。
 //! 布局租约排除本应用的连接，SQLite 锁另行排除直接打开主库的读者。
 
-use super::super::{Database, DatabaseError, DatabaseResult, connection, migration};
-use crate::server::config::{DATABASE_FILE, first_database_sidecar};
-use rusqlite::Connection;
-use rustix::fs::{RenameFlags, renameat_with};
+use super::super::{Database, DatabaseError, DatabaseResult, migration};
+use crate::server::{
+    config::{DATABASE_FILE, first_database_sidecar},
+    filesystem::descriptor,
+};
+use rustix::fs::{Mode, OFlags, RenameFlags, openat, renameat_with};
 use std::{
     fs::{File, Permissions},
     io::{self, Write},
@@ -12,16 +14,16 @@ use std::{
     path::Path,
 };
 
-pub(super) fn publish((path, directory): (&Path, &File), found: bool, mut out: impl Write) -> io::Result<()> {
+pub(super) fn publish((config, directory): (&Path, &File), found: bool, mut out: impl Write) -> io::Result<()> {
     // 持有暂存目录直到原子替换完成，离开作用域后只清理空目录。
-    let (_stage, staged) = stage_new(path.parent().expect("数据库有配置目录"))?;
+    let (_stage, staged) = stage_new(directory)?;
 
-    let old = found.then(|| lock_old(path)).transpose().map_err(io::Error::other)?;
+    let old = found.then(|| lock_old(directory)).transpose().map_err(io::Error::other)?;
     require_no_sidecars(directory, "当前数据库")?;
     // 备份路径先写回执，随后发布失败时仍能找到保存的副本。
     if let Some(db) = &old {
-        let backup = migration::backup(db, path).map_err(io::Error::other)?;
-        writeln!(out, "backup: {}", backup.display())?;
+        let backup = db.read_connection().and_then(|connection| migration::backup(connection, directory)).map_err(io::Error::other)?;
+        writeln!(out, "backup: {}", config.join(backup).display())?;
     }
     // 若备份或回执失败，此前只完成 SQLite 自身的日志结算，旧主库仍在活动位置。
     // 从未存在的主库不能覆盖其他 SQLite 进程刚建立的文件。
@@ -30,27 +32,29 @@ pub(super) fn publish((path, directory): (&Path, &File), found: bool, mut out: i
     directory.sync_all().map_err(|error| stage_error("已替换旧库，但同步活动目录失败", error))?;
     // SQLite 锁不能先于文件提交释放，否则离线读者可能仍在操作旧库。
     if let Some(db) = old {
-        connection::close_file(db).map_err(io::Error::other)?;
+        db.shutdown().map_err(io::Error::other)?;
     }
     writeln!(out, "reset: ok")
 }
 
-fn stage_new(parent: &Path) -> io::Result<(tempfile::TempDir, File)> {
+fn stage_new(parent: &File) -> io::Result<(tempfile::TempDir, File)> {
     // 新库始终在同一卷上完成初始化，失败不打开旧库。
-    let stage = tempfile::Builder::new().prefix(".ssmt4-db-reset-").permissions(Permissions::from_mode(0o700)).tempdir_in(parent)?;
-    let fresh = stage.path().join(DATABASE_FILE);
-    Database::open_at(&fresh).and_then(Database::shutdown).map_err(io::Error::other)?;
-    let staged = File::open(stage.path()).map_err(|error| stage_error("打开暂存目录", error))?;
+    let stage =
+        tempfile::Builder::new().prefix(".ssmt4-db-reset-").permissions(Permissions::from_mode(0o700)).tempdir_in(descriptor(parent))?;
+    let name = stage.path().file_name().expect("暂存目录名");
+    let staged = File::from(openat(parent, name, OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW, Mode::empty())?);
+    Database::open_user_at(&staged, true).and_then(Database::shutdown).map_err(io::Error::other)?;
     require_no_sidecars(&staged, "新建数据库")?;
-    let new_file = File::open(&fresh).map_err(|error| stage_error("打开新建数据库", error))?;
+    let new_file = File::open(descriptor(&staged).join(DATABASE_FILE)).map_err(|error| stage_error("打开新建数据库", error))?;
     // 文件离开私有暂存目录后仍不能扩大读取权限。
     new_file.set_permissions(Permissions::from_mode(0o600))?;
     new_file.sync_all()?;
     Ok((stage, staged))
 }
 
-fn lock_old(path: &Path) -> DatabaseResult<Connection> {
-    let db = connection::open_existing(path).map_err(|error| DatabaseError::at_file("打开待重置的开发数据库", path, error))?;
+fn lock_old(directory: &File) -> DatabaseResult<Database> {
+    let database = Database::open_recovery_in(directory)?;
+    let db = database.read_connection()?;
     let reset_error = |error| DatabaseError::new("无法独占开发数据库；请关闭其他 SQLite 连接后重试", error);
     let is_delete = |row: &rusqlite::Row<'_>| Ok(row.get_ref(0)? == rusqlite::types::ValueRef::Text(b"delete"));
     // 先用普通模式退出 WAL，让 SQLite 回收共享日志，再持独占锁跨越备份与文件替换。
@@ -61,7 +65,7 @@ fn lock_old(path: &Path) -> DatabaseResult<Connection> {
     if !delete || !still_delete {
         return Err(DatabaseError::new("重置开发数据库", "未能结束 SQLite 日志模式；请关闭其他 SQLite 连接后重试"));
     }
-    Ok(db)
+    Ok(database)
 }
 
 fn stage_error(operation: &str, error: io::Error) -> io::Error {

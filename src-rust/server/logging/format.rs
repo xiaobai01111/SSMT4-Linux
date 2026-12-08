@@ -1,6 +1,6 @@
-//! 分发线程清理终端控制字符，只编码一次单行文本供所有输出使用。
+//! 分发线程过滤公开字段，只编码一次单行文本供所有输出使用。
 
-use super::{Event, Level, Source, controls, profile};
+use super::{Event, Level, Source, profile, public_text::scrub_owned, valid_operation};
 use std::{fmt::Write, io, time::Instant};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
@@ -78,10 +78,10 @@ pub(super) fn normalize_received(
     mut event: Event,
     (received_at, queued_at): (OffsetDateTime, Instant),
 ) -> io::Result<LogEvent> {
-    // 清理显示字段，不碰结构化帧里的原文，也不改变缺省字段。
-    controls::strip(&mut event.message);
-    for value in [&mut event.cause, &mut event.stack, &mut event.operation_id].into_iter().flatten() {
-        controls::strip(value);
+    // 只处理可见副本；接收协议和业务回执不使用这些显示字段。
+    scrub_owned(&mut event.message);
+    for value in [&mut event.cause, &mut event.stack].into_iter().flatten() {
+        scrub_owned(value);
     }
     event.validate()?;
     let target = canonical_target(source, &event);
@@ -95,7 +95,7 @@ pub(super) fn normalize_received(
         message: event.message,
         cause: event.cause,
         stack: event.stack,
-        operation_id: event.operation_id,
+        operation_id: event.operation_id.filter(|id| valid_operation(id)),
         application_id: event.application_id,
     })
 }

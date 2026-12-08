@@ -1,4 +1,5 @@
 import { isRendererLevel } from './ipc.mjs'
+import { volumeReasons } from '../../src/shared/metadata-status.ts'
 
 // 限制编码后的帧字节数，而非 JavaScript 字符数。
 export const frameBytes = 64 * 1024
@@ -7,7 +8,10 @@ export const externalBatch = 'externalBatch'
 export const controlEnvelope = (action, args) => ({ v: 2, action, args })
 export const severeLogLevel = level => level === 'ERROR' || level === 'FATAL' || level === 'CRITICAL'
 const uuid = /^[\da-f]{8}-[\da-f]{4}-4[\da-f]{3}-[89ab][\da-f]{3}-[\da-f]{12}$/i
-export const failureCodes = new Set(['INVALID','NOT_FOUND','DENIED','BUSY','NO_SPACE','UNAVAILABLE'])
+export const failureCodes = new Set([
+  'INVALID', 'NOT_FOUND', 'DENIED', 'BUSY', 'NO_SPACE', 'UNAVAILABLE',
+  'CONFIG_PUBLISHED_UNSYNCED', 'CONFIG_READ_ONLY', ...Object.keys(volumeReasons),
+])
 
 export async function readReply(chunks, limit = 512) {
   const parts = []
@@ -27,9 +31,14 @@ export async function readReply(chunks, limit = 512) {
   throw new Error('原生日志回执过长或格式无效')
 }
 
+// 解析失败时不能把原始协议回执连同 V8 的语法诊断交给调用方。
+export function parseReply(line) {
+  try { return JSON.parse(line) } catch { throw new Error('原生日志回执无效') }
+}
+
 // 握手校验固定协议与等级拼写，不从页面接受模式切换。
 export function handshake(line) {
-  const { sessionId, v, levels } = JSON.parse(line)
+  const { sessionId, v, levels } = parseReply(line)
   if (v !== 2 || !uuid.test(sessionId) || !Array.isArray(levels) || !levels.includes('ERROR') || !levels.every(isRendererLevel)) {
     throw new Error('原生日志握手失败')
   }
@@ -40,11 +49,12 @@ export function unwrap(response) {
   if (response?.ok === true && Object.hasOwn(response, 'value')) return response.value
   // 不把本机路径或未知助手的回显透传给页面。
   const code = failureCodes.has(response?.code) ? response.code : 'UNAVAILABLE'
-  throw Object.assign(new Error('诊断操作未完成'), { code })
+  const message = code === 'CONFIG_PUBLISHED_UNSYNCED' ? '日志存储设置已写入，但未能同步配置目录。' : '诊断操作未完成'
+  throw Object.assign(new Error(message), { code })
 }
 
 export function externalReceipt(line, count) {
-  const reply = JSON.parse(line)
+  const reply = parseReply(line)
   // 只有原生明确拒绝整个请求才能把条数归为未接纳；其它畸形回执不证明未生效。
   if (reply?.ok === false && reply.code === 'INVALID') return 'invalid event'
   if (reply?.ok === false && reply.code === 'BUSY') return 'busy'

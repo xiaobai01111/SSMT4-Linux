@@ -8,6 +8,7 @@ use super::{
 };
 use crate::server::{
     download::object_identity,
+    filesystem::storage_volume,
     game_install::{
         layout::{MEDIA, PREFIX},
         manifest::Install,
@@ -108,7 +109,11 @@ impl Journal {
 
     // 只读盘点和发布重放用相同的两个根及计划摘要核对日志。
     pub(super) fn check_owner(&self, (id, sha): (i64, &str), (task, games): (&File, &File)) -> io::Result<()> {
-        if self.id != id || self.sha != sha || self.task != object_identity(task)? || self.games != object_identity(games)? {
+        if self.id != id
+            || self.sha != sha
+            || !storage_volume::matches_packed(task, self.task)?
+            || !storage_volume::matches_packed(games, self.games)?
+        {
             return Err(conflict(JOURNAL));
         }
         Ok(())
@@ -141,16 +146,22 @@ impl Journal {
 
     pub fn media_root(&self, d: &Deployment<'_>) -> io::Result<File> {
         // 向导验证依赖全部相邻介质与 setup 来自同一次解码，而非重新解析某个磁盘路径。
-        match &self.unpacked {
-            Some(slot) => disk::checked((&d.task, UNPACKED), slot.inode),
-            None => disk::checked((&d.task, MEDIA), self.media),
-        }
+        let name = if self.unpacked.is_some() { UNPACKED } else { MEDIA };
+        disk::checked((&d.task, name), self.media_identity())
     }
 
-    pub fn seal_matches(&self, root: &File) -> io::Result<()> {
+    pub fn media_identity(&self) -> Id {
+        self.unpacked.as_ref().map_or(self.media, |slot| slot.inode)
+    }
+
+    pub fn wizard_roots(&self) -> [Id; 4] {
+        [self.media_identity(), self.candidate.inode, self.prefix, self.game]
+    }
+
+    pub fn seal_matches(&self, (root, expected): (&File, Id)) -> io::Result<()> {
         // 封印不替代内容证明；仅在完成内容验收且记录同步后才存在。
         let seal = self.seal.ok_or_else(|| conflict("缺少树封印"))?;
-        if super::seal::tree(root, false)? != seal {
+        if super::seal::tree((root, Some(expected)), false)? != seal {
             return Err(conflict("已验树的内容或名称已变"));
         }
         Ok(())

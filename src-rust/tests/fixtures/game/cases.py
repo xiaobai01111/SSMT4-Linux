@@ -1,26 +1,18 @@
 """从私有 socket 驱动生产宿主，通过真实磁盘、数据库与 HTTP 流量观察终态。"""
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 import shutil
-import sqlite3
 import sys
 
 from support.cut import syscall_cut
 from support.host import Fixture, Host, ready_socket, serving, until
-from game.directory_import import standalone, with_launcher
-from game.directory_update import conflicts, corrected_entry, file_update, integrity, restart_update, sophon_update
-from game.failures import altered, locked_target, rejection
-from game.maintenance import legacy_verification, maintenance
-from game.rules import rules
-from game.network import cancel_network_pause, network_recovery
-from game.patcher_pak import refuses_bad_member, resumes_mixed_tree
-from game.relocation import relocation
 from game.seed import ENTRY, FOLDER, GAME, TREE, release_path, seed
+from game.volume_recovery import interrupted_pause
 
 
 def enqueue(host, quality='tree'):
@@ -61,6 +53,20 @@ def saved_stages(host, job):
     assert any(s['progress'] and s['progress']['entries'] > 0 for s in stages), stages
 
 
+def check_install_options(fx, host):
+    # 安装选项、登记和历史都是短读；不应等待另一个连接交还迁移所需的写锁。
+    with fx.writer() as writer:
+        cursor = writer.execute('BEGIN IMMEDIATE')
+        with closing(cursor):
+            status = host.value('gameStatus', gameId=GAME)
+    assert status['error'] is None, status
+    options = status['options']
+    # IPC 分开返回显示名称和发布键；未映射的 split 仍然可以下载安装。
+    assert options['names'] == {'channels': {'cn': '测试服'}, 'qualities': {'tree': '完整文件'}}
+    assert options['default'] == {'channel': 'cn', 'quality': 'tree', 'version': '1.0'}
+    assert [r['quality'] for r in options['releases']] == ['tree', 'split']
+
+
 def deploy(fx, quality):
     seed(fx)
     art = fx.root / 'resource/Game' / FOLDER / 'art.png'
@@ -70,19 +76,7 @@ def deploy(fx, quality):
     sentinel.parent.mkdir(mode=0o700, parents=True)
     sentinel.write_bytes(b'foreign')
     with fx.host() as host:
-        # 安装选项、登记和历史都是短读；不应等待另一个连接交还迁移所需的写锁。
-        with ExitStack() as resources:
-            writer = sqlite3.connect(fx.database)
-            resources.callback(writer.close)
-            cursor = writer.execute('BEGIN IMMEDIATE')
-            resources.callback(cursor.close)
-            status = host.value('gameStatus', gameId=GAME)
-        assert status['error'] is None, status
-        options = status['options']
-        # IPC 分开返回显示名称和发布键；未映射的 split 仍然可以下载安装。
-        assert options['names'] == {'channels': {'cn': '测试服'}, 'qualities': {'tree': '完整文件'}}
-        assert options['default'] == {'channel': 'cn', 'quality': 'tree', 'version': '1.0'}
-        assert [r['quality'] for r in options['releases']] == ['tree', 'split']
+        check_install_options(fx, host)
         job = enqueue(host, quality)
         assert int(job) > 42
         host.phase(job, 'complete')
@@ -110,8 +104,7 @@ def concurrent_job(host):
     return job
 
 
-def stopped(fx, cancel):
-    bodies = seed(fx, gate=True)
+def stop_download(fx, cancel):
     with fx.host() as host:
         job = concurrent_job(host)
         until((fx.http / 'body.reached').exists)
@@ -122,11 +115,19 @@ def stopped(fx, cancel):
             host.value('cancel', jobId=job)
             host.phase(job, 'cancelled')
             assert not (fx.root / 'Game' / job).exists()
-            return
+            return None
         # paused 是排空写者后的回执，收到后立即强杀而非给后台额外收尾时间。
         host.value('pause', jobId=job)
         host.phase(job, 'paused')
         host.crash()
+    return job
+
+
+def stopped(fx, cancel, renumber=False):
+    bodies = seed(fx, gate=True)
+    job = stop_download(fx, cancel)
+    if job is None:
+        return
     (fx.http / 'body.release').touch()
     # 冻结计划绑定所选目标的确切字节；恢复不再读取已撤下的索引或目标。
     source = fx.root / 'resource/Game' / FOLDER
@@ -135,8 +136,12 @@ def stopped(fx, cancel):
     assert plan['targetSha256'] == sha256(target.read_bytes()).hexdigest()
     (source / 'manifests/index.json').unlink()
     target.unlink()
+    conflicts = interrupted_pause(fx, job) if renumber else ()
     with fx.host() as host:
         host.phase(job, 'paused')
+        # 旧编号的子任务须回到原暂停状态，不只是父任务又出现在列表中。
+        phases = [json.loads(path.read_bytes())['phase'] for path in conflicts]
+        assert phases == ['paused'] * len(conflicts), phases
         # 入口在暂停前已经传完；其请求数可区分复用落盘证明与整树重下。
         before = fx.requests('asset0', method='GET')
         host.value('resume', jobId=job)
@@ -161,6 +166,18 @@ def occupied(fx):
         assert fx.query('SELECT count(*) FROM game_installations') == (0,)
 
 
+@contextmanager
+def before_publication(fx):
+    parent = fx.root / 'Game'
+    # 切点过滤目标父目录，传输缓存内部的改名不应命中。
+    with syscall_cut('renameat2', lambda call: call.path_at(2, 3).parent == parent, fx.launch) as (child, hit):
+        host = Host(child, ready_socket(child.stdout))
+        job = enqueue(host, 'split')
+        hit()
+        yield job
+        host.crash()
+
+
 def publish_crash(fx, after):
     seed(fx)
     if after:
@@ -175,17 +192,11 @@ def publish_crash(fx, after):
             host.crash()
         fx.script('DROP TRIGGER unavailable')
     else:
-        parent = fx.root / 'Game'
-        # 切点过滤目标父目录，传输缓存内部的改名不应命中。
-        with syscall_cut('renameat2', lambda call: call.path_at(2, 3).parent == parent, fx.launch) as (child, hit):
-            host = Host(child, ready_socket(child.stdout))
-            job = enqueue(host, 'split')
-            hit()
-            dest = parent / job
+        with before_publication(fx) as job:
+            dest = fx.root / 'Game' / job
             assert not dest.exists()
             # 保存 inode 区分原候选改名和重解后一棵看似相同的树。
             ino = (fx.folder(job) / 'candidate').stat().st_ino
-            host.crash()
     # 两个切点都只允许补做尚未持久化的步骤，不能再下载或重解包。
     requests = (fx.http / 'requests.jsonl').read_text()
     with fx.host() as host:
@@ -196,29 +207,13 @@ def publish_crash(fx, after):
 
 
 if __name__ == '__main__':
+    # 把入口用的场景留在注册表，复用安装检查时无需加载其余场景。
+    from game.scenario_matrix import CASES
+
     case, exe = sys.argv[1:]
     with TemporaryDirectory(prefix='game-install-') as tmp:
         base = Path(tmp)
         fixture = Fixture(Path(exe).resolve(), base / 'home', base / 'http')
         fixture.http.mkdir(mode=0o700, exist_ok=False)
         with serving(fixture.http):
-            # 每个场景使用自己的 HOME；新安装动作不会改变旧夹具的默认发行项。
-            cases = {'tree': lambda: deploy(fixture, 'tree'), 'split': lambda: deploy(fixture, 'split'),
-                     'pause': lambda: stopped(fixture, False), 'cancel': lambda: stopped(fixture, True),
-                     'patcher-pak-resume': lambda: resumes_mixed_tree(fixture, installed),
-                     'patcher-pak-bad-member': lambda: refuses_bad_member(fixture),
-                     'network-pause': lambda: network_recovery(fixture, installed),
-                     'network-cancel': lambda: cancel_network_pause(fixture),
-                     'occupied': lambda: occupied(fixture), 'replaced': lambda: altered(fixture),
-                     'readonly': lambda: locked_target(fixture), 'space': lambda: rejection(fixture, 'space'),
-                     'digest': lambda: rejection(fixture, 'digest'),
-                     'external-directory': lambda: standalone(fixture), 'external-launcher': lambda: with_launcher(fixture),
-                     'update-files': lambda: file_update(fixture), 'update-sophon': lambda: sophon_update(fixture),
-                     'update-conflict': lambda: conflicts(fixture), 'update-restart': lambda: restart_update(fixture),
-                     'update-integrity': lambda: integrity(fixture), 'update-corrected': lambda: corrected_entry(fixture),
-                     'maintenance': lambda: maintenance(fixture), 'rules': lambda: rules(fixture),
-                     'legacy-verify': lambda: legacy_verification(fixture),
-                     'relocate': lambda: relocation(fixture),
-                     'before-rename': lambda: publish_crash(fixture, False),
-                     'after-rename': lambda: publish_crash(fixture, True)}
-            cases[case]()
+            CASES[case](fixture)

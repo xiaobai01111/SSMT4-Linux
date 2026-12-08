@@ -4,7 +4,7 @@ import 'daisyui/components/card.css'
 import 'daisyui/components/input.css'
 import 'daisyui/components/toggle.css'
 import { cacheValue, type CacheBridge, type CachePolicy, type CachePolicySnapshot } from '@/features/storage/cache'
-import { handledFailure, pollRecovered } from '@/diagnostics/operations'
+import { configPublicationNotice, configReadOnlyNotice, handledFailure, pollRecovered } from '@/diagnostics/operations'
 import { showNotification } from '@/features/feedback/notifications'
 
 const props = defineProps<{ bridge: CacheBridge }>()
@@ -72,27 +72,40 @@ function issueNotice(phase: 'saved' | 'active', issue: string | null) {
   return null
 }
 
+function showSnapshot(reply: CachePolicySnapshot) {
+  const activeIssue = issueNotice('active', reply.activeIssue)
+  // 若磁盘和生效快照报告同一个坏字段，只归档一次并复用编号。
+  const savedIssue = issueNotice('saved', reply.saved === null && reply.savedIssue !== reply.activeIssue ? reply.savedIssue : null)
+  snapshot.value = reply.saved === null
+    ? { ...reply, activeIssue, savedIssue: savedIssue ?? activeIssue ?? reply.savedIssue }
+    : { ...reply, activeIssue }
+  const { limitGiB, retentionDays, ...switches } = reply.saved === null ? reply.defaults : reply.saved
+  // 优先展示已保存的策略。明确损坏时显示宿主提供的默认草稿，可以直接提交修复。
+  draft.value = { ...switches, limitGiB: String(limitGiB), retentionDays: String(retentionDays) }
+  readError.value = ''
+}
+
 async function exchange(policy?: CachePolicy) {
   if (busy.value) return
   busy.value = true
   saving.value = policy !== undefined
   try {
-    const reply = cacheValue(await (policy ? props.bridge.savePolicy(policy) : props.bridge.policy()))
-    const activeIssue = issueNotice('active', reply.activeIssue)
-    // 若磁盘和生效快照报告同一个坏字段，只归档一次并复用编号。
-    const savedIssue = issueNotice('saved', reply.saved === null && reply.savedIssue !== reply.activeIssue ? reply.savedIssue : null)
-    snapshot.value = reply.saved === null
-      ? { ...reply, activeIssue, savedIssue: savedIssue ?? activeIssue ?? reply.savedIssue }
-      : { ...reply, activeIssue }
-    const { limitGiB, retentionDays, ...switches } = reply.saved === null ? reply.defaults : reply.saved
-    // 优先展示已保存的策略。明确损坏时显示宿主提供的默认草稿，可以直接提交修复。
-    draft.value = { ...switches, limitGiB: String(limitGiB), retentionDays: String(retentionDays) }
-    readError.value = ''
+    showSnapshot(cacheValue(await (policy ? props.bridge.savePolicy(policy) : props.bridge.policy())))
   } catch (cause) {
     // 写入失败保留草稿和本次启动的生效状态，方便直接重试。
     const fallback = policy ? 'cache.policy.saveFailed' : 'cache.policy.readFailed'
-    const notice = handledFailure(policy ? 'cache_policy_save' : 'cache_policy_read', cause, t(fallback))
-    if (policy) showNotification('error', t('cache.policy.title'), notice)
+    const published = policy && configPublicationNotice(cause)
+    const problem = published || (policy && configReadOnlyNotice(cause)) || fallback
+    const notice = handledFailure(policy ? 'cache_policy_save' : 'cache_policy_read', cause, t(problem))
+    if (published) {
+      const actual = await props.bridge.policy().catch(() => null)
+      if (actual && 'value' in actual) showSnapshot(actual.value)
+      else {
+        snapshot.value = draft.value = undefined
+        readError.value = t('configSave.unconfirmed')
+      }
+    }
+    if (policy) showNotification(published ? 'warning' : 'error', t('cache.policy.title'), notice)
     else readError.value = notice
   } finally { busy.value = false; saving.value = false }
 }

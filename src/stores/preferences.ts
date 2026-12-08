@@ -1,4 +1,4 @@
-import { handledFailure } from '@/diagnostics/operations'
+import { configPublicationNotice, configReadOnlyNotice, handledFailure, storageVolumeNotice } from '@/diagnostics/operations'
 import { defineStore } from 'pinia'
 import { computed, ref, shallowReactive, shallowRef } from 'vue'
 import { accessPreferences, applyChange, defaults, type Change, type Preferences, type RangeKey } from '@/desktop/preferences'
@@ -12,6 +12,8 @@ export const usePreferencesStore = defineStore('ui-preferences', () => {
   const pending = shallowReactive<(Change | undefined)[]>([])
   const drafts = ref<Partial<Record<RangeKey, number>>>({})
   const readError = ref('')
+  const unconfirmed = ref(false)
+  // 读取也排进同一个队列，避免观察到仍在提交的中间状态。
   let queue = Promise.resolve()
 
   // 界面先展示排队的选择。较早的回执不能让新滑块值或开关状态闪回。
@@ -27,23 +29,36 @@ export const usePreferencesStore = defineStore('ui-preferences', () => {
     queue = queue.then(async () => {
       const notice = change ? 'settings.preferences.saveFailed' : 'settings.preferences.readFailed'
       let error = ''
+      let warning = false
       try {
         const reply = await accessPreferences(change)
         if (reply === null) error = notice
-        else confirmed.value = reply
+        else {
+          confirmed.value = reply
+          unconfirmed.value = false
+        }
       } catch (cause) {
-        // 仅回退失败的这项，后续操作仍在最新确认的配置上继续。
-        error = handledFailure(change ? 'preferences_save' : 'preferences_read', cause, notice)
+        const published = change && configPublicationNotice(cause)
+        if (published) {
+          const actual = await accessPreferences().catch(() => null)
+          if (actual) confirmed.value = actual
+          unconfirmed.value = !actual
+          warning = true
+        }
+        // 普通失败回退这项选择；已发布但未能复读时仅保留上次观察到的值。
+        const refused = change && configReadOnlyNotice(cause)
+        error = handledFailure(change ? 'preferences_save' : 'preferences_read', cause, published || refused || storageVolumeNotice(cause) || notice)
       } finally {
         pending.shift()
       }
+      // 失败提示使用当前界面语言，而不是请求排队前的语言。
       if (change && error) {
         const { language } = values.value
-        showNotification('error', uiText(language, 'settings.preferences.title'), uiText(language, error))
-      } else readError.value = error
+        showNotification(warning ? 'warning' : 'error', uiText(language, 'settings.preferences.title'), uiText(language, error))
+      } else readError.value = unconfirmed.value ? '' : error
     })
     return queue
   }
 
-  return { values, appearance, drafts, busy, readError, update }
+  return { values, appearance, drafts, busy, readError, unconfirmed, update }
 })

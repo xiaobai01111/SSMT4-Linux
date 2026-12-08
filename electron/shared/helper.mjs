@@ -14,7 +14,7 @@ export function helperPath(root) {
 function standaloneHelper(root, host) {
   const deployed = process.resourcesPath && join(process.resourcesPath, 'ssmt4-linux')
   const candidates = [
-    host, deployed, join(root, 'target/debug/ssmt4-linux'), join(root, 'target/release/ssmt4-linux'),
+    host, deployed, join(root, 'bin/ssmt4-linux'), join(root, 'target/debug/ssmt4-linux'), join(root, 'target/release/ssmt4-linux'),
   ]
   // 单独打开 Electron 时优先选择随应用分发或在本项目构建的二进制。
   for (const path of candidates.filter(Boolean)) {

@@ -138,7 +138,7 @@ fn rebuilds_each_real_prefix_with_original_values_and_inert_history() -> Databas
         assert!(pre_refactor(&source)?);
         // 普通迁移不能把可重建的 launcher 注册到当前升级路径。
         let rejected = refusal(catalog::active()?.inspect(&source), "旧版不能正常迁移")?;
-        // 常规迁移可能先因库头较新拒绝 V4；两种诊断都必须明确禁止升级。
+        // 普通迁移必须分辨编号相同但历史不同的两个 V4。
         let kind = std::error::Error::source(&rejected).and_then(|cause| cause.downcast_ref::<io::Error>()).map(io::Error::kind);
         assert_eq!(kind, Some(io::ErrorKind::Unsupported), "{rejected}");
         let terminal = seed_values(&source, version)?;
@@ -165,14 +165,16 @@ fn assert_values(db: &Connection, version: usize, terminal: String) -> DatabaseR
             (SELECT path FROM proton_imports), (SELECT status FROM ui_onboarding),
             (SELECT enabled FROM migoto_global), (SELECT revision FROM download_history_state),
             (SELECT config_version FROM game_resources WHERE id='demo')",
-        [], |row| row.try_into(),
+        [],
+        |row| row.try_into(),
     )?;
     let onboarding = if version >= 2 { "completed" } else { "started" };
     assert_eq!(read, (PRIVATE.into(), "/工具/Proton".into(), onboarding.into(), 1, 19, 9_007_199_254_740_993));
     // V1、V2 的安装不拥有后来增加的启动器配置；入口和独立安装证明均须保留。
     let installed: (String, Option<String>, bool) = db.query_row(
         "SELECT entry,prefix_launcher,EXISTS(SELECT 1 FROM game_installation_proofs WHERE job_id=21) FROM game_installations",
-        [], |row| row.try_into(),
+        [],
+        |row| row.try_into(),
     )?;
     assert_eq!(installed, ("C:/Demo/Launcher.exe".into(), (version >= 3).then(|| PREFIX.to_owned()), true));
     // 结算后的父记录不再是活动任务，但仍须挡住后来重现的旧任务缓存。
@@ -188,7 +190,8 @@ fn assert_history(db: &Connection, version: usize) -> DatabaseResult<()> {
         "SELECT (SELECT group_concat(job_id) FROM (SELECT job_id FROM visible_install_history ORDER BY job_id)),
             (SELECT group_concat(started_ms || '/' || updated_ms) FROM (SELECT * FROM task_stages WHERE job_id <= 8 ORDER BY sequence)),
             (SELECT failed_job FROM component_job_retries WHERE retry_job=8)",
-        [], |row| row.try_into(),
+        [],
+        |row| row.try_into(),
     )?;
     let visible = if version >= 4 { "8,11" } else { "8" };
     assert_eq!(history, (visible.into(), "101/102,101/102".into(), 7));
@@ -206,7 +209,8 @@ fn assert_installer(db: &Connection) -> DatabaseResult<()> {
     let installer: (String, String, String, i64, i64, String) = db.query_row(
         "SELECT h.kind,h.phase,h.display_name,h.total_bytes,s.received,h.error FROM install_history h
             JOIN task_stages s USING(job_id) WHERE h.job_id=10",
-        [], |row| row.try_into(),
+        [],
+        |row| row.try_into(),
     )?;
     assert_eq!(installer, ("launcher_installer".into(), "cancelled".into(), "Setup.exe".into(), 500, 37, "old note".into()));
     Ok(())
@@ -263,10 +267,10 @@ fn known_layout_cannot_discard_unresolved_work() -> DatabaseResult<()> {
 fn newer_v4_in_the_current_family_is_not_historical_v4() -> DatabaseResult<()> {
     let dir = tempfile::tempdir()?;
     let mut db = Connection::open_in_memory()?;
-    let mut files = CURRENT.iter().map(|(name, sql, _)| catalog::from_file(name, sql)).collect::<DatabaseResult<Vec<_>>>()?;
-    // 一个合法的后续 V4 与旧 V4 编号相同，仍不是可转换的原前缀。
-    files.push(catalog::from_file("V4__another_release.sql", "CREATE TABLE another_application(id INTEGER);")?);
-    seed(&mut db, &files)?;
+    let catalog = catalog::active()?;
+    let files = catalog.reference_route(4).get_migrations();
+    let end = files.partition_point(|migration| migration.version() <= 4);
+    seed(&mut db, &files[..end])?;
     assert!(!pre_refactor(&db)?);
     require_refusal(&db, &dir.path().join("replacement.sqlite3"), "已知重构前")?;
     Ok(())

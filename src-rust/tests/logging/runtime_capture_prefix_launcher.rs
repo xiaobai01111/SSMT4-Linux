@@ -7,6 +7,11 @@ use std::{
     os::unix::net::UnixStream,
 };
 
+#[path = "runtime_capture_migoto_deployment.rs"]
+mod deployment;
+#[path = "runtime_capture_workspace_collision.rs"]
+mod workspace_collision;
+
 // 键、目录和可执行文件名均为合成值，测试不能退回任何真实游戏的特例。
 const GAME: &str = "harbor-lights";
 const PLAN: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -70,11 +75,11 @@ fn register_source(data: &Path, db: &Connection) -> TestResult {
 }
 
 // 原生读者会检查真实磁盘收据，而不是只看 SQLite 行或展示名称。
-fn receipt(task: &Path, channel: &str, entry: &str) -> io::Result<()> {
+fn receipt(task: &Path, (folder, channel): (&str, &str), entry: &str) -> io::Result<()> {
     fixture_file(
         &task.join(".ssmt4-game.json"),
         format!(
-            r#"{{"jobId":41,"gameId":"{GAME}","folder":"Body","channel":"{channel}","quality":"default","version":"1","entry":"{entry}","planSha256":"{PLAN}"}}"#
+            r#"{{"jobId":41,"gameId":"{GAME}","folder":"{folder}","channel":"{channel}","quality":"default","version":"1","entry":"{entry}","planSha256":"{PLAN}"}}"#
         ),
     )
 }
@@ -83,6 +88,7 @@ fn receipt(task: &Path, channel: &str, entry: &str) -> io::Result<()> {
 fn install(data: &Path, db: &Connection, entry: &str) -> TestResult {
     let task = data.join("Game/41");
     let hub = task.join("Prefix/drive_c").join(HUB);
+    // Portal 与本体同时存在才能证明选择由已校验的渠道决定，而不是路径可访问性。
     fs::create_dir_all(task.join("Body"))?;
     let parent = hub.parent().ok_or_else(|| io::Error::other("测试缺少安装路径"))?;
     fs::create_dir_all(parent)?;
@@ -101,7 +107,7 @@ fn install(data: &Path, db: &Connection, entry: &str) -> TestResult {
         (GAME, entry, PLAN),
     )?;
     assert_eq!(inserted, 1);
-    receipt(&task, "press", entry)?;
+    receipt(&task, ("Body", "press"), entry)?;
     Ok(())
 }
 
@@ -168,6 +174,7 @@ fn check_migoto(home: &Path, db: &Connection, data: &Path) -> TestResult {
     let saved = profile_reply(home, "save", &profile)?;
     assert!(saved.status.success(), "{}", String::from_utf8_lossy(&saved.stderr));
     let preview = profile_reply(home, "preview", &profile)?;
+    // 使用 Proton 生成路径和命令预览，但夹具没有可运行的真实 Wine 环境。
     assert!(preview.status.success(), "{}", String::from_utf8_lossy(&preview.stderr));
     let output = String::from_utf8_lossy(&preview.stdout);
     assert!(output.contains("HarborPortal.exe"), "{output}");
@@ -187,6 +194,9 @@ fn check_migoto(home: &Path, db: &Connection, data: &Path) -> TestResult {
     let resources = table.ok_or_else(|| io::Error::other("夹具账本缺少资源版本表"))?;
     resources.insert("3DMigoto".into(), toml::Value::String("1.0.0".into()));
     fixture_file(&path, toml::to_string(&ledger)?)?;
+    // 原生预览不能丢弃两级开关已开启的快照，把已登记入口直接交给 Linux。
+    let native = json!({"launch":{"migotoEnabled":true},"runtime":{"mode":"native"}});
+    rejected(profile_reply(home, "preview", &native)?, "3DMigoto 需要 Proton");
     let preview = profile_reply(home, "preview", &profile)?;
     assert!(preview.status.success(), "{}", String::from_utf8_lossy(&preview.stderr));
     let command: Value = serde_json::from_slice(&preview.stdout)?;
@@ -207,6 +217,7 @@ fn prefix_launcher_routes_only_verified_receipt_channels() -> TestResult {
     register_source(data, &db)?;
     install(data, &db, ENTRY)?;
     let task = data.join("Game/41");
+    // 本体和启动器属于同一个任务，切换渠道不能新建另一个任务来规避校验。
     let entry = task.join("Body").join(ENTRY);
     let hub = task.join("Prefix/drive_c").join(HUB);
     let implicit = json!({});
@@ -235,7 +246,7 @@ fn prefix_launcher_routes_only_verified_receipt_channels() -> TestResult {
     expect_path(home, &implicit, &hub)?;
     rejected(profile_reply(home, "paths", &explicit)?, "HarborPortal.exe");
     // 只改一边时安装离线，不授权这个渠道的启动器缓存。
-    receipt(&task, "public", ENTRY)?;
+    receipt(&task, ("Body", "public"), ENTRY)?;
     let mismatched = status(home)?;
     assert_eq!(mismatched["online"], false);
     assert!(mismatched["prefixLauncher"].is_null());
@@ -248,7 +259,7 @@ fn prefix_launcher_routes_only_verified_receipt_channels() -> TestResult {
     expect_path(home, &implicit, &entry)?;
     let changed = db.execute(set_channel, (GAME, "press"))?;
     assert_eq!(changed, 1);
-    receipt(&task, "press", ENTRY)?;
+    receipt(&task, ("Body", "press"), ENTRY)?;
     let (revision, _) = write_source(&resource, plain)?;
     // 正式更新同一渠道但撤销启动器时，旧安装无需重装即可直启。
     let changed = db.execute("UPDATE game_resources SET revision=?2 WHERE id=?1", (GAME, revision))?;
@@ -268,6 +279,7 @@ fn prefix_game_receipt_keeps_its_executable_and_blocks_rebuild() -> TestResult {
     let data = active_path(&paths, "data")?;
     register_source(data, &db)?;
     install(data, &db, "C:/Studio/Game.exe")?;
+    // 提供一个同名外部可执行文件，证明不能覆盖已登记的前缀内入口。
     let entry = data.join("Game/41/Prefix/drive_c/Studio/Game.exe");
     let external = home.join("Game.exe");
     fixture_file(&external, "")?;

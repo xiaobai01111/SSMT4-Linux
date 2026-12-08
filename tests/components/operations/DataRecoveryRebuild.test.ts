@@ -1,62 +1,12 @@
 import { expect, test, vi } from 'vitest'
-import { ref } from 'vue'
-import type { MetadataStatus } from '@/desktop/bridge'
-import SettingsView from '@/views/SettingsView.vue'
-import { mountSurface } from '../support/mount'
+import { nextTick } from 'vue'
+import type { MetadataItem } from '@/desktop/bridge'
 import { button, notice } from './dom'
-
-type Bridge = NonNullable<Window['ssmt4Desktop']>['metadata']
-
-// 预览含四种来源；需重新配置的列表只认角色，不能显示凭据或参数值。
-const preview = {
-  blocker: null,
-  items: [
-    { kind: 'game_launch_profiles', key: 'demo', status: 'trusted', needsConfiguration: ['arguments'] },
-    { kind: 'game_directory_imports', key: 'demo', status: 'original', needsConfiguration: [] },
-    { kind: 'database', key: '*', status: 'unavailable', needsConfiguration: [] },
-    { kind: 'download-history', key: 'archive', status: 'archive', needsConfiguration: [] },
-  ],
-} satisfies NonNullable<MetadataStatus['rebuild']>
-const initial: MetadataStatus = {
-  reportId: 'a'.repeat(64), directory: '/test/Metadata', startedAt: null, closedAt: null,
-  interrupted: false, mode: 'recovery', pending: false, items: [], rebuild: preview, rebuiltAt: null,
-}
-
-// 预览与待办共享报告，不得仅凭待办或重启请求显示发布成功。
-function host(value = initial) {
-  const pending = { ...value, pending: true }
-  return {
-    // 页面首次挂载只读宿主最近的回执；重新校验是独立的用户操作。
-    status: vi.fn<Bridge['status']>().mockResolvedValue({ value }),
-    check: vi.fn<Bridge['check']>().mockResolvedValue({ value }),
-    plan: vi.fn<Bridge['plan']>(),
-    rebuild: vi.fn<Bridge['rebuild']>().mockResolvedValue({ value: pending }),
-    cancel: vi.fn<Bridge['cancel']>().mockResolvedValue({ value }),
-    restart: vi.fn<Bridge['restart']>().mockResolvedValue({ value: pending }),
-  }
-}
-
-// 受限启动刻意从非恢复深链接进入，不依赖调用方选择了正确路由。
-function mount(metadata: Omit<Bridge, 'history'>, recovery = true) {
-  return mountSurface(SettingsView, {
-    path: recovery ? '/settings?section=system-info' : '/settings?section=data-recovery',
-    globals: { useState: () => ref(recovery), ssmt4Desktop: { metadata } },
-  })
-}
-
-function control(root: ParentNode, action: string) {
-  return root.querySelector<HTMLButtonElement>(`#metadata-${action}`)!
-}
-
-// 等真实对话框打开再按确认，隐藏在 DOM 里的控件不代表用户已批准。
-async function confirmDialog(root: ParentNode, action: 'rebuild' | 'restart') {
-  control(root, action).click()
-  const selector = '#metadata-confirmation[open]'
-  await vi.waitFor(() => expect(root.querySelector(selector)).not.toBeNull())
-  return root.querySelector<HTMLDialogElement>(selector)!
-}
+import { checkbox, confirmDialog, host, initial, mount, preview } from './rebuildFixtures'
+import { control } from './recoveryFixtures'
 
 test('受阻的重建仍预览可恢复值和缺失项，但不能确认', async () => {
+  // 整次重建的阻断不等于某个候选不健康，预览仍须告诉用户本来可恢复什么。
   const blocker = '存在未结束的下载任务'
   const metadata = host({ ...initial, rebuild: { ...preview, blocker } })
   const { root } = await mount(metadata)
@@ -67,39 +17,108 @@ test('受阻的重建仍预览可恢复值和缺失项，但不能确认', async
   expect(row('trusted')).toContain('可信恢复副本')
   expect(row('trusted')).toContain('需重新配置： arguments')
   expect(row('original')).toContain('已校验的旧库数据')
-  // 通配项不是可执行键，而是对其余无法归档值的说明。
   expect(row('unavailable')).toContain('其他数据库数据')
-  expect(row('unavailable')).toContain('无法恢复')
-  expect(row('archive')).toContain('仅保留归档')
+  expect(row('unavailable')).toContain('其余记录无法核验')
+  expect(checkbox(card, 'launch').disabled).toBe(true)
   control(root, 'rebuild').click()
   expect(root.querySelector('dialog[open]')).toBeNull()
   expect(metadata.rebuild).not.toHaveBeenCalled()
 })
 
-test('受限启动中只有明确确认才保存重建待办，取消和重启复用待办流程', async () => {
+test('不可核验的外部目录在恢复清单和重建预览中显示各自原因，不允许还原', async () => {
+  const reasons = [
+    ['importAccessDenied', '权限被拒绝'],
+    ['importChanged', '与原游戏目录不符'],
+    ['importMissingEntry', '缺少主程序'],
+    ['importOffline', '原游戏目录已离线'],
+    ['importUnknown', '无法核实已导入的游戏目录'],
+  ] as const
+  // 相同宿主原因会进入检查报告与重建预览，两处都必须按实际原因翻译。
+  const items: MetadataItem[] = reasons.map(([key]) => ({
+    id: key, key, kind: 'game_directory_imports', fields: [], generation: 1, actions: [],
+    state: 'unavailable', reason: `dataRecovery.reason.${key}`,
+  }))
+  const metadata = host({ ...initial, items, rebuild: {
+    ...preview, blocker: 'dataRecovery.reason.importAccessDenied',
+    items: reasons.map(([key]) => ({ kind: 'game_directory_imports', key, status: 'unavailable',
+      reason: `dataRecovery.reason.${key}`, needsConfiguration: [] })),
+  } })
+  const { root } = await mount(metadata)
+  await vi.waitFor(() => expect(control(root, 'toggle-groups')).not.toBeNull())
+  control(root, 'toggle-groups').click()
+  await nextTick()
+
+  const card = root.querySelector('#metadata-rebuild-preview')!
+  expect(card.querySelector('[role="alert"]')?.textContent).toContain('权限被拒绝')
+  // 在两张表里按对象键核对文案和可选性，不能仅匹配页面任意一处。
+  for (const [key, text] of reasons) {
+    const rebuild = card.querySelector(`[data-key="${key}"]`)!
+    const report = root.querySelector(`[data-key="${key}"][data-source="trusted"]`)!
+    expect(rebuild.textContent).toContain(text)
+    expect(report.textContent).toContain(text)
+    expect(rebuild.querySelector('input:enabled')).toBeNull()
+    expect(report.querySelector('input')).toBeNull()
+  }
+  expect(root.textContent).not.toContain('dataRecovery.reason.import')
+  expect(control(root, 'rebuild').disabled).toBe(true)
+})
+
+test('数据库重建只保存明确选中的完整项目，关联必须同时选择同一任务的安装', async () => {
   const metadata = host()
   const { root } = await mount(metadata)
-  await vi.waitFor(() => expect(control(root, 'rebuild')?.disabled).toBe(false))
+  const card = await vi.waitFor(() => {
+    expect(control(root, 'rebuild')?.disabled).toBe(true)
+    return root.querySelector('#metadata-rebuild-preview')!
+  })
+  // 候选可通过核验也不代表已获得恢复授权，初始必须是空选择。
+  expect(card.querySelector('input:checked')).toBeNull()
+  // 即使主库不可用，来自同一游戏的候选也应在同一个预览分组中。
+  expect(card.querySelector('[scope="rowgroup"]')?.textContent).toContain('demo')
+  // 结构不是一项用户可授予的权限；离线安装也不能借由同组其他条目恢复。
+  expect(card.querySelector('[data-kind="database"][data-key="schema"] input:disabled')).not.toBeNull()
+  expect(card.querySelector('[data-key="other/job"]')?.textContent).toContain('安装卷不在线')
+  expect(card.querySelector('[data-key="other/job"] input:disabled')).not.toBeNull()
+  expect(card.textContent).toContain('配置指定的运行组件版本（未核验）： Proton: GE-Proton10-3')
+  expect(card.textContent).toContain('须同时勾选同一任务的已核验安装： demo/job')
+  // 先勾选目录绑定，审阅不得自行补选同一安装任务。
+  checkbox(card, 'directory').click()
+  await nextTick()
+  expect(control(root, 'rebuild').disabled).toBe(true)
+  expect(checkbox(card, 'install').checked).toBe(false)
+  checkbox(card, 'install').click()
+  await nextTick()
   const dialog = await confirmDialog(root, 'rebuild')
   expect(dialog.textContent).toContain('同一存储卷')
   expect(dialog.textContent).toContain('保留现存的原数据库及其随附日志')
   expect(dialog.textContent).toContain('不重放归档历史，也不启动任务')
+  expect(dialog.textContent).toContain('外部游戏目录登记 — demo')
+  expect(dialog.textContent).toContain('已安装游戏 — demo/job')
+  expect(dialog.textContent).not.toContain('游戏启动配置')
+  expect(dialog.textContent).not.toContain('other/job')
   // 返回只关闭审阅，不发送请求；允许随后用同一份预览另行确认。
   button(dialog, '返回').click()
   expect(metadata.rebuild).not.toHaveBeenCalled()
 
   control(await confirmDialog(root, 'rebuild'), 'confirm').click()
-  // 重建不会提交任何逐项选择，也不能代替用户确认重启。
+  // 提交所选关联和安装，不把结构、离线记录或未选环境混进授权。
   await vi.waitFor(() => expect(control(root, 'restart')).not.toBeNull())
-  expect(metadata.rebuild).toHaveBeenCalledExactlyOnceWith(initial.reportId)
+  const progress = root.querySelector('#metadata-plan-progress[data-scope="database"][data-phase="queued"]')
+  expect(progress?.textContent).toContain('数据库重建')
+  expect(progress?.querySelector('[data-verified]')).toBeNull()
+  expect(metadata.rebuild).toHaveBeenCalledExactlyOnceWith({ reportId: initial.reportId, items: ['directory', 'install'] })
   expect(metadata.plan).not.toHaveBeenCalled()
   expect(metadata.restart).not.toHaveBeenCalled()
   expect(control(root, 'rebuild').disabled).toBe(true)
   expect(root.querySelector('#metadata-rebuild-receipt')).toBeNull()
 
+  // 已排队但尚未发布可以取消；原勾选不能默默带入下一次提交。
   control(root, 'cancel').click()
-  await vi.waitFor(() => expect(control(root, 'rebuild').disabled).toBe(false))
+  await vi.waitFor(() => expect(checkbox(card, 'launch').disabled).toBe(false))
+  expect(control(root, 'rebuild').disabled).toBe(true)
+  expect(card.querySelector('input:checked')).toBeNull()
   expect(metadata.cancel).toHaveBeenCalledOnce()
+  checkbox(card, 'launch').click()
+  await nextTick()
   control(await confirmDialog(root, 'rebuild'), 'confirm').click()
   await vi.waitFor(() => expect(control(root, 'restart')).not.toBeNull())
   control(await confirmDialog(root, 'restart'), 'confirm').click()
@@ -109,33 +128,86 @@ test('受限启动中只有明确确认才保存重建待办，取消和重启�
   expect(root.querySelector('#metadata-rebuild-receipt')).toBeNull()
 })
 
+test('没有可选项时仅能显式确认宿主允许的纯结构重建', async () => {
+  // 两份报告都没有业务候选；空选择的授权只来自结构状态。
+  const items = preview.items.filter(item => !('id' in item))
+  const withoutSchema = { ...initial, rebuild: { ...preview, items } }
+  const metadata = host(withoutSchema)
+  const schemaOnly = { ...withoutSchema, rebuild: { ...withoutSchema.rebuild, schemaOnly: true } }
+  metadata.check.mockResolvedValueOnce({ value: schemaOnly })
+  const { root } = await mount(metadata)
+  await vi.waitFor(() => expect(control(root, 'rebuild')?.disabled).toBe(true))
+  control(root, 'check').click()
+  await vi.waitFor(() => expect(control(root, 'rebuild').disabled).toBe(false))
+  const dialog = await confirmDialog(root, 'rebuild')
+  expect(dialog.textContent).toContain('此次仅重建数据库结构，不恢复业务项目。')
+  control(dialog, 'confirm').click()
+  expect(metadata.rebuild).toHaveBeenCalledExactlyOnceWith({ reportId: initial.reportId, items: [] })
+})
+
 test('重启后的普通窗口直接读取宿主发布回执，不需要再次校验', async () => {
   const rebuiltAt = 1712345000456
   // 新会话没有旧窗口的待办和本地状态，只依赖原生落盘的回执。
-  const metadata = host({ ...initial, mode: 'normal', rebuild: undefined, rebuiltAt })
+  // 两种发布动作来自不同回执，不能把数据库时间借作档案时间。
+  const browserProfileRebuiltAt = rebuiltAt + 2000
+  const metadata = host({ ...initial, mode: 'normal', rebuild: undefined, rebuiltAt, browserProfileRebuiltAt })
   const { root } = await mount(metadata, false)
   // 启停时间按 Unix 秒展示，发布回执按毫秒，不能使用同一转换。
   await vi.waitFor(() => expect(root.querySelector('#metadata-rebuild-receipt')?.textContent)
     .toContain(new Date(rebuiltAt).toLocaleString('zh-CN')))
+  expect(root.querySelector('#metadata-profile-receipt')?.textContent)
+    .toContain(new Date(browserProfileRebuiltAt).toLocaleString('zh-CN'))
+  // 旧回执只有各自的完成时间，不允许猜测逐项结果。
+  for (const id of ['metadata-rebuild-receipt', 'metadata-profile-receipt']) {
+    const receipt = root.querySelector(`#${id}`)
+    expect(receipt?.textContent).toContain('旧回执仅记录完成时间，没有逐项明细。')
+    expect(receipt?.querySelector('[data-outcome]')).toBeNull()
+  }
+  expect(root.querySelector('#metadata-plan-progress')).toBeNull()
+  expect(root.querySelector('#metadata-profile-rebuild')).toBeNull()
   expect(metadata.check).not.toHaveBeenCalled()
+
+  // 新待办可以和上一轮历史回执并存，摘要不得被当作本轮完成。
+  metadata.check.mockResolvedValueOnce({ value: {
+    ...initial, rebuiltAt, browserProfileRebuiltAt, pending: true,
+    planProgress: { scope: 'database', phase: 'publishing', items: [] },
+  } })
+  control(root, 'check').click()
+  await vi.waitFor(() => expect(root.querySelector('#metadata-plan-progress[data-phase="publishing"]')?.textContent)
+    .toContain('已开始应用'))
+  expect(root.querySelector('#metadata-rebuild-receipt')?.textContent).toContain('上一次完成的数据库重建')
+  expect(root.querySelector('#metadata-plan-progress')?.textContent).not.toContain('恢复已完成')
 })
 
 test('重建报告过期后只能提交重新校验所得的预览', async () => {
   const metadata = host()
-  const fresh = { ...initial, reportId: 'c'.repeat(64) }
+  const fresh = {
+    ...initial, reportId: 'c'.repeat(64),
+    rebuild: { ...preview, items: [{ ...preview.items[0]!, id: 'fresh-launch' }] },
+  }
   // 变更来自宿主才可判为过期；保留诊断号，不展示底层文本。
   metadata.rebuild.mockResolvedValueOnce({ error: 'private diagnostic', errorCode: 'METADATA_REPORT_STALE', operationId: 'rebuild-stale' })
   metadata.check.mockResolvedValueOnce({ value: fresh })
   const { root } = await mount(metadata)
-  await vi.waitFor(() => expect(control(root, 'rebuild')?.disabled).toBe(false))
+  await vi.waitFor(() => expect(checkbox(root, 'launch')?.disabled).toBe(false))
+  checkbox(root, 'launch').click()
+  await nextTick()
   control(await confirmDialog(root, 'rebuild'), 'confirm').click()
   await vi.waitFor(() => expect(notice('报告已过期，请重新校验并查看新报告后继续。 [诊断 rebuild-stale]')).toBeDefined())
   expect(control(root, 'rebuild').disabled).toBe(true)
   expect(control(root, 'restart')).toBeNull()
   expect(root.textContent).not.toContain('private diagnostic')
 
+  // 新报告与新候选均使用不同标识，旧的选择不能自动带入。
   control(root, 'check').click()
-  await vi.waitFor(() => expect(control(root, 'rebuild').disabled).toBe(false))
+  await vi.waitFor(() => expect(checkbox(root, 'fresh-launch')?.disabled).toBe(false))
+  expect(control(root, 'rebuild').disabled).toBe(true)
+  expect(checkbox(root, 'fresh-launch').checked).toBe(false)
+  checkbox(root, 'fresh-launch').click()
+  await nextTick()
   control(await confirmDialog(root, 'rebuild'), 'confirm').click()
-  expect(metadata.rebuild.mock.calls).toEqual([[initial.reportId], [fresh.reportId]])
+  expect(metadata.rebuild.mock.calls).toEqual([
+    [{ reportId: initial.reportId, items: ['launch'] }],
+    [{ reportId: fresh.reportId, items: ['fresh-launch'] }],
+  ])
 })

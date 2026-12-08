@@ -1,6 +1,7 @@
-//! 备份和恢复必须各自保护目标文件，包括错放的备份、原件损坏和暂存写入失败。
+//! 备份和恢复必须各自保护目标文件，包括错放的备份、原件损坏和发布失败。
 
 use super::*;
+use std::{collections::BTreeSet, ffi::OsString};
 
 /// 现行版本保留原始换行和排版；原件损坏时仍能从备份恢复，其他作用域保持独立。
 #[test]
@@ -24,8 +25,7 @@ fn restores_exact_global_bytes_and_separate_game_settings() -> io::Result<()> {
     })?;
     seed(&fixture.global(), "broken")?;
     assert_eq!(config.restore(Scope::Global)?[LANGUAGE], "fr");
-    let restored = fs::read_to_string(fixture.global())?;
-    assert_eq!(restored, text);
+    assert_bytes(&fixture.global(), text.as_bytes())?;
     // 先恢复全局再恢复游戏，中间读取一次才能观察到是否误改了游戏配置。
     assert_eq!(config.load(game)?[INSTALL_DIR], "/new");
     assert_eq!(config.restore(game)?, saved_game);
@@ -37,8 +37,8 @@ fn restores_exact_global_bytes_and_separate_game_settings() -> io::Result<()> {
 fn preserves_a_legacy_backup_and_upgrades_only_the_restored_file() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let game = Scope::Game("B");
-    let path = game.path(&fixture.0.root)?;
-    let backup = path.with_extension("bak");
+    fs::create_dir(fixture.0.root.join("games"))?;
+    let path = fixture.0.root.join("games/B.conf");
     let legacy = "version=1\ngame_id=B\ndirectory=/old\nextra=  x  \n";
     seed(&path, legacy)?;
     fixture.0.backup(game)?;
@@ -49,7 +49,7 @@ fn preserves_a_legacy_backup_and_upgrades_only_the_restored_file() -> io::Result
     assert_eq!(restored["extra"], "  x  ");
     let current = fs::read_to_string(&path)?;
     assert!(current.starts_with("version=2\n"));
-    assert_eq!(fs::read_to_string(backup)?, legacy);
+    assert_bytes(&path.with_extension("bak"), legacy.as_bytes())?;
     Ok(())
 }
 
@@ -59,7 +59,7 @@ fn invalid_sources_leave_the_destination_intact() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let config = &fixture.0;
     let scope = Scope::Game("A");
-    let path = scope.path(&config.root)?;
+    let path = config.root.join("games/A.conf");
     let backup = path.with_extension("bak");
     assert_eq!(config.backup(scope).unwrap_err().kind(), io::ErrorKind::NotFound);
     let active = config.load(scope)?;
@@ -82,33 +82,37 @@ fn invalid_sources_leave_the_destination_intact() -> io::Result<()> {
     Ok(())
 }
 
-/// 备份槽与正式文件各自可能写入失败，两种故障都不能覆盖已有数据。
 #[test]
-fn failed_publication_preserves_both_backup_and_live_file() -> io::Result<()> {
+// 同样的旧暂存名碰撞分别覆盖备份和恢复；两个方向都不能覆盖无关文件。
+fn backup_and_restore_leave_colliding_siblings_untouched() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let config = &fixture.0;
     let scope = Scope::Global;
-    let first = config.load(scope)?;
-    config.backup(scope)?;
     let path = fixture.global();
     let backup = path.with_extension("bak");
-    let original_backup = fs::read_to_string(&backup)?;
-    let current = config.save(scope, |fields| {
-        fields.insert(LANGUAGE.into(), "it".into());
+    with_colliding_siblings(&backup, |value| {
+        let original = format!("version=2\r\nlanguage=it\r\nopaque= {value} \r\n");
+        seed(&path, &original)?;
+        let live_inode = fs::metadata(&path)?.ino();
+        config.backup(scope)?;
+        assert_eq!(fs::read_to_string(&path)?, original);
+        assert_eq!(fs::metadata(&path)?.ino(), live_inode);
+        assert_eq!(fs::read_to_string(&backup)?, original);
+        assert_ne!(fs::metadata(&backup)?.ino(), live_inode);
+        Ok(())
     })?;
-    let stage = backup.with_added_extension("tmp");
-    fs::create_dir(&stage)?;
-    assert!(config.backup(scope).is_err());
-    assert_eq!(fs::read_to_string(&backup)?, original_backup);
-    fs::remove_dir(stage)?;
-    // 这次故障发生在恢复的提交点，备份本身应始终可读。
-    let stage = path.with_added_extension("tmp");
-    fs::create_dir(&stage)?;
-    assert!(config.restore(scope).is_err());
-    assert_eq!(config.load(scope)?, current);
-    fs::remove_dir(stage)?;
-    assert_eq!(config.restore(scope)?, first);
-    Ok(())
+
+    let original = fs::read_to_string(&backup)?;
+    let backup_inode = fs::metadata(&backup)?.ino();
+    with_colliding_siblings(&path, |_| {
+        seed(&path, "broken")?;
+        assert_eq!(config.restore(scope)?[LANGUAGE], "it");
+        assert_eq!(fs::read_to_string(&path)?, original);
+        assert_eq!(fs::read_to_string(&backup)?, original);
+        assert_eq!(fs::metadata(&backup)?.ino(), backup_inode);
+        assert_ne!(fs::metadata(&path)?.ino(), backup_inode);
+        Ok(())
+    })
 }
 
 /// 游戏文件被替换成指向全局配置的链接时，备份应拒绝读取，恢复只能替换链接本身。
@@ -116,36 +120,65 @@ fn failed_publication_preserves_both_backup_and_live_file() -> io::Result<()> {
 fn a_linked_live_file_cannot_overwrite_another_scope() -> io::Result<()> {
     let fixture = Fixture::new()?;
     let config = &fixture.0;
-    let global = config.load(Scope::Global)?;
-    let global_inode = fs::metadata(fixture.global())?.ino();
+    let (global, (global_bytes, global_inode)) = (config.load(Scope::Global)?, file_revision(&fixture.global())?);
+    // 对照文件既用于链接目标，又独立于待恢复的游戏内容。
     let game = Scope::Game("linked");
     let saved = config.load(game)?;
     config.backup(game)?;
-    let path = game.path(&config.root)?;
+    let path = config.root.join("games/linked.conf");
     fs::remove_file(&path)?;
-    std::os::unix::fs::symlink(fixture.global(), &path)?;
+    symlink(fixture.global(), &path)?;
     assert!(config.backup(game).is_err());
     assert_eq!(config.restore(game)?, saved);
     assert!(fs::symlink_metadata(&path)?.is_file());
     assert_eq!(config.load(Scope::Global)?, global);
     // 全局配置即使被相同内容替换，inode 的变化也能暴露这次跨作用域写入。
-    assert_eq!(fs::metadata(fixture.global())?.ino(), global_inode);
+    assert_unchanged(&fixture.global(), (&global_bytes, global_inode))?;
     Ok(())
 }
 
-/// 在临时文件写完后制造 rename 失败，既要清理暂存内容，也要保留预先存在的目标。
+/// 备份与还原均应在发布前拒绝非文件目标，原目录和内容不能被改动。
+fn blocked_by_directory(path: &Path, publish: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    fs::create_dir(path)?;
+    let marker = path.join("keep");
+    seed(&marker, "unrelated")?;
+    let inode = fs::symlink_metadata(path)?.ino();
+    let before = sibling_names(path)?;
+    assert_eq!(publish().unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    let retained = fs::symlink_metadata(path)?;
+    assert!(retained.is_dir());
+    assert_eq!(retained.ino(), inode);
+    assert_eq!(fs::read_to_string(&marker)?, "unrelated");
+    // 私有暂存名不固定，检查整个父目录是否留下了新条目。
+    assert_eq!(sibling_names(path)?, before);
+    fs::remove_file(marker)?;
+    fs::remove_dir(path)
+}
+
+fn sibling_names(path: &Path) -> io::Result<BTreeSet<OsString>> {
+    fs::read_dir(path.parent().unwrap())?.map(|entry| entry.map(|entry| entry.file_name())).collect()
+}
+
+// 拒绝目录目标后，同一个源仍能完成发布，不需重新生成或升级备份。
 #[test]
-fn failed_rename_cleans_the_stage_and_allows_a_new_backup() -> io::Result<()> {
+fn failed_publication_preserves_source_and_destination_and_allows_retry() -> io::Result<()> {
     let fixture = Fixture::new()?;
+    let config = &fixture.0;
     let scope = Scope::Global;
-    fixture.0.load(scope)?;
-    let backup = fixture.global().with_extension("bak");
-    fs::create_dir(&backup)?;
-    assert!(fixture.0.backup(scope).is_err());
-    assert!(backup.is_dir());
-    assert!(!backup.with_added_extension("tmp").try_exists()?);
-    fs::remove_dir(&backup)?;
-    fixture.0.backup(scope)?;
-    assert!(backup.is_file());
+    let live = fixture.global();
+    let backup = live.with_extension("bak");
+    let legacy = "version=1\nlocale=it\n";
+    seed(&live, legacy)?;
+    let live_inode = fs::metadata(&live)?.ino();
+    blocked_by_directory(&backup, || config.backup(scope))?;
+    assert_unchanged(&live, (legacy.as_bytes(), live_inode))?;
+
+    config.backup(scope)?;
+    let backup_inode = fs::metadata(&backup)?.ino();
+    fs::remove_file(&live)?;
+    blocked_by_directory(&live, || config.restore(scope).map(drop))?;
+    assert_eq!(fs::read_to_string(&backup)?, legacy);
+    assert_eq!(fs::metadata(&backup)?.ino(), backup_inode);
+    assert_eq!(config.restore(scope)?[LANGUAGE], "it");
     Ok(())
 }

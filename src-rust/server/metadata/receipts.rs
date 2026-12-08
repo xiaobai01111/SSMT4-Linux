@@ -33,34 +33,23 @@ pub(crate) fn prepare_change((kind, key): (&str, &str), before: Option<&Value>, 
     super::prepare_batch(&[super::Delta { kind, key, before, after }])
 }
 
-// 可信指针与只读历史必须随所属事务一并提交；旧上一代等提交后才可回收。
-pub(super) fn advance(db: &Connection, (kind, key): (&str, &str), target: Option<&str>) -> io::Result<Option<String>> {
-    let old = point(db, (kind, key), target)?;
-    if super::history::is_kind(kind) {
-        archive(db, (kind, key), target)?;
-    }
-    Ok(old)
-}
-
-// 重建后的活动历史可以为空，但不能为此在原有只读档案中虚构一次用户删除。
+// 切换可信指针后，旧上一代等事务提交后才可回收。
 pub(super) fn point(db: &Connection, (kind, key): (&str, &str), target: Option<&str>) -> io::Result<Option<String>> {
     let old = lookup(db, "SELECT previous FROM heads WHERE kind=? AND key=?", [kind, key])?.flatten();
+    // 已损坏的登记不能作为外键写回上一代；未登记的原始文件既不接管也不删除。
     const ADVANCE: &str = "INSERT INTO heads(kind,key,current,generation) VALUES(?1,?2,?3,1)
-         ON CONFLICT(kind,key) DO UPDATE SET previous=current,current=excluded.current,
+         ON CONFLICT(kind,key) DO UPDATE SET previous=(SELECT digest FROM objects WHERE digest=heads.current),current=excluded.current,
          generation=generation+1,result='consistent' WHERE current IS NOT excluded.current";
     let moved = db.execute(ADVANCE, params![kind, key, target]).map_err(sql)?;
     Ok(old.filter(|_| moved != 0))
 }
 
-fn archive(db: &Connection, (kind, key): (&str, &str), target: Option<&str>) -> io::Result<()> {
-    // 历史顺序属于宿主索引；从不把这些行写回活动业务库。
-    let inserted = db.execute("INSERT OR IGNORE INTO archive(kind,key,digest) VALUES(?,?,?)", params![kind, key, target]);
-    inserted.map(drop).map_err(sql)
-}
-
 /// 源提交之后只暴露固定诊断；底层错误可能携带本机路径或私有业务值。
 pub(crate) fn unprotected(_cause: io::Error) -> io::Error {
-    io::Error::other(crate::UiIssue::new("METADATA_SAVE_UNPROTECTED", "数据已保存，恢复点尚未确认；请重新校验，不要重复保存"))
+    io::Error::other(crate::UiIssue::new(
+        "METADATA_SAVE_UNPROTECTED",
+        "数据已保存，恢复点尚未确认。请退出并重新打开启动器核对，不要重复保存。",
+    ))
 }
 
 /// 没有准备凭据表示此调用未受跟踪，不把一次普通回读误认成业务提交。

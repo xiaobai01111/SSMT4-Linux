@@ -51,7 +51,7 @@ test('浏览器能查看依赖用途，但没有检测、下载或安装操作',
   // 浏览器没有可信的宿主桥，深链接仍可读，但不能声称本机满足要求。
   const { root } = await mountSurface(SettingsView, { path: '/settings?section=dependency-check' })
   const page = root.querySelector('section[aria-labelledby="settings-page-heading"]')!
-  expect(page.querySelector('[role="status"]')?.textContent).toBe(t('settings.dependencies.desktopOnly'))
+  await vi.waitFor(() => expect(page.querySelector('[role="status"]')?.textContent).toBe(t('settings.dependencies.desktopOnly')))
   expect([...page.querySelectorAll('.badge')].map(badge => badge.textContent))
     .toEqual(Array.from({ length: 15 }, () => t('settings.dependencies.unknown')))
   expect(page.querySelector('button, a')).toBeNull()

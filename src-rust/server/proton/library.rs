@@ -63,6 +63,7 @@ pub(super) struct Library {
     pub published_root: File,
     pub published_path: PathBuf,
     pub kind: Kind,
+    pub(super) _layout: File,
 }
 
 impl Library {

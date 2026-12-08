@@ -64,21 +64,20 @@ fn retire_launcher(conn: &Connection, job: &DownloadJob, release: &str) -> rusql
         AND json_extract(record,'$.release_id')=?3 AND json_extract(record,'$.filename')=?4
         AND json_extract(record,'$.size')=(SELECT total_bytes FROM install_history WHERE job_id=?1) RETURNING job_id";
     conn.query_row(remove, params![job.job_id, launcher_installer::KIND, release, job.name], |_| Ok(()))?;
-    if job.phase != "complete" {
-        // 触发器已封存终态；失败和取消用传输器的最后读数，不把早期采样当成最终进度。
-        conn.query_row(
-            "UPDATE task_stages SET received=?3 WHERE job_id=?1 AND phase=?2 RETURNING sequence",
-            params![job.job_id, job.phase, db_size(job.received)?],
-            |_| Ok(()),
-        )?;
+    if job.phase == "complete" {
+        return Ok(());
     }
-    Ok(())
+    // 触发器已封存终态；失败和取消用传输器的最后读数，不把早期采样当成最终进度。
+    conn.query_row(
+        "UPDATE task_stages SET received=?3 WHERE job_id=?1 AND phase=?2 RETURNING sequence",
+        params![job.job_id, job.phase, db_size(job.received)?],
+        |_| Ok(()),
+    )
 }
 
 impl Store {
     // 传输已停止；身份交接、可见索引和最后的字节读数须随同一份回执提交。
     pub(in super::super) fn settle_download(&mut self, job: &DownloadJob, retire: impl FnOnce()) -> io::Result<()> {
-        use crate::server::metadata::history::{Changes, Key};
         let (kind, release) = match &job.subject {
             Subject::Migoto(release) => ("migoto", release),
             Subject::LauncherInstaller(release) => (launcher_installer::KIND, release),
@@ -86,22 +85,19 @@ impl Store {
         };
         let total = job.total.map(db_size).transpose().map_err(io::Error::other)?;
         let args = params![job.job_id, kind, release, job.phase, job.name, total, job.error];
-        let change = self
-            .db
+        self.db
             .write_transaction(|tx| {
-                let before = Changes::track(tx, Key::Job(job.job_id))?;
                 if tx.execute(INSERT, args)? != 1 {
                     return Err(rusqlite::Error::QueryReturnedNoRows.into());
                 }
                 if kind == launcher_installer::KIND {
                     retire_launcher(tx, job, release)?;
                 }
-                Ok(before.prepare_commit(tx)?)
+                Ok(())
             })
             .map_err(io::Error::other)?;
-        let protection = change.finish(&self.db);
         retire();
-        protection
+        Ok(())
     }
 
     // 已清除的回执仍可用于复用；文件是否属于这个版本由调用方验证。
@@ -171,12 +167,15 @@ impl DownloadJob {
     }
 }
 
+pub(super) fn revision(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("SELECT revision FROM download_history_state WHERE singleton=1", [], crate::server::database::first_column)
+}
+
 // 读事务把空页也绑定到确切的清除世代；
 // 不能用两条各自自动提交的查询拼接结果。
 pub(super) fn page(conn: &mut Connection, cursor: Option<i64>) -> rusqlite::Result<(Vec<DownloadJob>, i64)> {
     let tx = conn.transaction()?;
-    let revision =
-        tx.query_row("SELECT revision FROM download_history_state WHERE singleton=1", [], crate::server::database::first_column)?;
+    let revision = revision(&tx)?;
     let items = visible_page(&tx, cursor)?;
     let committed = tx.commit();
     committed.map(|()| (items, revision))

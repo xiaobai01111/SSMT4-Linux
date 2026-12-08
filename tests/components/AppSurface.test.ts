@@ -17,7 +17,7 @@ test('读取开始状态前后都不挂载业务页，直接访问与后续导�
   const list = vi.fn()
   const { root, router } = await mountSurface(App, {
     path: '/settings?section=general',
-    globals: { ssmt4Desktop: { onboarding: () => result.promise, resourceMissing: true, resourceCheck, downloads: { list } } },
+    globals: { ssmt4Desktop: { databaseReady: true, onboarding: () => result.promise, resourceMissing: true, resourceCheck, downloads: { list } } },
   })
   expect(root.querySelector('nav, .settings, .welcome')).toBeNull()
   // 就算宿主同时报告资源异常，引导也不能弹出跳转设置的业务入口。
@@ -121,7 +121,7 @@ test('仅收到开发库已完成回执才恢复下载订阅并保留启动深�
   const result = Promise.withResolvers<{ status: 'completed', version: string }>()
   const list = vi.fn().mockResolvedValue({ value: { items: [], nextCursor: null, historyRevision: '1' } })
   const { root, router } = await mountSurface(App, {
-    path: '/about', globals: { ssmt4Desktop: { onboarding: () => result.promise, downloads: { list } } },
+    path: '/about', globals: { ssmt4Desktop: { databaseReady: true, onboarding: () => result.promise, downloads: { list } } },
   })
   expect(root.querySelector('nav, .welcome')).toBeNull()
   expect(list).not.toHaveBeenCalled()
@@ -220,4 +220,21 @@ test('启动目录复核失败时保持恢复入口，并允许从设置读取�
   dialog.querySelector<HTMLAnchorElement>('a')!.click()
   await vi.waitFor(() => expect(root.querySelector('dialog')).toBeNull())
   expect(resourceCheck.mock.calls).toEqual([['read'], ['read']])
+})
+
+test('切换路由路径时归零顶层内容区滚动位置，同页查询切换保持当前位置', async () => {
+  const { root, router } = await mountSurface(App, {
+    path: '/library',
+    globals: { ssmt4Desktop: { homeGames: async () => ({ ids: [], selected: null }), gameResources: { list: async () => [] } } },
+  })
+  const main = root.querySelector<HTMLElement>('.app__main')!
+  main.scrollTop = 240
+  // 同页查询参数变更不重置主内容区滚动，避免筛选或定位时跳回顶部。
+  await router.push('/library?view=all')
+  await nextTick()
+  expect(main.scrollTop).toBe(240)
+  // 离开当前路径进入另一页面时归零，避免沿用上一页的滚动位移。
+  await router.push('/about')
+  await nextTick()
+  expect(main.scrollTop).toBe(0)
 })

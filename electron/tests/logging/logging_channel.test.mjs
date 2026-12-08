@@ -91,6 +91,7 @@ test('有效的应用层错误回执不会错配下一次发送', async () => {
     peer.reply(`${status}\n`)
     await rejected
   }
+  // 成功回执必须对应新发送，不能沿用上一条失败的状态。
   const accepted = channel.send(entry)
   const sent = await nextEvent(peer)
   assert.deepEqual(sent, entry)
@@ -175,6 +176,19 @@ test('拒绝协议未发送的额外回执和超出帧长的记录', async () =>
   // 成对确认只允许一个回执，第二个不能缓冲为未来请求的确认。
   peer.reply('ok\nok\n')
   await interrupted
+  assert.equal(await peer.closed, false)
+})
+
+test('损坏的管理回执不回显正文，已发送的操作仍记为未确认', async () => {
+  const peer = writer()
+  peer.reply(hello)
+  const channel = await connectLogChannel(peer, { timeouts })
+  const result = assert.rejects(channel.request('storagePolicy', {}), {
+    message: '原生日志回执无效', captureKind: 'writerUnavailable', delivery: 'unconfirmed',
+  })
+  await nextEvent(peer)
+  peer.reply('private_socket_reply_input\n')
+  await result
   assert.equal(await peer.closed, false)
 })
 

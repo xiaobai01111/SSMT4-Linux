@@ -1,4 +1,5 @@
 import { diagnosticSuffix, handledFailure } from '@/diagnostics/operations'
+import { volumeReason } from '@/shared/metadata-status'
 import { showNotification } from '@/features/feedback/notifications'
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef } from 'vue'
@@ -22,6 +23,8 @@ const storageKeys = {
 type StorageFailure = Pick<StorageSnapshot, 'error' | 'errorCode' | 'errorParams' | 'operationId'>
 
 function localizedStorageError({ errorCode, errorParams }: StorageFailure, t: UiTranslator) {
+  const volume = volumeReason(errorCode)
+  if (volume) return t(volume)
   if (!errorCode || !Object.hasOwn(storageKeys, errorCode)) return
   const [key, parameter] = storageKeys[errorCode as keyof typeof storageKeys]
   if (!parameter) return t(key)

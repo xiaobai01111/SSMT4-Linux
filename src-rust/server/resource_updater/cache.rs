@@ -1,7 +1,7 @@
 //! 资源恢复记录以目录锁为边界。只读单个、私有的普通文件，不跟随链接或跨挂载。
 
 use super::invalid;
-use crate::server::filesystem::{descriptor, open_existing};
+use crate::server::{filesystem::descriptor, task_cache::open_business_path};
 use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags, openat2, statat, unlinkat};
 use std::{
     fs::{File, Metadata},
@@ -45,7 +45,7 @@ pub(in crate::server) fn metadata_pending(data: &File) -> io::Result<bool> {
 
 /// 复制数据目录会改变 inode，不能在未完成的游戏发布或整树恢复期间切换布局。
 pub(crate) fn check_relocation(old_data: &Path) -> io::Result<()> {
-    let Some(data) = optional(open_existing(old_data))? else {
+    let Some(data) = optional(open_business_path(old_data))? else {
         return Ok(());
     };
     let Some(cache) = recovery_dir(&data)? else {

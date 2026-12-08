@@ -94,7 +94,8 @@ fn rust_unwind_uses_the_existing_global_file() -> TestResult {
     assert!(!result.status.success());
     let logs = fs::read_to_string(session_path(home.path())?)?;
     assert!(logs.contains("刚完成读取配置"));
-    assert!(logs.contains("ERROR [core.panic] Rust 线程发生 panic：password=fixture-panic"));
+    assert!(logs.contains("ERROR [core.panic] Rust 线程发生 panic：[REDACTED]"));
+    assert!(!logs.contains("fixture-panic"));
     assert!(!logs.contains("panicked at"));
     Ok(())
 }

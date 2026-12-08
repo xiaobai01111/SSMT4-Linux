@@ -2,6 +2,11 @@
 
 use crate::logging::{Event, Level, format::MAX_EVENT_BYTES};
 use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, Sender, bounded};
+use rustix::{
+    fd::OwnedFd,
+    fs::{self, FileType, Mode, OFlags},
+    net::{self, SendFlags},
+};
 use std::{
     io::{self, Write},
     sync::LazyLock,
@@ -27,6 +32,48 @@ pub(super) fn flush(deadline: Instant) -> io::Result<()> {
         return Ok(());
     };
     tx.as_ref().map_err(|error| io::Error::from(error.kind()))?.flush(deadline)
+}
+
+pub(in super::super) enum PanicPipe {
+    // Cargo 等调用方使用 FIFO，Electron 的子进程管道则是 Unix socket。
+    Fifo(OwnedFd),
+    Socket(io::Stderr),
+}
+
+impl PanicPipe {
+    pub(in super::super) fn for_stderr() -> io::Result<Option<Self>> {
+        let stderr = io::stderr();
+        let status = fs::fstat(&stderr)?;
+        let pipe = match FileType::from_raw_mode(status.st_mode) {
+            FileType::Socket => Self::Socket(stderr),
+            // 重新打开 FIFO 取得独立文件描述，不能改动继承的 stderr 状态。
+            FileType::Fifo => {
+                let fd = fs::open("/proc/self/fd/2", OFlags::WRONLY | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty())?;
+                Self::Fifo(fd)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(pipe))
+    }
+
+    pub(in super::super) fn emit(&self, event: Event) -> io::Result<()> {
+        // 留在进程中等异步转发或获取 stderr 锁都可能丢帧甚至死锁。
+        // 帧含分隔换行并不超过 Linux PIPE_BUF；避免与上一段原始 stderr 拼成同一行。
+        let mut bytes = vec![b'\n'];
+        if !encode_frame(event, &mut bytes, 4096) {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        // socket 只对此次发送设非阻塞；对端已关闭时也不改变原 panic 的退出方式。
+        let written = match self {
+            Self::Fifo(fd) => rustix::io::write(fd, &bytes),
+            Self::Socket(fd) => net::send(fd, &bytes, SendFlags::DONTWAIT | SendFlags::NOSIGNAL),
+        }?;
+        // 不补发碎片：部分写入不是成功交付，且异常线程不能等待管道可写。
+        if written != bytes.len() {
+            return Err(io::ErrorKind::WriteZero.into());
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct Relay(Sender<Frame>);
@@ -83,8 +130,10 @@ struct Device<W> {
 }
 
 impl<W: Write> Device<W> {
+    // 复用写入缓冲区，前一条帧的残片不得进入下一次编码。
     fn deliver(&mut self, event: Event) {
-        if self.offline.is_some() || !encode_frame(event, &mut self.buffer) {
+        self.buffer.clear();
+        if self.offline.is_some() || !encode_frame(event, &mut self.buffer, MAX_EVENT_BYTES) {
             return;
         }
         // 只保存第一次真实设备错误，继续接收屏障直到确认退出。
@@ -100,13 +149,11 @@ impl<W: Write> Device<W> {
     }
 }
 
-// 复用写入缓冲区，前一条帧的残片不得进入下一次编码。
 // JSON 保留原文；终端控制与单行转义由接收端统一处理。
-fn encode_frame(event: Event, bytes: &mut Vec<u8>) -> bool {
-    bytes.clear();
+fn encode_frame(event: Event, bytes: &mut Vec<u8>, limit: usize) -> bool {
     let result = serde_json::to_writer(&mut *bytes, &event);
     // 超长帧不能截断成无效 JSON，等待下一条完整事件。
-    if result.is_err() || bytes.len() >= MAX_EVENT_BYTES {
+    if result.is_err() || bytes.len() >= limit {
         return false;
     }
     bytes.push(b'\n');

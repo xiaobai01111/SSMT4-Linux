@@ -1,11 +1,13 @@
 //! 一个 Process 独占一个子进程组，组长负责正常关停自己的工作进程。
 
+use super::window_signal;
 use rustix::io::{Errno, retry_on_intr};
 use rustix::process::{
     Pid, Signal, WaitId, WaitIdOptions, WaitOptions, kill_process, kill_process_group, set_child_subreaper, waitid, waitpgid,
 };
 use ssmt4_linux::logging::{Event, Level, Logger};
 use std::io;
+use std::os::unix::net::UnixStream;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::{Child, Command, ExitStatus};
 use std::thread;
@@ -25,6 +27,7 @@ pub(super) struct Process<'a> {
     child: Child,
     program: String,
     logger: &'a Logger,
+    window: Option<UnixStream>,
     // 一旦 wait 回收了组长便只使用缓存状态，不能再向这个数字 PID 发送信号。
     status: Option<ExitStatus>,
 }
@@ -38,7 +41,11 @@ impl<'a> Process<'a> {
         // 只记程序与 PID，不记录参数和环境变量中的用户数据。
         let started = Event::new(Level::Debug, ("desktop", "child_started"), &format!("已启动 {program}（PID {}）", child.id()));
         let _ = logger.rust(started);
-        Ok(Self { child, program, logger, status: None })
+        Ok(Self { child, program, logger, window: None, status: None })
+    }
+
+    pub(super) fn attach_window(&mut self, socket: UnixStream) {
+        self.window = Some(socket);
     }
 
     pub(super) fn poll_exit(&mut self) -> io::Result<Option<ExitStatus>> {
@@ -84,8 +91,14 @@ impl<'a> Process<'a> {
             return Ok(());
         }
         let group = Pid::from_child(&self.child);
-        // 不向仍由活着的 Chromium 管理的 GPU、网络进程或 zygote 广播信号。
-        signal(kill_process(group, Signal::TERM))?;
+        // 窗口自己协调页面封存；不要用 TERM 让 Chromium 抢先拆除渲染器。
+        if let Some(window) = &self.window {
+            if let Err(error) = window_signal::request_close(window) {
+                self.report(&error);
+            }
+        } else {
+            signal(kill_process(group, Signal::TERM))?;
+        }
         let deadline = Instant::now() + GRACE;
         while Instant::now() < deadline {
             if let Some(status) = self.poll_exit()? {
@@ -106,8 +119,8 @@ impl<'a> Process<'a> {
     }
 
     fn stopped_status(&self, status: ExitStatus) -> io::Result<()> {
-        // 启动很早时应用可能还没安装 TERM 处理器，内核按默认动作终止也属于此次请求。
-        if status.success() || status.signal() == Some(libc::SIGTERM) {
+        // 无窗口套接字的服务在安装 TERM 处理器前可按内核默认动作退出。
+        if status.success() || (self.window.is_none() && status.signal() == Some(libc::SIGTERM)) {
             return Ok(());
         }
         Err(io::Error::other(format!("{} 关闭时异常退出（{status}）", self.program)))

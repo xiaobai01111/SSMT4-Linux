@@ -21,6 +21,7 @@ pub(in crate::server) struct Disk {
 enum Layout {
     Writable { cache: File, active: Option<Active> },
     Worktree { _config: Option<Config> },
+    Observed,
 }
 
 struct Active {
@@ -32,7 +33,7 @@ struct Active {
 impl Disk {
     pub(super) fn games(&self) -> io::Result<File> {
         // 数据目录已重定位时仍以当前资源根句柄为准。
-        if self.is_worktree() {
+        if !matches!(self.layout, Layout::Writable { .. }) {
             return Self::open_directory(&self.root, "Game");
         }
         open_child(&self.root, Path::new("Game"))
@@ -71,9 +72,13 @@ impl Disk {
     }
 
     pub(super) fn worktree(path: &Path, config: Option<Config>) -> io::Result<Self> {
+        Self::open_worktree(path, config, File::lock_shared)
+    }
+
+    fn open_worktree(path: &Path, config: Option<Config>, lock: fn(&File) -> io::Result<()>) -> io::Result<Self> {
         let root =
             open_existing(path).map_err(|error| io::Error::new(error.kind(), format!("无法打开资源工作树 {}：{error}", path.display())))?;
-        root.lock_shared()?;
+        lock(&root)?;
         Ok(Self { root, layout: Layout::Worktree { _config: config } })
     }
 
@@ -82,7 +87,7 @@ impl Disk {
     }
 
     pub(super) fn require_writable(&self) -> io::Result<()> {
-        if self.is_worktree() {
+        if !matches!(self.layout, Layout::Writable { .. }) {
             return Err(super::worktree_read_only());
         }
         Ok(())
@@ -117,21 +122,64 @@ impl Disk {
     pub(super) fn cache(&self) -> io::Result<File> {
         match &self.layout {
             Layout::Writable { cache, .. } => cache.try_clone(),
-            Layout::Worktree { .. } => Err(super::worktree_read_only()),
+            Layout::Worktree { .. } | Layout::Observed => Err(super::worktree_read_only()),
         }
     }
 
-    pub fn current(config: Config) -> io::Result<Self> {
+    /// 只锁定已经发布的资源，不创建目录、处理缓存日志或播种。
+    pub(super) fn observe(data: &Path) -> io::Result<Self> {
+        Self::observe_with(data, File::lock_shared)
+    }
+
+    // Metadata 不等待活动资源写者；下一轮扫描再核对该游戏的声明。
+    pub(super) fn try_observe(data: &Path) -> io::Result<Self> {
+        Self::observe_with(data, crate::server::metadata::configuration::try_read_lock)
+    }
+
+    fn observe_with(data: &Path, lock: fn(&File) -> io::Result<()>) -> io::Result<Self> {
         if let Some(path) = crate::development_resources() {
-            return Self::worktree(path, Some(config));
+            return Self::open_worktree(path, None, lock);
         }
-        let dirs = UserDirs::current()?;
-        let data = dirs.open_data_dir()?;
+        let data = open_existing(data)?;
+        loop {
+            let root = Self::open_directory(&data, "resource")?;
+            lock(&root)?;
+            let disk = Self { root, layout: Layout::Observed };
+            if disk.named(&data)? {
+                return Ok(disk);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn current(config: Config) -> io::Result<Self> {
+        Self::open_current(config, true)
+    }
+
+    pub(super) fn open_current(config: Config, wait: bool) -> io::Result<Self> {
+        Self::open_current_in(config, wait, None)
+    }
+
+    pub(super) fn open_current_in(config: Config, wait: bool, data: Option<File>) -> io::Result<Self> {
+        if let Some(path) = crate::development_resources() {
+            let lock = if wait { File::lock_shared } else { crate::server::metadata::configuration::try_read_lock };
+            return Self::open_worktree(path, Some(config), lock);
+        }
+        let data = match data {
+            Some(data) => data,
+            None => UserDirs::current()?.open_data_dir()?,
+        };
+        Self::open_active(config, wait, data)
+    }
+
+    // 此时已固定主数据根；重试只重开资源名，不重新解析布局。
+    fn open_active(config: Config, wait: bool, data: File) -> io::Result<Self> {
         let cache = crate::server::task_cache::child(&data, OsStr::new("cache"))?;
         loop {
             let root = open_child(&data, Path::new("resource"))?;
             let records = crate::server::task_cache::child(&cache, OsStr::new("resource"))?;
-            let disk = Self::lock(root, records)?;
+            // 窗口启动只尝试拿锁，不能在复查之后又阻塞在同一资源目录或恢复缓存上。
+            let disk = if wait { Self::lock(root, records)? } else { Self::try_lock(root, records)?.ok_or(io::ErrorKind::WouldBlock)? };
             // 等锁期间全量重建可能原子替换根。只把仍有活动名字的 inode 交给业务层。
             if disk.named(&data)? {
                 return Ok(disk.with_data(data, Some(config)));
@@ -164,7 +212,7 @@ impl Disk {
         match &self.layout {
             Layout::Writable { active: Some(active), .. } => Ok(&active.data),
             Layout::Writable { active: None, .. } => Err(super::invalid("暂存资源目录没有活动布局")),
-            Layout::Worktree { .. } => Err(super::worktree_read_only()),
+            Layout::Worktree { .. } | Layout::Observed => Err(super::worktree_read_only()),
         }
     }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { handledFailure, pollRecovered } from '../../../src/diagnostics/operations.ts'
+import { configPublicationNotice, configReadOnlyNotice, handledFailure, pollRecovered } from '../../../src/diagnostics/operations.ts'
 
 test('配置解析错误保留原文，宿主回执和重复轮询复用原始编号', t => {
   const events = []
@@ -35,4 +35,15 @@ test('配置解析错误保留原文，宿主回执和重复轮询复用原始�
   pollRecovered('game_status', fields)
   assert.notEqual(poll(), first)
   assert.equal(events.length, 3)
+})
+
+test('只读拒绝和发布未同步不混淆，包装回执仍保留原始诊断号', () => {
+  const reply = { error: 'native config refusal', operationId: '1-18e-aa', errorCode: 'CONFIG_READ_ONLY' }
+  const error = new Error(reply.error, { cause: reply })
+  // 只读拒绝没有发布过配置，即使已经包装成异常也不是同步警告。
+  assert.equal(configPublicationNotice(error), undefined)
+  assert.equal(handledFailure('preferences_save', error, configReadOnlyNotice(error)), 'configSave.readOnly [诊断 1-18e-aa]')
+  const published = { ...reply, errorCode: 'CONFIG_PUBLISHED_UNSYNCED' }
+  assert.equal(configReadOnlyNotice(published), undefined)
+  assert.equal(configPublicationNotice(published), 'configSave.unsynced')
 })

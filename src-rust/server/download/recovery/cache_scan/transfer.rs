@@ -2,10 +2,10 @@
 //! 盘点不构建调度索引，也不执行恢复。
 
 use super::super::{
-    DownloadSpec, Frozen, Phase, Record, Slot, Stage, TaskId, TransferJournal, cache, game_members, identity, index, invalid, ledger,
-    reconcile, request, retry, version_jobs,
+    DownloadSpec, Frozen, Phase, Record, Slot, Stage, TaskId, TransferJournal, cache, game_members, index, invalid, ledger, reconcile,
+    request, retry, version_jobs,
 };
-use crate::server::filesystem::descriptor;
+use crate::server::filesystem::{descriptor, storage_volume};
 use std::{
     fs::{self, File},
     io::{self, BufReader},
@@ -102,7 +102,7 @@ impl CacheTransfer {
         // 下载层只能证明这份独占正文和冻结请求的归属。
         let matches = Some(proof.length) == self.spec.expected_length
             && self.spec.sha256.is_none_or(|hash| hash == proof.digest && proof.integrity == super::super::super::Integrity::Verified);
-        Ok(matches && file.metadata()?.len() == proof.length && self.record.stage.as_ref().map(|stage| stage.data) == Some(identity(file)?))
+        Ok(matches && file.metadata()?.len() == proof.length && self.record.stage_matches(file)?)
     }
 
     pub(crate) fn staged_payload(&self) -> io::Result<Option<(PathBuf, File)>> {
@@ -158,7 +158,7 @@ impl CacheTransfer {
     pub(crate) fn payloads(&self, parent: &File, mut visit: impl FnMut(PathBuf, &File) -> io::Result<()>) -> io::Result<()> {
         // 同一个目录 inode 才有权解释发布和暂存名，
         // 已经移入正式游戏的目录由调用方排除。
-        if identity(parent)? != self.record.location.0 {
+        if !storage_volume::matches(parent, self.record.location.0)? {
             return Err(invalid("子传输正文父目录已换绑"));
         }
         if let Some(file) = self.published(parent)? {

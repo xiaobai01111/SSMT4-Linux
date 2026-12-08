@@ -25,8 +25,9 @@ mod tests;
 mod update;
 
 use crate::server::{
-    config::{Config, DATABASE_FILE},
-    database::Database,
+    StartupResources,
+    config::Config,
+    database::{self, Database},
     resource_version::ResourceVersion,
 };
 pub(crate) use cache::check_relocation;
@@ -86,15 +87,26 @@ impl Store {
     }
 
     pub(super) fn access_user() -> io::Result<Access> {
-        // 先选择配置与数据库，目录迁移的租约随后交给 Disk。
+        use crate::server::filesystem::{UserDirs, locations};
+        // 与桌面首启按同一次序取锁，避免并发入口把另一个进程刚创建的空库当成原库。
+        let startup = locations::startup_gate()?;
+        let _layout = locations::writer_session()?;
+        // 独立配置盘上的数据库也不能先于资源写入所需的数据根核验而迁移。
+        let data = if crate::development_resources().is_some() { None } else { Some(UserDirs::current()?.open_data_dir()?) };
         let config = Config::for_user()?;
-        let db = Database::open_at(&config.directory().join(DATABASE_FILE)).map_err(io::Error::other)?;
-        Self::with_database(config, db)
+        let db = database::for_config(&config)?;
+        // 只串行化库的打开与迁移；等待资源锁或执行发布时不占用启动锁。
+        drop(startup);
+        Self::access_parts(Disk::open_current_in(config, true, data)?, db, Path::new(templates::BUNDLE))
     }
 
-    // 原生启动入口已完成 Config 与 Database 初始化，可以复用同一个连接。
-    pub(super) fn with_database(config: Config, db: Database) -> io::Result<Access> {
-        Self::access_parts(Disk::current(config)?, db, Path::new(templates::BUNDLE))
+    // 只将获取目录租约时的争用交给下次复查；实际播种或回读的失败仍是业务错误。
+    pub(super) fn startup(config: Config, db: &mut Database, wait: bool) -> io::Result<StartupResources> {
+        let disk = match Disk::open_current(config, wait) {
+            Err(e) if !wait && e.kind() == io::ErrorKind::WouldBlock => return Ok(StartupResources::Busy),
+            result => result?,
+        };
+        Store::access_parts(disk, db, Path::new(templates::BUNDLE))?.prepare_startup()
     }
 
     // 隔离测试显式提供锁定根与 SQLite；与常规业务一样只接收就绪 Store。
@@ -196,19 +208,12 @@ impl<D> Access<D> {
     }
 }
 
-impl Access {
+impl<D: BorrowMut<Database>> Access<D> {
     /// 启动时仍可使用用户数据库。缺失态不进入任何可能播种分发文件的业务接口。
-    pub(super) fn prepare_startup(&mut self) -> io::Result<bool> {
+    pub(super) fn prepare_startup(&mut self) -> io::Result<StartupResources> {
         match self {
-            Self::Ready(store) => store.initialize_games().map(|()| false),
-            Self::Missing(..) => Ok(true),
-        }
-    }
-
-    pub(super) fn into_database(self) -> Database {
-        match self {
-            Self::Ready(store) => store.into_database(),
-            Self::Missing(_, db) => db,
+            Self::Ready(store) => store.initialize_games().map(|()| StartupResources::Ready),
+            Self::Missing(..) => Ok(StartupResources::Missing),
         }
     }
 }

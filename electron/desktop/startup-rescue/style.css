@@ -1,0 +1,24 @@
+:root {
+  color-scheme: light dark;
+  --color-base-100: light-dark(#fff, #171920);
+  --color-base-200: light-dark(#f4f5f8, #20232c);
+  --color-base-300: light-dark(#d6d9e2, #373d4a);
+  --color-base-content: light-dark(#222531, #eef0f5);
+  --border: 1px;
+  --radius-box: .75rem;
+  --radius-field: .45rem;
+  --size-field: .25rem;
+  background: var(--color-base-200);
+  color: var(--color-base-content);
+  font: 15px/1.5 system-ui, sans-serif;
+}
+
+body { margin: 1rem; }
+main, dialog { background: var(--color-base-100); color: inherit; }
+.card-body { padding: 1.25rem; }
+h1, h2, .card-body p { margin: 0; }
+summary { cursor: pointer; }
+pre { white-space: pre-wrap; overflow-wrap: anywhere; margin: .5rem 0 0; }
+dialog { border: var(--border) solid var(--color-base-300); border-radius: var(--radius-box); max-width: 26rem; padding: 1.25rem; }
+dialog::backdrop { background: #0007; }
+.card-actions { justify-content: flex-end; }

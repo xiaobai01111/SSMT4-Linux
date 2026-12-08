@@ -213,25 +213,18 @@ impl Service {
         if let Some(done) = result {
             next.finish(done);
         }
-        let change = Worklist::save(&mut state.receipts, work.run, &next)?;
+        Worklist::save(&state.receipts, work.run, &next)?;
         *report = next;
-        if let Some(change) = change {
-            change.finish(&state.receipts)?;
-        }
         Ok(())
     }
 
     // 只重试结算回执，绝不再次执行已经返回的卸载、还原或修改操作。
     fn finish_maintenance(&self, work: &Pending, files: u64, result: &Outcome) -> io::Result<()> {
         while let Err(error) = self.maintenance_sample(work, files, Some(result)) {
-            let saved = crate::UiIssue::from_io(&error).is_some_and(|issue| issue.code == "METADATA_SAVE_UNPROTECTED");
             if self.lock()?.closed {
                 return Err(error);
             }
             crate::logging::business::recovery("game_install", Some(work.record.job_id), &error.to_string());
-            if saved {
-                return Ok(());
-            }
             std::thread::sleep(std::time::Duration::from_secs(1));
         }
         Ok(())

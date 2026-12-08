@@ -2,12 +2,8 @@
 //!
 //! 工作区和外部根分别确权：只拥有前者和映射叶子，不能据此遍历后者。
 
-use super::{Binding, invalid};
-use crate::server::{
-    filesystem::{open_existing, write_new_at},
-    game_install::layout::PREFIX,
-    task_cache,
-};
+use super::{Binding, ImportState, invalid, source};
+use crate::server::{filesystem::write_new_at, game_install::layout::PREFIX, task_cache};
 use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, ResolveFlags, mkdirat, openat2, readlinkat, renameat_with, symlinkat, unlinkat};
 use rustix::io::Errno;
 use std::{
@@ -22,7 +18,7 @@ const MARKER: &str = ".ssmt4-import";
 
 pub(super) fn task(data: &Path, id: i64) -> io::Result<File> {
     // 读取不创建 Game，所有任务祖先都必须是真实、同卷且归当前用户的目录。
-    let games = task_cache::local_child(&open_existing(data)?, "Game".as_ref())?;
+    let games = task_cache::local_child(&task_cache::open_business_path(data)?, "Game".as_ref())?;
     task_cache::local_child(&games, id.to_string().as_ref())
 }
 
@@ -62,12 +58,14 @@ pub(super) fn owned_task(data: &Path, binding: &Binding, token: &str) -> io::Res
     Ok(task)
 }
 
-pub(super) fn verify(data: &Path, binding: &Binding, token: &str) -> io::Result<()> {
-    let task = owned_task(data, binding, token)?;
-    task_cache::local_child(&task, PREFIX.as_ref())?;
+pub(super) fn verify(data: &Path, binding: &Binding, token: &str) -> Result<(), ImportState> {
+    let task = task(data, binding.job_id).map_err(|e| source::directory_error(&e))?;
+    owned(&task, token).map_err(|e| source::mapping_error(&e))?;
+    let prefix = task_cache::local_child(&task, PREFIX.as_ref()).map_err(|e| source::directory_error(&e))?;
+    source::searchable(&prefix)?;
     let mapping = Mapping { dir: &task, binding };
-    if mapping.link(&binding.folder)?.is_none() {
-        return Err(invalid("导入工作区的正文映射已丢失"));
+    if mapping.link(&binding.folder).map_err(|e| source::mapping_error(&e))?.is_none() {
+        return Err(ImportState::Changed);
     }
     Ok(())
 }

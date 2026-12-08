@@ -1,5 +1,5 @@
 import type { ComputedRef } from 'vue'
-import { handledFailure } from '@/diagnostics/operations'
+import { configPublicationNotice, configReadOnlyNotice, handledFailure, storageVolumeNotice } from '@/diagnostics/operations'
 import type { IpcFailure } from '@/desktop/bridge'
 import { showNotification } from '@/features/feedback/notifications'
 import type { GameModSummary, RemoteModBridge, RemoteModDetails, RemoteModItem, RemoteModPage, RemoteModProvider, RemoteModSites } from '@/features/mods/model'
@@ -28,12 +28,15 @@ export function useRemoteMods(selected: ComputedRef<GameModSummary | undefined>)
   // 目录请求可在换游戏后仍返回，用修订号阻断旧回执。
   let revision = 0
 
-  // 宿主给出的错误含本次操作编号，保留原文可沿请求查到下载或解析失败点。
-  function report(cause: unknown, gameId: string, fallback: string) {
+  // 未识别的宿主错误保留原文；配置发布警告按错误码呈现。
+  function report(cause: unknown, gameId: string, { fallback, notice, published }: {
+    fallback: string, notice?: string, published?: boolean
+  }) {
+    const localized = notice ?? storageVolumeNotice(cause)
     const message = handledFailure('migoto_read', cause, {
-      gameId, notice: cause instanceof Error && cause.cause ? cause.message : t(fallback),
+      gameId, notice: localized ?? (cause instanceof Error && cause.cause ? cause.message : t(fallback)),
     })
-    showNotification('error', t('mods.remote.title'), message)
+    showNotification(published ? 'warning' : 'error', t('mods.remote.title'), localized ? t(message) : message)
   }
 
   async function refreshRemoteMods(query: string, page: number, provider = remoteProvider.value) {
@@ -48,7 +51,7 @@ export function useRemoteMods(selected: ComputedRef<GameModSummary | undefined>)
     try {
       await readCatalog(bridge, { game, query, page, request, provider })
     } catch (cause) {
-      if (request === revision) report(cause, game, 'mods.remote.fetchFailed')
+      if (request === revision) report(cause, game, { fallback: 'mods.remote.fetchFailed' })
     } finally {
       if (request === revision) remoteLoading.value = false
     }
@@ -80,7 +83,7 @@ export function useRemoteMods(selected: ComputedRef<GameModSummary | undefined>)
       const details = unwrap<RemoteModDetails>(await bridge.details(game, provider, item.id))
       if (request === revision) remoteDetails.value = { item, details }
     } catch (cause) {
-      if (request === revision) report(cause, game, 'mods.remote.fetchFailed')
+      if (request === revision) report(cause, game, { fallback: 'mods.remote.fetchFailed' })
     } finally {
       remoteActionBusy.value = false
     }
@@ -104,19 +107,29 @@ export function useRemoteMods(selected: ComputedRef<GameModSummary | undefined>)
     }
   }
 
-  // 账号密钥全局通用；切换游戏后仍可以更新已读取的凭据状态。
-  // 不重置搜索和页码，保存成功只改变附件操作的可用状态。
+  // 账号密钥全局通用，更新状态时不要重置搜索、页码或站点。
+  function showNexusConfigured(configured: boolean | null) {
+    const sites = remoteSites.value
+    if (sites?.nexus) remoteSites.value = { ...sites, nexus: { ...sites.nexus, configured } }
+  }
+
   async function updateNexusToken(token: string | null) {
     const game = selected.value?.game.id
-    if (!bridge || !game || remoteActionBusy.value) return
+    if (!bridge || !game || remoteActionBusy.value || remoteSites.value?.nexus?.configured === null) return
     remoteActionBusy.value = true
     try {
       const configured = unwrap<boolean>(await bridge.nexusToken(game, token))
-      // 更新当前页所见的配置；请求期间切换游戏也不会恢复上一页的结果。
-      const sites = remoteSites.value
-      if (sites?.nexus) remoteSites.value = { ...sites, nexus: { ...sites.nexus, configured } }
+      showNexusConfigured(configured)
     } catch (cause) {
-      if (game === selected.value?.game.id) report(cause, game, 'mods.remote.nexusTokenFailed')
+      const published = configPublicationNotice(cause)
+      if (published) {
+        const actual = await bridge.sources(game).catch(() => null)
+        showNexusConfigured(actual && !('error' in actual) ? actual.nexus?.configured ?? null : null)
+      }
+      const refused = configReadOnlyNotice(cause)
+      if (published || refused || game === selected.value?.game.id)
+        report(cause, game, { fallback: 'mods.remote.nexusTokenFailed', notice: published ?? refused, published: Boolean(published) })
+      if (refused) return 'read-only' as const
     } finally {
       remoteActionBusy.value = false
     }

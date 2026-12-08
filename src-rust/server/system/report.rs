@@ -141,7 +141,7 @@ fn gpu_rows<'a>(report: &'a DriverReport<'a>) -> Vec<GpuRow<'a>> {
 }
 
 /// 版本库存在并不表示有 ICD；只有实际枚举到物理设备才算本 ABI 可用。
-fn native_status(devices: &Detection<Vec<VulkanDevice>>) -> &'static str {
+pub(super) fn native_status(devices: &Detection<Vec<VulkanDevice>>) -> &'static str {
     match devices {
         Detection::Detected(list) if !list.is_empty() => "available",
         Detection::Detected(_) | Detection::Unavailable(_) => "unavailable",

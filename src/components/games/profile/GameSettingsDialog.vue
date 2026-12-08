@@ -27,12 +27,14 @@ const dialog = useTemplateRef<HTMLDialogElement>('dialog')
 const picker = useTemplateRef<HTMLInputElement>('picker')
 const tools = useTemplateRef<HTMLDetailsElement>('tools')
 const receipts = new Set<FeedbackHandle>()
+let saveReceipt: FeedbackHandle | undefined
 
 function showReceipt(text: string, type: 'info' | 'success' = 'success') {
   const target = dialog.value
   if (!target?.open) return
   const receipt: FeedbackHandle = showMessage(type, t(text), { dialog: target, onClose: () => receipts.delete(receipt) })
   receipts.add(receipt)
+  if (text === 'game.profile.saved') saveReceipt = receipt
 }
 
 onBeforeUnmount(() => {
@@ -47,8 +49,13 @@ const sections = [
   { id: 'install', label: 'game.settings.installTab' },
 ] as const
 const active = ref<(typeof sections)[number]['id']>(props.initialSection)
-const { draft, synchronized, readNotice, loading, saving, loadFailed, load, save, reset, importFile, copy, download } =
+const { draft, synchronized, readNotice, loading, saving, saveBlocked, loadFailed, load, save, reset, importFile, copy, download } =
   useGameProfile(props.game, showReceipt)
+watch(saving, pending => {
+  if (!pending) return
+  saveReceipt?.close()
+  saveReceipt = undefined
+}, { flush: 'sync' })
 useFeedbackNotice(() => active.value !== 'install' && readNotice.value ? {
   type: readNotice.value.tone, title: t('game.settings.title'), text: t(readNotice.value.text),
   action: loadFailed.value ? { label: t('game.common.retry'), run: load, disabled: () => loading.value } : undefined,
@@ -120,7 +127,7 @@ onMounted(() => dialog.value?.showModal())
           <GameInfoSettings v-if="active === 'info'" v-model="draft.info" :game="game"
             :install-label="installation.label" :install-text="installation.text" :launcher-status="installation.launcher" />
           <GameLaunchSettings v-else-if="active === 'launch'" v-model="draft.launch" :game-id="game?.id"
-            :runtime="draft.runtime" :synchronized="synchronized" :installation="status?.installed" :imported="status?.imported" @receipt="showReceipt" />
+            :info="draft.info" :runtime="draft.runtime" :synchronized="synchronized" :installation="status?.installed" :imported="status?.imported" @receipt="showReceipt" />
           <GameRuntimeSettings v-else v-model="draft.runtime" />
         </template>
       </section>
@@ -150,7 +157,7 @@ onMounted(() => dialog.value?.showModal())
           <input ref="picker" type="file" hidden accept=".json,application/json" :aria-label="t('game.settings.importJson')" @change="importSelection" />
           <span class="editor-message">{{ t('game.settings.localOnly') }}</span>
           <form method="dialog"><button class="btn btn-sm" :disabled="saving">{{ t('game.common.cancel') }}</button></form>
-          <button v-if="!loadFailed" type="button" class="btn btn-sm btn-primary" :disabled="importing || loading || saving" @click="save">{{ t(saving ? 'game.settings.saving' : 'game.settings.save') }}</button>
+          <button v-if="!loadFailed" type="button" class="btn btn-sm btn-primary" :disabled="importing || loading || saving || saveBlocked" @click="save">{{ t(saving ? 'game.settings.saving' : 'game.settings.save') }}</button>
         </template>
       </footer>
     </div>

@@ -5,10 +5,12 @@ use crate::{
     checksum::hex,
     server::{
         cache_management::in_test_home,
+        database::Database,
         download::{Phase, http_fixture::Fixture},
+        filesystem::UserDirs,
         game_install::{
             external_update::scan,
-            manifest::{ChunkBlock, ChunkFile, Hash},
+            manifest::{Asset, ChunkBlock, ChunkFile, Hash},
         },
     },
 };
@@ -16,12 +18,13 @@ use md5::{Digest, Md5};
 use std::{
     fs,
     io::Read,
+    os::unix::fs::MetadataExt,
     time::{Duration, Instant},
 };
 
 fn fixture_chunks() -> io::Result<Vec<Vec<u8>>> {
     // 从实际压缩结果生成摘要，不依赖不同 zstd 版本输出相同编码。
-    [b'Z', b'O', b'A'].map(|b| zstd::bulk::compress(&[b], 1)).into_iter().collect()
+    (*b"ZOA").map(|b| zstd::bulk::compress(&[b], 1)).into_iter().collect()
 }
 
 fn fixture_delta(plan: &Plan) -> io::Result<Delta> {
@@ -196,5 +199,71 @@ fn assert_transfer_samples(
     assert_eq!(reports.first(), Some(&ready));
     assert!(reports.contains(&(ready + 4)));
     assert_eq!(reports.last(), Some(&total));
+    Ok(())
+}
+
+#[test]
+fn renumbered_media_keeps_the_frozen_plan_and_reserved_numbers() -> io::Result<()> {
+    in_test_home(
+        "server::game_install::external_update::media::tests::renumbered_media_keeps_the_frozen_plan_and_reserved_numbers",
+        verify_renumbered_media,
+    )
+}
+
+fn old_media(root: &Path, old: u64) -> io::Result<(PathBuf, Record)> {
+    let id = cache::allocate(root)?;
+    let (path, task) = cache::open_task(root, id)?;
+    let digest = plan(&fixture_chunks()?).save(&task)?;
+    // 编号保留到远于当前时钟的位置，跳过这份回执会分配到它的区间之前。
+    let first = task_id::next(i64::MAX / 2)?;
+    let () = Media::freeze(root, (id, &task), (&digest, &[0, 2], Some(first)))?;
+    let (mut saved, _) = Record::load(id, &task)?;
+    for stamp in [&mut saved.task, &mut saved.payload] {
+        stamp[..8].copy_from_slice(&old.to_le_bytes());
+    }
+    let () = cache::save(&task, record::NAME.as_ref(), &saved)?;
+    Ok((path, saved))
+}
+
+fn verify_renumbered_media() -> io::Result<()> {
+    let _layout = crate::storage_session(false)?;
+    let root = cache::root()?;
+    let data = UserDirs::current()?.data_dir();
+    let directory = open_existing(&data)?;
+    let old = directory.metadata()?.dev() ^ 1;
+    let (path, saved) = old_media(&root, old)?;
+    let db = Database::open_at(&data.join("fixture.sqlite3")).map_err(io::Error::other)?;
+    let conn = db.read_connection().map_err(io::Error::other)?;
+    // 没有已登记的卷见证时，不能因 inode 相同便接纳旧编号。
+    let refusal = cache::reserve_range(&root, 1, conn).expect_err("不能跳过未核验的父任务");
+    assert_eq!(refusal.to_string(), "外部更新任务缓存已换绑");
+    let lease = storage_volume::register(data, directory, Some(old))?.ok_or_else(|| invalid("测试卷未签发原卷见证"))?;
+    // 放掉当前进程的卷租约，只用已经落盘的见证恢复。
+    drop(lease);
+    let digest = saved.member_digest();
+    let bytes = fs::read(path.join(record::NAME))?;
+    let recovered = Media::recover(&root, saved.id)?;
+    let last = recovered.id_at(1)?.0;
+    assert!(cache::reserve_range(&root, 1, conn)? > last);
+    // 子任务仍持有旧摘要；验证时解释设备别名，不能改写选择日志。
+    assert!(matches!(recovered.disposition()?, Disposition::Run));
+    assert_eq!(recovered.destination(0, false)?.metadata()?.ino(), storage_volume::unpack(saved.payload).1);
+    assert_eq!(recovered.digest(), digest);
+    assert_eq!(fs::read(path.join(record::NAME))?, bytes);
+    reject_replacements(&path, &recovered, &bytes)
+}
+
+fn reject_replacements(path: &Path, media: &Media, receipt: &[u8]) -> io::Result<()> {
+    let payload = path.join(PAYLOAD);
+    let () = fs::rename(&payload, path.join("original-assets"))?;
+    let () = fs::create_dir(&payload)?;
+    assert_eq!(media.destination(0, false).expect_err("不能接管同名介质").to_string(), "外部更新介质目录已换绑");
+
+    // 持有原目录期间放回同字节回执，新的 inode 仍不拥有已预留的区间。
+    // 保留原目录避免 inode 被回收，让同名新目录与原目录同时存在。
+    let () = fs::rename(path, path.with_file_name("original-task"))?;
+    let () = fs::create_dir(path)?;
+    let () = fs::write(path.join(record::NAME), receipt)?;
+    assert_eq!(media.check_task().expect_err("不能接管同名任务").to_string(), "外部更新任务缓存已换绑");
     Ok(())
 }

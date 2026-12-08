@@ -60,7 +60,7 @@ impl Center<'_> {
             return self.publish_migoto(job);
         }
         if job.phase() == "downloading" && job.package().is_none() {
-            return self.freeze_migoto(&job);
+            return self.freeze_migoto(job);
         }
         self.advance_migoto_locked(job.id())
     }
@@ -80,22 +80,19 @@ impl Center<'_> {
         }
     }
 
-    fn freeze_migoto(&self, job: &Frozen) -> io::Result<bool> {
+    fn freeze_migoto(&self, mut job: Frozen) -> io::Result<bool> {
         let data = UserDirs::current()?.data_dir();
-        let (source, version) = job.key();
-        let cached = packages::contains(&data, source, version)?;
         // GitHub 元数据请求不占下载账本锁；回写前重查用户意图。
-        let resolved = (!cached).then(|| packages::resolve(&data, source, version));
+        let resolved = job.resolve_package(&data);
         let mut store = self.ledger()?;
         let Some(mut current) = active(&mut store, job.id())? else { return Ok(true) };
         if current.phase() != "downloading" || self.stopping() {
             return Ok(true);
         }
         // 正文可能已在上一轮完成原子发布；命中时不访问远程。
-        let Some(package) = resolved else {
+        let Some(package) = resolved? else {
             return self.settle_migoto(&mut store, &current, "complete").map(|_| true).map_err(retry);
         };
-        let package = package?;
         let root = store.root.clone();
         // 预留全组编号后再公开不可变计划，崩溃最多留下空号。
         let first = task_cache::reserve_range(&root, package.members(), store.connection()?)?;
@@ -175,9 +172,9 @@ impl Center<'_> {
     // 整组资源可用后才写成完成；成功前的崩溃仍能从原任务接管。
     fn publish_migoto(&self, mut job: Frozen) -> io::Result<bool> {
         let dirs = UserDirs::current()?;
-        let (source, version) = job.key();
+        let plan = job.package().ok_or_else(missing_plan)?;
         // 崩溃在发布与历史提交之间时，核对既有收据，不重复解包。
-        if !packages::contains(&dirs.data_dir(), source, version)? {
+        if !packages::contains_plan(&dirs.data_dir(), plan)? {
             self.unpack_migoto(&dirs, &mut job)?;
         }
         let mut store = self.ledger()?;

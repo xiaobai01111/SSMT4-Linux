@@ -153,7 +153,10 @@ const SHARED: &[(&str, &str)] = &[
         "job_id,plan_sha256,plan_bytes,plan_path,integrity_sha256,integrity_bytes,integrity_path,cache_id,stage_name",
     ),
     ("game_media_snapshots", "job_id,task_identity,plan_sha256,integrity_sha256,ended_seconds,ended_nanos,wizard_lock"),
-    ("game_media_receipts", "job_id,path,member_id,base_identity,parent_identity,device,inode,byte_length,modified_seconds,modified_nanos,setup_sha256"),
+    (
+        "game_media_receipts",
+        "job_id,path,member_id,base_identity,parent_identity,device,inode,byte_length,modified_seconds,modified_nanos,setup_sha256",
+    ),
     ("game_retirements", "job_id,done,stage_name,stage_id"),
     ("game_retirement_files", "job_id,member,parent,name,stamp"),
     // 个人设置原值独立于安装代次，档案删减的凭据不应覆盖现场值。

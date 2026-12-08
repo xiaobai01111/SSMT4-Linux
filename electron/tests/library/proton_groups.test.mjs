@@ -3,6 +3,7 @@ import test from 'node:test'
 import { canInstallRelease, canRemoveLocal, groupProtonVersions, localOptions } from '../../../src/features/runtime/proton.ts'
 import { translate } from '../../../locales/translate.mjs'
 import { bindVersions } from '../../library/proton.mjs'
+import { attachDiagnostics } from '../../shared/operation.mjs'
 
 const text = (key, params) => translate('zh-CN', key, params)
 
@@ -81,6 +82,8 @@ test('并发版本库变更返回稳定的拒绝原因和运行库名称', async
   let invoke
   const contents = { mainFrame: { url: page }, ipc: { handle: (_name, handler) => { invoke = handler } } }
   const event = { sender: contents, senderFrame: contents.mainFrame }
+  const diagnostics = []
+  attachDiagnostics(contents, { electron: entry => diagnostics.push(entry) })
   bindVersions(contents, page, { kind: 'proton', choose: () => dialog.promise, log: () => {} })
   // 让首个文件对话框保持未决，覆盖尚未选出路径时就必须生效的版本库锁。
   const pending = invoke(event, 'import')
@@ -89,4 +92,5 @@ test('并发版本库变更返回稳定的拒绝原因和运行库名称', async
   assert.equal(conflict.errorCode, 'VERSION_LIBRARY_BUSY')
   assert.deepEqual(conflict.errorParams, { kind: 'Proton' })
   assert.deepEqual(await pending, { value: null })
+  assert.deepEqual(diagnostics, [])
 })

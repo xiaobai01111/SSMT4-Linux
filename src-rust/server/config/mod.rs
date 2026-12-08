@@ -4,7 +4,7 @@ mod backup;
 mod database_file;
 pub(super) mod game;
 pub(super) mod github_token;
-mod home_games;
+pub(super) mod home_games;
 mod migration;
 pub(super) mod nexus_token;
 mod preferences;
@@ -16,15 +16,13 @@ pub(super) mod validation;
 use super::filesystem::{UserDirs, descriptor};
 use super::metadata::{self, configuration};
 #[cfg(ssmt4_database_dev)]
-pub(crate) use database_file::{check_development_database_path, first_database_sidecar};
+pub(crate) use database_file::{check_development_database_file, first_database_sidecar};
 pub(crate) use database_file::{check_storage_database, database_file_exists};
 pub use preferences::ui_preferences;
-use std::{
-    collections::BTreeMap,
-    io,
-    path::{Path, PathBuf},
-};
-use storage::{read_file, replace};
+#[cfg(test)]
+use std::path::PathBuf;
+use std::{collections::BTreeMap, fs::File, io, path::Path};
+use storage::{Target, read_file, replace_prechecked};
 use validation::render_document;
 
 /// 值保留原有空格、等号和 Unicode 字符。文件头由 Config 管理。
@@ -41,36 +39,53 @@ pub(crate) enum Scope<'a> {
     Game(&'a str),
 }
 
-impl Scope<'_> {
-    /// 在根目录锁内解析文件路径，首次访问游戏时会创建其父目录。
-    fn path(self, root: &Path) -> io::Result<PathBuf> {
-        match self {
-            Self::Global => Ok(root.join("global.conf")),
-            Self::Game(id) => game::path(root, id),
-        }
-    }
+pub(crate) struct Config {
+    #[cfg(test)]
+    root: PathBuf,
+    directory: File,
+    _layout: Option<File>,
 }
 
-pub(crate) struct Config {
-    root: PathBuf,
-    _layout: Option<std::fs::File>,
+// 作用域和固定父目录共同标识同一份文档；凭据与落盘使用这同一对值。
+struct Document<'a> {
+    scope: Scope<'a>,
+    target: Target<'a>,
 }
 
 impl Config {
-    /// App 共用此目录放置数据库。全局配置加载成功后目录已经存在。
-    pub(crate) fn directory(&self) -> &Path {
-        &self.root
+    /// 业务库与配置共享这个已核验的父目录，而不是再次解析活动路径。
+    pub(crate) fn directory_handle(&self) -> &File {
+        &self.directory
     }
 
     /// 会话租约固定活动布局，配置与数据库始终从该布局解析。
     pub(crate) fn for_user() -> io::Result<Self> {
-        let layout = super::filesystem::locations::storage_session(false)?;
-        Ok(Self { root: checked_root(UserDirs::current()?)?, _layout: Some(layout) })
+        let layout = super::filesystem::locations::writer_session()?;
+        let dirs = UserDirs::current()?;
+        let root = dirs.config_dir();
+        let directory = at_path(&root, dirs.open_config_root())?;
+        at_path(&root, check_storage_database(&directory))?;
+        Ok(Self {
+            #[cfg(test)]
+            root,
+            directory,
+            _layout: Some(layout),
+        })
     }
 
     /// 首次加载创建文件，旧版本成功迁移后写回，读取有效的当前版本保留其字节和修改时间。
     pub(crate) fn load(&self, scope: Scope<'_>) -> io::Result<Settings> {
-        self.with_file(scope, |path| self.locked_settings((scope, path), |_| None))
+        self.with_file(scope, |target| self.locked_settings(Document { scope, target }, true, |_| None))
+    }
+
+    // 恢复报告异常时仍能读取独立配置，不借加载过程补写默认文件或迁移现场。
+    pub(in crate::server) fn observe(&self, scope: Scope<'_>) -> io::Result<Settings> {
+        self.with_file_inner(scope, false, |target| self.locked_settings(Document { scope, target }, false, |_| None)).or_else(|error| {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Err(error);
+            }
+            Ok(default_settings(scope))
+        })
     }
 
     /// 在锁内编辑最新值并保存，回调不得再次进入同一配置目录。
@@ -80,26 +95,31 @@ impl Config {
             edit(fields);
             (before != *fields).then_some(before)
         };
-        self.with_file(scope, |path| self.locked_settings((scope, path), update))
+        self.with_file(scope, |target| self.locked_settings(Document { scope, target }, true, update))
     }
 
     // edit 只在用户确实修改逻辑值后返回原件。纯读取不复制设置，也不会为默认值准备写者凭据。
     fn locked_settings(
         &self,
-        (scope, path): (Scope<'_>, &Path),
+        document: Document<'_>,
+        publish_defaults: bool,
         edit: impl FnOnce(&mut Settings) -> Option<Settings>,
     ) -> io::Result<Settings> {
-        let source = storage::read_optional(path)?;
-        let (mut fields, migrated) = source.as_deref().map(|text| read_settings(scope, text)).transpose()?.unwrap_or_default();
+        let Document { scope, target } = document;
+        let source = storage::read_optional(target.1)?;
+        let (mut fields, migrated) = match source.as_deref() {
+            Some(text) => read_settings(scope, text)?,
+            None => (Settings::default(), false),
+        };
         match edit(&mut fields) {
             Some(before) => {
                 let prior = self._layout.is_some().then_some(source.is_some().then_some(&before));
-                publish_config(path, (scope, &fields), prior)?;
+                document.publish(&fields, prior)?;
             }
-            None if migrated => publish_config(path, (scope, &fields), None)?,
-            None if self.creates_defaults(scope, source.is_none())? => {
+            None if publish_defaults && migrated => document.publish(&fields, None)?,
+            None if publish_defaults && self.creates_defaults(scope, source.is_none()) => {
                 apply_defaults(scope, &mut fields);
-                publish_config(path, (scope, &fields), None)?;
+                document.publish(&fields, None)?;
             }
             None => (),
         }
@@ -108,31 +128,48 @@ impl Config {
     }
 
     // 临时配置没有固定库；生产布局只允许在首次启动时把缺失的全局文档写成默认值。
-    fn creates_defaults(&self, scope: Scope<'_>, missing: bool) -> io::Result<bool> {
+    fn creates_defaults(&self, scope: Scope<'_>, missing: bool) -> bool {
         match (missing, &self._layout, scope) {
-            (true, None, _) => Ok(true),
-            (true, Some(_), Scope::Global) => metadata::first_boot(),
-            _ => Ok(false),
+            (true, None, _) => true,
+            // 只有明确的首启许可才可落盘；失联时仍可使用内存默认值。
+            (true, Some(_), Scope::Global) => matches!(metadata::first_boot(), Ok(true)),
+            _ => false,
         }
     }
 
-    pub(super) fn recovery_legacy_profiles(config: &Path) -> io::Result<Vec<(String, String)>> {
-        configuration::legacy_profiles(config)
+    pub(super) fn recovery_legacy_profiles(directory: &File) -> io::Result<Vec<(String, String)>> {
+        configuration::legacy_profiles(directory)
     }
 
     /// 旧文档的归属与迁移仍在原配置锁内核验；只有数据库提交后才移除原字段。
     pub(crate) fn migrate_profile(&self, id: &str, store: impl FnOnce(Option<&str>) -> io::Result<()>) -> io::Result<()> {
         let scope = Scope::Game(id);
-        self.with_file(scope, |path| {
-            let Some(source) = storage::read_optional(path)? else {
-                return store(None);
-            };
-            let (mut fields, _) = read_settings(scope, &source)?;
+        game::check_id(id)?;
+        let lock = storage::lock_directory(self.directory_handle())?;
+        let directory = match game::open_directory(&lock) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return store(None),
+            result => at_path(Path::new("games"), result)?,
+        };
+        with_target(&directory, Path::new(&format!("{id}.conf")), |target| {
+            let Some(mut fields) = load_legacy_fields(scope, target.1)? else { return store(None) };
             let Some(old) = fields.remove("profile_json") else { return store(None) };
+            storage::ensure_writable(target.0)?;
             store(Some(&old))?;
-            // 游戏档案由数据库写者保护；旧 profile_json 不是第二份独立的配置。
-            replace(path, &render_document(scope, &fields))
+            // 游戏档案已由数据库写者提交，清理旧字段失败不能当成一次未保存。
+            replace_prechecked(target, &render_document(scope, &fields))
         })
+    }
+
+    // 启动健康的旧档案不需要先发布迁移凭据；原文件留给正常读写或显式处理。
+    pub(in crate::server) fn read_legacy_profile(&self, id: &str) -> io::Result<Option<String>> {
+        let scope = Scope::Game(id);
+        match self.with_file_inner(scope, false, |(_, path)| {
+            let profile = load_legacy_fields(scope, path)?.and_then(|mut fields| fields.remove("profile_json"));
+            Ok(profile)
+        }) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result,
+        }
     }
 
     /// 可单独检查待提交的设置。缺失字段允许取默认值，显式给出的非法值会报错。
@@ -144,17 +181,21 @@ impl Config {
     }
 
     /// 锁定目录本身，文件被 rename 替换时锁仍有效。守卫在磁盘操作完成后释放。
-    fn with_file<T>(&self, scope: Scope<'_>, operation: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
-        let lock = storage::lock_directory(&self.root)?;
-        let root = descriptor(&lock);
-        let path = scope.path(&root)?;
-        let parent = match scope {
-            Scope::Global => lock.try_clone()?,
-            Scope::Game(_) => game::open_directory(&lock)?,
-        };
-        // 锁和实际父目录均持有到替换完成；展示配置角色，不把私有卷路径附在错误链上。
-        let name = path.file_name().ok_or_else(|| invalid("配置文件名为空"))?;
-        at_path(&path, operation(&descriptor(&parent).join(name)))
+    fn with_file<T>(&self, scope: Scope<'_>, operation: impl FnOnce(Target<'_>) -> io::Result<T>) -> io::Result<T> {
+        self.with_file_inner(scope, true, operation)
+    }
+
+    fn with_file_inner<T>(&self, scope: Scope<'_>, create: bool, operation: impl FnOnce(Target<'_>) -> io::Result<T>) -> io::Result<T> {
+        let lock = storage::lock_directory(self.directory_handle())?;
+        match scope {
+            Scope::Global => with_target(&lock, Path::new("global.conf"), operation),
+            Scope::Game(id) => {
+                game::check_id(id)?;
+                let games = Path::new("games");
+                let dir = at_path(games, game_directory(&lock, create))?;
+                with_target(&dir, Path::new(&format!("{id}.conf")), operation)
+            }
+        }
     }
 }
 
@@ -170,6 +211,28 @@ impl Config {
     pub(crate) fn restore(&self, scope: Scope<'_>) -> io::Result<Settings> {
         self.with_file(scope, |live| backup::restore_backup(scope, live))
     }
+}
+
+// 只在写入路径上创建缺失的游戏目录；其他系统错误仍由配置层报告。
+fn game_directory(lock: &File, create: bool) -> io::Result<File> {
+    match game::open_directory(lock) {
+        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
+            storage::ensure_writable(lock)?;
+            super::filesystem::open_child(lock, Path::new("games")).map_err(storage::read_only)
+        }
+        result => result,
+    }
+}
+
+// 档案迁移与只读观察使用相同的文档归属、升级和验证规则。
+fn load_legacy_fields(scope: Scope<'_>, path: &Path) -> io::Result<Option<Settings>> {
+    storage::read_optional(path)?.map(|source| read_settings(scope, &source).map(|(fields, _)| fields)).transpose()
+}
+
+fn default_settings(scope: Scope<'_>) -> Settings {
+    let mut fields = Settings::new();
+    apply_defaults(scope, &mut fields);
+    fields
 }
 
 /// 只填缺失键。全局语言取界面初始语言，游戏安装目录留空表示尚未指定。
@@ -189,35 +252,50 @@ pub(super) fn read_settings(scope: Scope<'_>, source: &str) -> io::Result<(Setti
     Ok((fields, migrated))
 }
 
-/// 只在已固定的活动布局中打开配置目录，确认主库完整后才向调用者交付路径。
-fn checked_root(dirs: UserDirs) -> io::Result<PathBuf> {
-    let root = dirs.config_dir();
-    let data = dirs.open_data_dir()?;
-    let directory = at_path(&root, dirs.open_config_dir(&data))?;
-    at_path(&root, check_storage_database(&directory))?;
-    Ok(root)
+// 只读游戏关联时仍使用正式文档头和版本规则，但不校验不参与备份的偏好。
+pub(super) fn read_home_game_fields(source: &str) -> io::Result<Settings> {
+    let mut fields = validation::read_document(Scope::Global, source)?;
+    fields.retain(|key, _| key == "version" || home_games::is_field(key));
+    migration::upgrade(Scope::Global, &mut fields)?;
+    Ok(fields)
 }
 
-// 文件已替换后，只有同步目录并重新解析实际字节才能完成凭据。这里的失败不能当成未保存。
-fn publish_config(path: &Path, (scope, fields): (Scope<'_>, &Settings), prior: Option<Option<&Settings>>) -> io::Result<()> {
-    Config::validate(scope, fields)?;
-    // 最外层表示显式编辑；其内部的 None 表示此前文档不存在，而不是一份空配置。
-    let change = prior.map(|before| configuration::prepare_save(scope, before, fields)).transpose()?.flatten();
-    replace(path, &render_document(scope, fields))?;
-    let Some(id) = change else { return Ok(()) };
-    let published = path
-        .parent()
-        .ok_or_else(|| invalid("配置目录缺失"))
-        .and_then(storage::sync_directory)
-        .and_then(|()| read_file(path))
-        .and_then(|text| read_settings(scope, &text))
-        .and_then(|(actual, _)| metadata::finish(Some(id), Some(&configuration::value(scope, &actual))));
-    published.map_err(metadata::unprotected)
+// 恢复合并不修改、补写或重新验证无关偏好的值。
+pub(super) fn read_global_for_merge(source: &str) -> io::Result<Settings> {
+    let mut fields = validation::read_document(Scope::Global, source)?;
+    migration::upgrade(Scope::Global, &mut fields)?;
+    Ok(fields)
+}
+
+// 读写都基于已经固定的实际父目录；诊断仅包含公开的配置角色。
+fn with_target<T>(parent: &File, name: &Path, operation: impl FnOnce(Target<'_>) -> io::Result<T>) -> io::Result<T> {
+    at_path(name, operation((parent, &descriptor(parent).join(name))))
+}
+
+impl Document<'_> {
+    // 文件已替换后，只有同步目录并重新解析实际字节才能完成凭据。这里的失败不能当成未保存。
+    fn publish(&self, fields: &Settings, prior: Option<Option<&Settings>>) -> io::Result<()> {
+        Config::validate(self.scope, fields)?;
+        storage::ensure_writable(self.target.0)?;
+        // 最外层表示显式编辑；其内部的 None 表示此前文档不存在，而不是一份空配置。
+        let change = prior.map(|before| configuration::prepare_save(self.scope, before, fields)).transpose()?.flatten();
+        replace_prechecked(self.target, &render_document(self.scope, fields)).map_err(storage::read_only)?;
+        let Some(id) = change else { return Ok(()) };
+        let published = read_file(self.target.1)
+            .and_then(|text| read_settings(self.scope, &text))
+            .and_then(|(actual, _)| metadata::finish(Some(id), configuration::value(self.scope, &actual).as_ref()));
+        published.map_err(metadata::unprotected)
+    }
 }
 
 /// 保留 I/O 错误类别，供调用者区分文件缺失、权限不足及格式损坏。
 fn at_path<T>(path: &Path, result: io::Result<T>) -> io::Result<T> {
-    result.map_err(|error| io::Error::new(error.kind(), format!("{}: {error}", public_location(path))))
+    result.map_err(|error| {
+        if crate::UiIssue::from_io(&error).is_some() {
+            return error;
+        }
+        io::Error::new(error.kind(), format!("{}: {error}", public_location(path)))
+    })
 }
 
 // 仅显示应用定义的公开名称；自定义根目录与游戏文件名可能包含个人信息。

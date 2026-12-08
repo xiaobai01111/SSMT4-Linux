@@ -103,13 +103,14 @@ fn interface_preferences(args: &[OsString], output: impl io::Write) -> io::Resul
     // 数值边界与页面滑块共用构建资源，子进程运行时不依赖源码目录。
     let appearance = serde_json::from_str(include_str!("../../../electron/desktop/appearance.json"))?;
     let edit = change(args, &appearance)?;
-    let fields = Config::for_user()?.save(Scope::Global, |fields| match edit {
-        Some(("appearance", "default")) => appearance.reset(fields),
-        Some((key, value)) => {
+    let config = Config::for_user()?;
+    let fields = match edit {
+        Some(("appearance", "default")) => config.save(Scope::Global, |fields| appearance.reset(fields)),
+        Some((key, value)) => config.save(Scope::Global, |fields| {
             fields.insert(key.into(), value.into());
-        }
-        None => {}
-    })?;
+        }),
+        None => config.observe(Scope::Global),
+    }?;
     serde_json::to_writer(output, &snapshot(&fields, &appearance))?;
     Ok(())
 }

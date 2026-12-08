@@ -9,8 +9,8 @@ pub(crate) use release::cache_release;
 use super::{Job, history};
 use crate::server::{
     cache_management::{Claim, Inventory, Owner, Reason, Source, Stamp, Usage},
-    download::{CacheTransfer, object_identity},
-    filesystem::open_existing,
+    download::CacheTransfer,
+    filesystem::{open_existing, storage_volume},
     proton::{
         install::Private,
         stage::{self, Proof},
@@ -107,8 +107,9 @@ impl Component {
     }
 
     fn archive_usage(&self, file: &File, (transfer, stage): (Option<&CacheTransfer>, Option<&Proof>), usage: Usage) -> io::Result<Usage> {
-        let id = object_identity(file)?;
-        if stage.is_some_and(|proof| proof.archive != id) {
+        if let Some(proof) = stage
+            && !storage_volume::matches_packed(file, proof.archive)?
+        {
             return Ok(Usage::Unknown);
         }
         // 传输还在时优先核对它，

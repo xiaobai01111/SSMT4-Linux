@@ -22,6 +22,7 @@ fn attempt(client: &Client, request: (&str, &RetryBudget), sink: &mut Bytes) -> 
         retry: request.1,
         chunks: None,
         expected_length: None,
+        source_range: None,
         observer: None,
         limiter: None,
     };
@@ -112,8 +113,16 @@ fn parallel(client: &Client, source: (&Server, &RetryBudget), output: (&mut Byte
     let (server, retry) = source;
     let options = TransferOptions { lanes: 4, chunk_size: 4096 };
     let url = server.http("/file");
-    let spec =
-        TransferRequest { sources: &[url], options: &options, retry, chunks: None, expected_length: None, observer: None, limiter: None };
+    let spec = TransferRequest {
+        sources: &[url],
+        options: &options,
+        retry,
+        chunks: None,
+        expected_length: None,
+        source_range: None,
+        observer: None,
+        limiter: None,
+    };
     client.transfer(spec, output.0, output.1)
 }
 

@@ -1,7 +1,9 @@
 //! CLI 和受限窗口共用同一离线执行器，早于 Config/Database 打开；普通页面拿不到载荷。
 mod archive;
+mod interactive;
+mod safe_repair;
 
-use super::{browser, fixed::Store, invalid, objects, plan, scan, session};
+use super::{browser, diagnostic_report, fixed::Store, invalid, objects, plan, portable_settings, scan, session};
 use crate::server::filesystem::locations;
 use serde_json::Value;
 use std::{
@@ -9,35 +11,65 @@ use std::{
     io::{self, Read, Write},
 };
 
-/// 浏览器子命令另有档案授权；这里只接受逻辑操作和宿主生成的选择，不接受路径。
+/// 只有导出接受宿主选定的目录；浏览器子命令另有档案授权。
 pub fn ui_metadata(args: &[OsString], input: impl Read, out: impl Write) -> io::Result<()> {
     let parts = args.iter().map(|s| s.to_str().ok_or_else(|| invalid("参数不是 UTF-8"))).collect::<io::Result<Vec<_>>>()?;
     if parts.first().is_some_and(|s| s.starts_with("browser-")) {
         return browser::command(args, input, out);
     }
+    if let ["check-interactive", flags @ ..] = parts.as_slice() {
+        return interactive::check(browser_available(flags)?, input, out);
+    }
+    // 普通命令返回独立 JSON；交互检查已在上面接管输入和输出。
     let reply = dispatch(&parts, input)?;
     serde_json::to_writer(out, &reply).map_err(Into::into)
 }
 
-// 写入选择和实际应用是不同动作；只有后者须先取得独占布局租约。
 fn dispatch(parts: &[&str], input: impl Read) -> io::Result<Value> {
-    if let ["rebuild", flags @ ..] = parts {
-        return queue(input.take(257), browser_available(flags)?, plan::rebuild);
-    }
     match parts {
+        ["diagnostic-report"] => diagnostic_report::preview(),
+        ["export-report"] => diagnostic_report::export(input),
+        ["portable-export"] => portable_settings::export(),
+        [action @ ("portable-inspect" | "portable-preview")] => portable_settings::inspect(input, *action == "portable-preview"),
+        ["portable-restore"] => portable_settings::restore(input),
+        _ => recovery(parts, input),
+    }
+}
+
+// 写入选择和实际应用是不同动作；只有后者须先取得独占布局租约。
+fn recovery(parts: &[&str], input: impl Read) -> io::Result<Value> {
+    match parts {
+        ["safe-repair"] => safe_repair::run(),
+        ["rebuild", flags @ ..] => queue(input.take(1_048_577), browser_available(flags)?, plan::rebuild),
+        ["rebuild-browser-profile"] => queue(input.take(1_048_577), true, plan::rebuild_profile),
         ["plan", flags @ ..] => queue(input.take(1_048_577), browser_available(flags)?, plan::select),
+        _ => control(parts),
+    }
+}
+
+fn control(parts: &[&str]) -> io::Result<Value> {
+    match parts {
         ["cancel"] => cancel(),
         ["apply"] => locations::exclusive(|| browser::maintenance(apply)),
+        ["migrate-volume", uuid] => migrate_volume(uuid),
         _ => inspect(parts),
     }
+}
+// 旧设备号已失效时只允许显式离线操作，不能从 UI 的一次“重新校验”推导换卷授权。
+fn migrate_volume(uuid: &str) -> io::Result<Value> {
+    // 卷迁移须提供独立核验的见证，而非页面恢复计划的对象键。
+    let original = uuid::Uuid::parse_str(uuid).map_err(|_| invalid("请提供独立核实的原文件系统 UUID"))?;
+    locations::exclusive(|| {
+        Store::checked_for_upgrade(original)?.ok_or_else(|| invalid("尚未建立可信恢复库"))?;
+        Ok(serde_json::json!({"verified": true}))
+    })
 }
 
 fn inspect(parts: &[&str]) -> io::Result<Value> {
     match parts {
         ["status"] => status(),
         ["check", flags @ ..] => check(browser_available(flags)?),
-        ["history"] => archive::page(None),
-        ["history", cursor] => archive::page(Some(cursor)),
+        ["history", args @ ..] if args.len() <= 1 => archive::page(args.first().copied()),
         _ => Err(invalid("未知元数据操作或参数无效")),
     }
 }
@@ -64,13 +96,25 @@ struct Observation {
 
 impl Observation {
     fn snapshot(&self, store: &Store) -> io::Result<scan::Report> {
-        objects::check(store)?;
-        let mut snapshot = scan::capture_with_browser(self.browser_available)?;
+        self.snapshot_between(store, || Ok(()))
+    }
+
+    fn snapshot_between(&self, store: &Store, checkpoint: impl FnMut() -> io::Result<()>) -> io::Result<scan::Report> {
+        objects::check_index(&store.db)?;
+        scan::build(store, self.capture_between(checkpoint)?)
+    }
+
+    fn capture(&self) -> io::Result<super::Snapshot> {
+        self.capture_between(|| Ok(()))
+    }
+
+    fn capture_between(&self, checkpoint: impl FnMut() -> io::Result<()>) -> io::Result<super::Snapshot> {
+        let mut snapshot = scan::capture_between(self.browser_available, checkpoint)?;
         if !self.exclusive {
             // 仅将已知是运行写者暂持锁的域推迟，其他读错仍是真异常。
             snapshot.deferred.append(&mut snapshot.contended);
         }
-        scan::build(store, snapshot)
+        Ok(snapshot)
     }
 
     fn with_snapshot<T>(&self, complete: impl FnOnce(&mut Store, scan::Report) -> io::Result<T>) -> io::Result<T> {
@@ -82,9 +126,12 @@ impl Observation {
 
 /// 无活动窗口才允许打开原 Chromium 档案；在线只消费严格读数，不另起写者。
 fn observe<T>(browser_available: bool, complete: impl FnOnce(&mut Store, scan::Report) -> io::Result<T>) -> io::Result<T> {
+    with_observer(browser_available, |source| source.with_snapshot(complete))
+}
+
+fn with_observer<T>(browser_available: bool, inspect: impl FnOnce(Observation) -> io::Result<T>) -> io::Result<T> {
     locations::observe(|exclusive| {
-        let source = Observation { browser_available, exclusive };
-        let run = || source.with_snapshot(complete);
+        let run = || inspect(Observation { browser_available, exclusive });
         if exclusive {
             return browser::maintenance(run);
         }
@@ -114,6 +161,7 @@ fn cancel() -> io::Result<Value> {
     plan::cancel(&mut store)?;
     session::current(&store)?.ok_or_else(|| invalid("启动报告缺失"))
 }
+// 执行待办前重新采集现场，不能直接使用选择时显示的报告。
 fn apply() -> io::Result<Value> {
     let source = Observation { browser_available: true, exclusive: true };
     source.with_snapshot(|store, report| {
@@ -123,12 +171,15 @@ fn apply() -> io::Result<Value> {
         session::publish(store, &readback)
     })
 }
-// 状态查询已有回执就不接触 Chromium；只有从未发布报告时进行一次校验。
+// 普通状态不打开 Chromium。仅带资源争用的缓存报告在锁空闲后需要重新对比。
 fn status() -> io::Result<Value> {
-    match required().and_then(|s| {
-        objects::check(&s)?;
-        session::current(&s)
-    }) {
+    let cached = required().and_then(|store| {
+        objects::check_index(&store.db)?;
+        let Some(value) = session::current(&store)? else { return Ok(None) };
+        let refreshed = session::refresh_busy(&store, &value, |exclusive| Observation { browser_available: true, exclusive }.capture())?;
+        Ok(Some(refreshed.unwrap_or(value)))
+    });
+    match cached {
         Ok(Some(v)) => Ok(v),
         Ok(None) => check(true),
         Err(e) => session::disabled(&e.to_string()),

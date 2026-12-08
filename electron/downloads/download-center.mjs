@@ -1,11 +1,11 @@
-import { operation } from '../shared/operation.mjs'
+import { bindOperation } from '../shared/business-ipc.mjs'
 import { drainNativeLog } from '../shared/native-log.mjs'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { createConnection } from 'node:net'
 import { isAbsolute } from 'node:path'
 import { helperPath } from '../shared/helper.mjs'
-import { authorizedFrame, validGameId } from '../shared/ipc.mjs'
+import { validGameId } from '../shared/ipc.mjs'
 import { cacheRequest, validCacheReply } from './cache-management.mjs'
 // 导入目录和外部更新共用任务、渠道选择键与正文路径的原生协议。
 import { applyDirectoryUpdate, bindDirectory, checkDirectoryUpdate, choice, maintenance, positiveId, readDirectoryUpdate,
@@ -221,28 +221,26 @@ function expiredCacheRead(op, code) {
   return op.startsWith('cache') && (code === 'CACHE_SCAN_EXPIRED' || code === 'CACHE_CLEANUP_EXPIRED')
 }
 
-async function runRequest(contents, request, endpoint) {
+function statusFailure(reply) {
+  if (!reply.value) return reply
+  // 状态查到了但部分安装信息不可用；保留快照，诊断号属于其中的故障。
+  const { value, ...failure } = reply
+  return { value: { ...value, ...failure } }
+}
+
+function requestOperation(request, dispatchRequest) {
   const read = polling.has(request.op)
-  const trace = operation(contents, { module: 'download_center', event: request.op, code: 'DOWNLOAD_IPC',
-    taskId: request.jobId, gameId: request.gameId }, read)
-  if (endpoint.error) return trace.failure(endpoint.error, { errorCode: endpoint.error.errorCode })
-  try {
-    const tag = read ? undefined : trace.id
-    const result = await exchange(endpoint.socket, request, tag)
-    if (result.error) {
-      // 宿主只保留当前快照；后台刷新错过旧扫描或清理轮次不算故障。
-      if (read && expiredCacheRead(request.op, result.errorCode)) return result
-      return trace.failure(new Error(result.error), {
-        errorCode: result.errorCode, errorParams: result.errorParams, recorded: Boolean(tag && result.operationId === tag),
-      })
-    }
-    if (request.op === 'gameStatus' && result.value.error) {
-      const detail = await trace.failure(new Error(result.value.error))
-      return { value: { ...result.value, ...detail } }
-    }
-    return trace.success(result, Boolean(tag))
-  } catch (error) {
-    return trace.failure(error, { errorCode: error?.errorCode })
+  const status = request.op === 'gameStatus'
+  return {
+    module: 'download_center', event: request.op, code: 'DOWNLOAD_IPC', taskId: request.jobId, gameId: request.gameId,
+    polling: read, quiet: true, failure: error => ({ message: error.message }),
+    skip: reply => reply.errorCode === 'DOWNLOAD_SHUTDOWN' || (read && expiredCacheRead(request.op, reply.errorCode)),
+    onFailure: status ? statusFailure : undefined,
+    async run(id) {
+      // 写命令在 Rust 分派时记账，轮询不发操作号，避免每次刷新都在后端写 INFO。
+      const reply = await dispatchRequest(request, read ? undefined : id)
+      return status && reply.value?.error ? { ...reply, error: reply.value.error } : reply
+    },
   }
 }
 
@@ -257,7 +255,7 @@ function stoppedReply() {
   return { error: '下载中心正在关闭。', errorCode: 'DOWNLOAD_SHUTDOWN' }
 }
 
-export function downloadCenter(root, writer) {
+export function downloadCenter(root, writer, available = true) {
   let child, closed, drained
   let stopping = false
   async function start() {
@@ -276,21 +274,23 @@ export function downloadCenter(root, writer) {
     return readySocket(child.stdout)
   }
   // 在应用启动时开始恢复，不以打开页面或首次轮询为条件。启动失败由合法请求读取。
-  const ready = start().then(socket => ({ socket }), error => {
+  const ready = available ? start().then(socket => ({ socket }), error => {
     child?.stdin.end()
     return { error }
-  })
+  }) : Promise.resolve({ error: new DownloadServiceError('DOWNLOAD_NOT_READY', '下载中心未就绪，请在异常处理页核对业务数据。') })
+  async function dispatchRequest(request, id) {
+    if (stopping) return stoppedReply()
+    const endpoint = await ready
+    if (stopping) return stoppedReply()
+    if (endpoint.error) throw endpoint.error
+    return exchange(endpoint.socket, request, id)
+  }
   return {
     bind(contents, page) {
       // 两个通道共享当前窗口授权和同一个宿主，动作白名单各自验证。
-      const bind = (channel, decode) => contents.ipc.handle(channel, async (event, ...args) => {
-        if (!authorizedFrame(contents, page, event)) return null
+      const bind = (channel, decode) => bindOperation(contents, { page, channel }, (_event, ...args) => {
         const request = decode(args)
-        if (!request) return null
-        if (stopping) return stoppedReply()
-        const endpoint = await ready
-        if (stopping) return stoppedReply()
-        return runRequest(contents, request, endpoint)
+        return request ? requestOperation(request, dispatchRequest) : null
       })
       bind('ssmt4:downloads', requestFor)
       bind('ssmt4:cache', cacheRequest)

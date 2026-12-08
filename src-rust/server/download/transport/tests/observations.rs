@@ -67,6 +67,7 @@ fn observed(retry: &RetryBudget) -> (Result<u64, TransferError>, Tally) {
         limiter: None,
         chunks: None,
         expected_length: None,
+        source_range: None,
     };
     let client = Client::new().unwrap();
     let result = client.transfer(request, &mut Bytes::default(), &|| false);

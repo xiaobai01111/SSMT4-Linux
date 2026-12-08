@@ -13,7 +13,7 @@ use std::{
     fs::File,
     io::{self, Seek},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     thread,
     time::{Duration, Instant},
 };
@@ -52,10 +52,12 @@ pub(super) fn run(endpoint: Endpoint<'_>, change: Option<Change<'_>>) -> io::Res
     let distribution = Distribution::resolve()?;
     let page = distribution.page(endpoint.origin.address)?;
     let request = Request { page: &page, change };
-    let mut output = distribution.invoke(&endpoint.profile.path, request)?;
+    let directory = endpoint.profile.open_handoff()?;
+    let mut output = distribution.invoke(directory, request)?;
     output.rewind()?;
     let records: Records = read_json(output)?;
     records.validate()?;
+    endpoint.profile.verify_handoff()?;
     Ok(records)
 }
 
@@ -64,26 +66,11 @@ struct Distribution {
     installed: bool,
 }
 
-// 旧发布包可整个移动；不能从构建机目录或命令调用现场寻找维护脚本。
-fn bundle_root(exe: &Path) -> Option<&Path> {
-    exe.ancestors().nth(3).filter(|_| exe.ends_with("target/release/ssmt4-linux"))
-}
-
 impl Distribution {
     // 安装目录相对自己的可执行文件定位，不使用用户提交的候选路径。
     fn resolve() -> io::Result<Self> {
-        let exe = std::env::current_exe()?;
-        let bin = exe.parent().filter(|path| path.file_name().is_some_and(|name| name == "bin"));
-        if let Some(bin) = bin {
-            let root = bin.parent().ok_or_else(unavailable)?.to_owned();
-            return Ok(Self { root, installed: true });
-        }
-        let root = match bundle_root(&exe) {
-            Some(root) => root.to_owned(),
-            None if cfg!(debug_assertions) => PathBuf::from(env!("CARGO_MANIFEST_DIR")),
-            None => return Err(unavailable()),
-        };
-        Ok(Self { root, installed: false })
+        let (root, installed) = crate::distribution::application()?.ok_or_else(unavailable)?;
+        Ok(Self { root, installed })
     }
 
     // 打包时仅查包内运行时，开发配置中的显式路径必须是绝对路径。
@@ -95,7 +82,7 @@ impl Distribution {
         }
         match std::env::var_os("SSMT4_ELECTRON") {
             Some(path) if Path::new(&path).is_absolute() => Ok(path),
-            None => Ok("electron".into()),
+            None => Ok(crate::server::system_electron(&self.root)),
             _ => Err(unavailable()),
         }
     }
@@ -109,12 +96,14 @@ impl Distribution {
         Ok(origin.into())
     }
 
-    fn invoke(&self, profile: &Path, request: Request<'_>) -> io::Result<File> {
+    fn invoke(&self, directory: File, request: Request<'_>) -> io::Result<File> {
         let script = self.root.join(SCRIPT);
         if !script.is_file() {
             return Err(unavailable());
         }
         let electron = self.executable()?;
+        let view = tempfile::tempdir()?;
+        let profile = view.path();
         let mut profile_arg = OsString::from("--user-data-dir=");
         profile_arg.push(profile);
         // 临时文件避免管道背压；不用日志转发任何 Chromium 读写内容。
@@ -122,7 +111,8 @@ impl Distribution {
         serde_json::to_writer(&mut input, &request)?;
         input.rewind()?;
         let output = tempfile::tempfile()?;
-        let mut child = Command::new(electron)
+        let mut child = crate::profile_view(directory, profile)
+            .arg(electron)
             .current_dir(&self.root)
             .arg(profile_arg)
             .arg(script)
@@ -135,7 +125,14 @@ impl Distribution {
             .stdin(input)
             .stdout(output.try_clone()?)
             .stderr(Stdio::null())
-            .spawn()?;
+            .spawn()
+            .map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    io::Error::new(io::ErrorKind::Unsupported, "无法建立独立的浏览器维护环境")
+                } else {
+                    e
+                }
+            })?;
         wait(&mut child)?;
         Ok(output)
     }
@@ -159,11 +156,4 @@ fn stop(child: &mut Child) -> io::Result<()> {
     let reaped = child.wait();
     terminated.and(reaped).map_err(|_| unavailable())?;
     Err(unavailable())
-}
-
-#[test]
-fn shipped_bundle_root_follows_the_relocated_binary() {
-    let moved = Path::new("/mnt/应用 副本");
-    assert_eq!(bundle_root(&moved.join("target/release/ssmt4-linux")), Some(moved));
-    assert_eq!(bundle_root(&moved.join("unrelated/release/ssmt4-linux")), None);
 }

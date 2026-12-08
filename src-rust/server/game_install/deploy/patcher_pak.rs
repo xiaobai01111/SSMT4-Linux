@@ -36,7 +36,7 @@ pub(super) fn prepare_merge<'a>(game: &File, loose: impl Iterator<Item = &'a Ass
     for asset in loose {
         parent_of(game, &asset.path, true)?;
     }
-    seal::tree(game, true).map(|_| ())
+    seal::tree((game, None), true).map(|_| ())
 }
 
 pub(super) fn relocate<'a>(roots: (&File, &File), loose: impl Iterator<Item = &'a Asset>) -> io::Result<()> {
@@ -74,12 +74,12 @@ fn expected_files<'a>((assets, packs): (&'a [Asset], &'a [Pak])) -> HashMap<&'a 
 
 pub(super) fn capture(
     (writer, meter): (&mut IndexWriter<'_>, &mut Meter<'_>),
-    game: &File,
+    (game, expected_root): (&File, disk::Id),
     media: (&[Asset], &[Pak]),
 ) -> io::Result<seal::Seal> {
     let mut expected = expected_files(media);
     // 使用原有封印遍历，同时证明当前路径集合和校验索引来自同一棵树。
-    let seal = seal::inspect(game, false, |path, file, _| {
+    let seal = seal::inspect((game, Some(expected_root)), false, |path, file, _| {
         let (name, (size, hash)) = path.to_str().and_then(|name| expected.remove_entry(name)).ok_or_else(|| conflict(path.display()))?;
         writer.member(checked_member(file, (name, size, hash))?)?;
         meter.add(1, size);

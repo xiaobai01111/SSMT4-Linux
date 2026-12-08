@@ -7,8 +7,9 @@ import shutil
 import subprocess
 
 from download.seed import environment
+from game.failures import denied
 from game.relocation import storage
-from game.seed import ENTRY, FOLDER, GAME, encoded, seed
+from game.seed import ENTRY, FOLDER, GAME, encoded, fixture_path, seed
 
 
 def bind(host, root, entry=''):
@@ -131,37 +132,41 @@ def unplug(fx, host, entry):
     return original.rename(moved)
 
 
-def launcher_fixture(fx):
+def launcher_fixture(fx, receipt=None):
     # 和实际安装使用同样的收据布局，只创建专用临时库里的测试代次。
-    task = fx.root / 'Game' / '41'
-    prefix, game = task / 'Prefix', task / FOLDER
+    if receipt is None:
+        receipt = dict(jobId=41, gameId=GAME, folder=FOLDER, channel='cn', quality='tree', version='1',
+                       entry='C:/Program Files/官方启动器/Launcher.exe', planSha256='1' * 64)
+    task = fx.root / 'Game' / str(receipt['jobId'])
+    prefix, game = task / 'Prefix', fixture_path(task, receipt['folder'])
     game.mkdir(parents=True)
-    entry = 'Program Files/官方启动器/Launcher.exe'
-    launcher = prefix / 'drive_c' / entry
+    launcher = fixture_path(prefix / 'drive_c', receipt['entry'].removeprefix('C:/'))
     launcher.parent.mkdir(parents=True)
     launcher.write_bytes(b'installed portal')
     drives = prefix / 'dosdevices'
     drives.mkdir(mode=0o700)
     (drives / 'x:').symlink_to(fx.home)
-    receipt = dict(jobId=41, gameId=GAME, folder=FOLDER, channel='cn', quality='tree',
-                   version='1', entry='C:/' + entry, planSha256='1' * 64)
     # 维护路径逐字节比对收据，使用发布器的紧凑 UTF-8 JSON，不能写带空格的展示格式。
     (task / '.ssmt4-game.json').write_bytes(encoded(receipt))
-    fx.script(f"INSERT INTO game_installations(game_id,job_id,folder,channel,quality,version,entry,plan_sha256) "
-              f"VALUES('{GAME}',41,'{FOLDER}','cn','tree','1','C:/{entry}','{'1' * 64}')")
+    keys = ('gameId', 'jobId', 'folder', 'channel', 'quality', 'version', 'entry', 'planSha256')
+    with fx.writer() as db, db:
+        inserted = db.execute("INSERT INTO game_installations(game_id,job_id,folder,channel,quality,version,entry,plan_sha256) "
+                              "VALUES(?,?,?,?,?,?,?,?)", tuple(receipt[k] for k in keys))
+        # 此行必须和磁盘收据一起存在，后续宿主才会辨认这是关联启动器。
+        assert inserted.rowcount == 1
     return launcher, game
 
 
 def require_deploy_error(fx, expected):
     # CLI 部署自行开启写连接；关闭测试下载宿主后再执行。
-    packages = {'importer': 'fixture', 'packages': {'library': 'v1', 'importer': 'v1'}}
+    packages = {'importer': 'fixture', 'taskId': '41', 'mode': 'dx11', 'packages': {'library': 'v1', 'importer': 'v1'}}
     reply = helper(fx, ('ui-migoto', 'deploy'), packages)
     assert reply.returncode != 0 and expected in reply.stderr, reply.stderr
 
 
 def check_associated_entry(fx, imported):
     sources = fx.root / 'resource' / '3DMigoto' / 'sources.toml'
-    sources.parent.mkdir()
+    sources.parent.mkdir(exist_ok=False)
     sources.write_text(f"version='1.0.0'\n[[sources]]\nid='fixture'\nname='Fixture'\ngame_id='{GAME}'\nrepo='example/fixture'\n")
     # 测试新增的是活动清单，补全临时安装所需的版本账本。
     ledger = fx.root / 'resource/resource/package.toml'
@@ -214,6 +219,11 @@ def with_launcher(fx):
         assert not any(game.iterdir())
         assert host.value('gameStatus', gameId=GAME)['installed'] == initial
         assert 'value' not in host.reply('uninstallGame', gameId=GAME, jobId='41')
+        # 正文拒读时保留关联，但独立收据支持的普通官方启动器仍可解析。
+        with denied(root / ENTRY):
+            state = host.value('gameStatus', gameId=GAME)
+            assert state['imported']['state'] == 'accessDenied' and state['installed'] == initial
+            resolved(fx, launcher)
         # 即便设置里留有另一个前缀，C: 收据仍然属于原 Prefix；正文离线也不改启动器路径。
         moved = root.rename(root.with_name('用户带走的盘'))
         assert host.value('gameStatus', gameId=GAME)['imported']['state'] == 'offline'

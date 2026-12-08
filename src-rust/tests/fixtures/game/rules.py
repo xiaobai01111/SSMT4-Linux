@@ -248,6 +248,15 @@ def offline_restore(fx, job, original):
         assert game == fx.home / '迁移后/Game' / job / FOLDER
         view = host.value('previewRules', **data)
         assert view['phase'] == 'applied' and view['steamDeck'] is True
+        # 资源已移走，重开后仍能列出真实动作；下载地址及配置内容不在回执投影中。
+        assert view['rules'] == [
+            {'action': 'disable', 'path': '媒体/setup.exe'},
+            {'action': 'install', 'path': 'Hello.exe'},
+            {'action': 'install', 'path': '媒体/CursorHi@1.25x.png'},
+            {'action': 'set_field', 'path': 'player.json'},
+            {'action': 'set_field', 'path': 'prefs.toml'},
+            {'action': 'replace_text', 'path': 'notes.txt'},
+        ]
         assert manage(host, job, 'verifyGame')['phase'] == 'complete'
         runtime = launch_fixture(fx)
         check_launch(runtime, game)

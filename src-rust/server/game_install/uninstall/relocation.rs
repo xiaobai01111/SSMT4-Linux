@@ -5,8 +5,8 @@ use super::{
     Installed, Site, body_id, conflict,
     ownership::{Owner, Tag},
 };
-use crate::server::{config::DATABASE_FILE, database, filesystem::open_existing, game_install::layout, task_cache};
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use crate::server::{config::database_file_exists, database, game_install::layout, task_cache};
+use rusqlite::{Connection, TransactionBehavior, params};
 use std::{
     collections::HashMap,
     fs::File,
@@ -25,6 +25,7 @@ struct Copy {
 #[derive(Default)]
 pub(crate) struct Rebind {
     origin: PathBuf,
+    data: Option<File>,
     pending: HashMap<PathBuf, (Installed, Owner)>,
     moved: Vec<Copy>,
 }
@@ -36,16 +37,15 @@ fn decoded(r: &rusqlite::Row<'_>) -> rusqlite::Result<(Installed, Owner)> {
 }
 
 impl Rebind {
-    pub(crate) fn capture(origin: &Path, config: &Path) -> io::Result<Self> {
-        let mut result = Self { origin: origin.to_owned(), ..Self::default() };
-        let path = config.join(DATABASE_FILE);
-        if !path.try_exists()? {
+    pub(crate) fn capture(origin: &Path, data: &File, config: &File) -> io::Result<Self> {
+        let mut result = Self { origin: origin.to_owned(), data: Some(data.try_clone()?), ..Self::default() };
+        if !database_file_exists(config, crate::development_resources().is_some())? {
             return Ok(result);
         }
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let db = Connection::open_with_flags(path, flags).map_err(io::Error::other)?;
-        if database::initialized_table(&db, "game_installations").map_err(io::Error::other)? {
-            result.catalog(&db)?;
+        let db = database::Database::open_read_only_in(config).map_err(io::Error::other)?;
+        let db = db.read_connection().map_err(io::Error::other)?;
+        if database::initialized_table(db, "game_installations").map_err(io::Error::other)? {
+            result.catalog(db)?;
         }
         Ok(result)
     }
@@ -64,11 +64,12 @@ impl Rebind {
         Ok(())
     }
 
-    pub(crate) fn source(&mut self, path: &Path, destination: &Path) -> io::Result<Option<File>> {
+    pub(crate) fn source(&mut self, path: &Path, destination_parent: &File) -> io::Result<Option<File>> {
         let Some((row, owner)) = self.pending.remove(path) else {
             return Ok(None);
         };
-        let site = Site::locate(&self.origin, &row)?;
+        let data = self.data.as_ref().ok_or_else(conflict)?;
+        let site = Site::locate_in(data.try_clone()?, &row)?;
         let body = site.source()?;
         // 无法辨认的旧版本仍可作为普通用户文件迁移，但不签发任何新卷删除授权。
         let from = match owner.check(&site, &body) {
@@ -78,27 +79,26 @@ impl Rebind {
         };
         // 截获这一对目录时目的端仍是新建的空目录，复制器将直接遍历返回的源句柄。
         site.receipt()?;
-        let parent = open_existing(destination.parent().ok_or_else(conflict)?)?;
-        let target = task_cache::local_child(&parent, row.folder.as_ref())?;
-        let to = body_id(&parent, &target)?;
+        let target = task_cache::local_child(destination_parent, row.folder.as_ref())?;
+        let to = body_id(destination_parent, &target)?;
         self.moved.push(Copy { row, from, to });
         Ok(Some(body))
     }
 
-    pub(crate) fn commit_copies(self, data: &Path, config: &Path) -> io::Result<()> {
+    pub(crate) fn commit_copies(self, data: &File, config: &File) -> io::Result<()> {
         // 不涉及已签发本体时不打开写连接；
         // 配置移动但主根不动也不重签。
         if self.moved.is_empty() {
             return Ok(());
         }
-        let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-        let path = config.join(DATABASE_FILE);
-        let mut db = Connection::open_with_flags(path, flags).map_err(io::Error::other)?;
+        let mut db = database::Database::open_recovery_in(config).map_err(io::Error::other)?;
+        let db = db.connection().map_err(io::Error::other)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(io::Error::other)?;
+        let original = self.data.as_ref().ok_or_else(conflict)?;
         // 一次校验、一次提交。
         // 若配置位置不动仍保留原卷证明，布局索引改名前中断能安全重试。
         for copied in self.moved {
-            copied.persist(&tx, (&self.origin, data))?;
+            copied.persist(&tx, (original, data))?;
         }
         let committed = tx.commit();
         committed.map_err(io::Error::other)
@@ -106,13 +106,13 @@ impl Rebind {
 }
 
 impl Copy {
-    fn observed(&self, data: &Path) -> io::Result<Option<Tag>> {
-        let site = Site::locate(data, &self.row)?;
+    fn observed(&self, data: &File) -> io::Result<Option<Tag>> {
+        let site = Site::locate_in(data.try_clone()?, &self.row)?;
         site.receipt()?;
         body_id(&site.root, &site.source()?)
     }
 
-    fn persist(&self, db: &Connection, (source, stage): (&Path, &Path)) -> io::Result<()> {
+    fn persist(&self, db: &Connection, (source, stage): (&File, &File)) -> io::Result<()> {
         if self.observed(source)? != Some(self.from) || self.observed(stage)? != self.to {
             return Err(conflict());
         }

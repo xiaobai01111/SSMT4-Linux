@@ -93,10 +93,11 @@ test('保存失败保留草稿，重试后展示宿主实际保存的策略', as
   expect(bridge.savePolicy).toHaveBeenCalledExactlyOnceWith(requested)
 
   // 主进程拒绝写入时返回诊断号，失败草稿尚未影响启动策略。
-  pending.resolve({ error: '配置文件不可写', operationId: '1-2-4' })
+  pending.resolve({ error: '配置文件不可写', operationId: '1-2-4', errorCode: 'CONFIG_READ_ONLY' })
   await vi.waitFor(() => expect(save.disabled).toBe(false))
-  expect(showNotification).toHaveBeenCalledWith('error', '自动清理', '无法保存自动清理策略。输入已保留。 [诊断 1-2-4]')
+  expect(showNotification).toHaveBeenCalledWith('error', '自动清理', '启动器的配置存储以只读方式挂载，未保存本次更改。请恢复写入后重试。 [诊断 1-2-4]')
   expect(showNotification).not.toHaveBeenCalledWith('warning', '需重启', expect.anything())
+  expect(bridge.policy).toHaveBeenCalledOnce()
   expect([limit.value, retention.value]).toEqual(['20', '0'])
   save.click()
   // 已保存快照由宿主决定。当前运行仍按旧值工作，此时才提示下次启动生效。
@@ -105,6 +106,22 @@ test('保存失败保留草稿，重试后展示宿主实际保存的策略', as
   expect(bridge.savePolicy).toHaveBeenNthCalledWith(2, requested)
   expect([limit.value, retention.value]).toEqual(['16', '0'])
   expect(save.disabled).toBe(true)
+})
+
+test('缓存策略已写入但未能同步时重新读取已保存值', async () => {
+  const bridge = desktopPolicy()
+  bridge.policy.mockResolvedValueOnce({ value: initial })
+    .mockResolvedValueOnce({ value: { ...initial, saved: { ...active, limitGiB: 16 } } })
+  bridge.savePolicy.mockResolvedValue({ error: 'native sync failure', errorCode: 'CONFIG_PUBLISHED_UNSYNCED', operationId: '1-2-4' })
+  const { limit, save } = await policyControls(mountPolicy(bridge))
+  await enter(limit, '20')
+  save.click()
+  // 读回的是已保存策略，并非此次填写值；运行态仍从独立的活动策略读取。
+  await vi.waitFor(() => expect(limit.value).toBe('16'))
+  expect(showNotification).toHaveBeenCalledWith('warning', '自动清理', expect.stringContaining('请查看当前设置，不要重复保存。 [诊断 1-2-4]'))
+  expect(save.disabled).toBe(true)
+  expect(bridge.policy).toHaveBeenCalledTimes(2)
+  expect(bridge.savePolicy).toHaveBeenCalledOnce()
 })
 
 test('损坏配置载入宿主默认草稿，不必改字段即可提交修复', async () => {

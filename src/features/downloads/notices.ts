@@ -1,4 +1,4 @@
-import { errorText } from '../../desktop/bridge.ts'
+import { errorText, type DownloadJob } from '../../desktop/bridge.ts'
 
 // 下载中心和安装器共用宿主代码；错误文本可能带目录或套接字细节，不作查表键。
 // 操作冲突不需要解析原生文案，重试与任务状态仍由宿主回执决定。
@@ -31,4 +31,10 @@ export function downloadFailureText(cause: unknown, fallback: string, t: (key: s
   const reply = cause instanceof Error ? cause.cause : undefined
   const key = downloadErrorKey(reply && typeof reply === 'object' && 'errorCode' in reply ? reply.errorCode : undefined)
   return key ? t(key) : errorText(cause, fallback)
+}
+
+// 后台历史只为这一类远程 Mod 拒绝保存固定原因码，其他原生错误继续按原文显示。
+export function downloadJobReason(job: DownloadJob, t: (key: string) => string) {
+  if (job.kind === 'remoteMod' && job.error === 'MOD_WORKSPACE_BODY_CONFLICT') return t('download.remoteMod.bodyConflict')
+  return job.error
 }

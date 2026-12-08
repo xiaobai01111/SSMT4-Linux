@@ -33,7 +33,7 @@ export interface RemoteModSites {
   available: boolean
   providers: RemoteModProvider[]
   websites: Record<string, string>
-  nexus: { configured: boolean, accountUrl: string } | null
+  nexus: { configured: boolean | null, accountUrl: string } | null
 }
 
 export interface RemoteModImage { thumbnail: string, preview?: string }
@@ -196,7 +196,7 @@ export function writeModPreferences(prefs: ModPreferences): ModPreferences | Pro
 export function writeModPreferences(prefs: ModPreferences, storage?: Pick<Storage, 'setItem'>) {
   const normalized = parseModPreferences(prefs)
   const encoded = JSON.stringify(normalized)
-  if (!storage && browserStorageBridge()) return writeModPreferenceStorage(modPrefsStorageKey, encoded, normalized)
+  if (!storage && browserStorageBridge(true)) return writeModPreferenceStorage(modPrefsStorageKey, encoded, normalized)
   const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined)
   if (!store) return normalized
   try {
@@ -225,7 +225,7 @@ export function isGameMigotoEnabled(profile: GameProfile | null | undefined): bo
 export function formatGameDataSubdir(
   dataDir: string,
   taskId: string | undefined,
-  folder: 'Mod' | '.Mod' | 'ShaderFixes',
+  folder: 'Mod' | '.Mod' | 'ModDX12' | 'ShaderFixes',
 ): string {
   const base = dataDir.replace(/\/$/, '')
   if (!base || !taskId) return ''

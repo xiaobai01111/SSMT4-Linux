@@ -1,10 +1,13 @@
 //! 启停扫描不创建配置、不运行业务迁移，也不把可选备份当作活动值。
 
-use super::{GAME, GLOBAL, Item, LOG, files::file_witness, identity, try_read_lock, value};
+use super::{
+    GAME, HOME, Item, identity,
+    observation::{Live, read_fields},
+    try_read_lock, value,
+};
 use crate::server::{
-    config::{Scope, Settings, game, read_settings, storage},
+    config::{Scope, Settings, game},
     filesystem::{descriptor, open_existing},
-    logging::storage_policy::{self, StoragePolicy},
     metadata::Snapshot,
 };
 use std::{
@@ -46,8 +49,7 @@ impl<'a> ConfigFile<'a> {
 
     // 与正常配置读取共用版本迁移及校验，不将迁移结果写回原件。
     fn settings(&self, directory: &File) -> io::Result<Option<Settings>> {
-        let text = storage::read_optional(&descriptor(directory).join(self.name))?;
-        text.map(|text| read_settings(self.scope, &text).map(|(fields, _)| fields)).transpose()
+        read_fields(directory, OsStr::new(self.name), self.scope)
     }
 }
 
@@ -64,24 +66,20 @@ fn each_game(root: &File, mut visit: impl FnMut(&File, ConfigFile<'_>) -> io::Re
 
 // 损坏的旧游戏文档由配置扫描单独报告，不给数据库提供不可信的 profile_json。
 fn legacy_profile(dir: &File, file: &ConfigFile<'_>) -> io::Result<Option<(String, String)>> {
-    let Scope::Game(id) = file.scope else { return Ok(None) };
-    if file.backup {
-        return Ok(None);
-    }
+    let (Scope::Game(id), false) = (file.scope, file.backup) else { return Ok(None) };
     let profile = match file.settings(dir) {
-        Ok(Some(mut fields)) => fields.remove("profile_json"),
-        Ok(None) => None,
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => None,
-        Err(error) => return Err(error),
+        Ok(fields) => fields.and_then(|mut fields| fields.remove("profile_json")),
+        Err(error) if error.kind() != io::ErrorKind::InvalidData => return Err(error),
+        // 旧文档的解析问题由活动文件观察报告，不影响其他可迁移档案。
+        Err(_) => None,
     };
     Ok(profile.map(|profile| (id.into(), profile)))
 }
 
 // 旧档案只作为资料库迁移输入，不被普通配置恢复重放。
-pub(in crate::server) fn legacy_profiles(config: &Path) -> io::Result<Vec<(String, String)>> {
-    let Some(root) = open_root(config)? else { return Ok(Vec::new()) };
+pub(in crate::server) fn legacy_profiles(root: &File) -> io::Result<Vec<(String, String)>> {
     let mut profiles = Vec::new();
-    each_game(&root, |dir, file| {
+    each_game(root, |dir, file| {
         profiles.extend(legacy_profile(dir, &file)?);
         Ok(())
     })?;
@@ -90,18 +88,38 @@ pub(in crate::server) fn legacy_profiles(config: &Path) -> io::Result<Vec<(Strin
 
 // 备份仅提供同一业务键的额外候选，不参与可信头与现场的比较。
 fn observe(file: ConfigFile<'_>, directory: &File, snapshot: &mut Snapshot) {
+    if file.backup {
+        observe_backup(file, directory, snapshot);
+        return;
+    }
     let (kind, key) = identity(file.scope);
-    match file.settings(directory) {
-        Ok(Some(fields)) => {
-            let slot = if file.backup { &mut snapshot.backups } else { &mut snapshot.items };
-            slot.push(Item { kind: kind.into(), key: key.into(), value: value(file.scope, &fields) });
-        }
-        Err(e) if !file.backup => {
-            let witness = file_witness(directory, OsStr::new(file.name));
-            report_file(snapshot, (kind, key), (e, witness));
-        }
-        // 可选备份未通过校验时不能用于还原，活动文件仍独立报告。
-        Ok(None) | Err(_) => (),
+    let live = match Live::observe(directory, OsStr::new(file.name), file.scope) {
+        Ok(Some(live)) => live,
+        Ok(None) => return,
+        Err(error) => return report_file(snapshot, (kind, key), error),
+    };
+    if file.scope == Scope::Global && live.is_corrupted() {
+        // 原备份不合格时，只省略整文件候选，不影响原件诊断。
+        snapshot.full_global_backup = super::full_backup::Candidate::inspect(directory, &live).ok().flatten();
+    }
+    record_live(snapshot, (kind, key), live);
+}
+
+fn observe_backup(file: ConfigFile<'_>, directory: &File, snapshot: &mut Snapshot) {
+    // 可选备份读错不阻断活动值判定；只有读到归属匹配的投影才展示候选。
+    let projection = file.settings(directory).ok().flatten().and_then(|fields| value(file.scope, &fields));
+    let (kind, key) = identity(file.scope);
+    snapshot.backups.extend(projection.map(|value| Item { kind: kind.into(), key: key.into(), value }));
+}
+
+fn record_live(snapshot: &mut Snapshot, (kind, key): (&str, &str), live: Live) {
+    // 畸形且归属明确的原件也有见证；普通读错仍不能授权覆盖。
+    if live.fields.is_ok() || live.is_corrupted() {
+        snapshot.witnesses.insert((kind.into(), key.into()), live.witness);
+    }
+    match live.fields {
+        Ok(_) => snapshot.items.extend(live.projection.map(|value| Item { kind: kind.into(), key: key.into(), value })),
+        Err(error) => report_file(snapshot, (kind, key), error),
     }
 }
 
@@ -119,23 +137,11 @@ fn capture_games(root: &File, snapshot: &mut Snapshot) {
 // 令牌只检查名字是否存在，连原文件内容都不读。
 fn capture_credential(root: &File, snapshot: &mut Snapshot, (name, role): (&str, &str)) -> io::Result<()> {
     match rustix::fs::statat(root, name, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(_) => snapshot.issues.push(("credential".into(), role.into(), "Excluded from recovery; configure separately if needed".into())),
+        Ok(_) => snapshot.issues.push(("credential".into(), role.into(), "dataRecovery.reason.credentialExcluded".into())),
         Err(rustix::io::Errno::NOENT) => (),
         Err(e) => return Err(e.into()),
     }
     Ok(())
-}
-
-// 日志保留策略不属于通用键值配置，按自己的读入口与序列化规则归档。
-fn capture_policy(root: &File, snapshot: &mut Snapshot) {
-    match StoragePolicy::read_at(root) {
-        Ok(Some(policy)) => snapshot.items.push(Item { kind: LOG.into(), key: "policy".into(), value: policy.recovery_value() }),
-        Ok(None) => (),
-        Err(error) => {
-            let witness = file_witness(root, OsStr::new(storage_policy::NAME));
-            report_file(snapshot, (LOG, "policy"), (error, witness));
-        }
-    }
 }
 
 pub(in crate::server::metadata) fn capture(_: &Path, config: &Path, snapshot: &mut Snapshot) -> io::Result<()> {
@@ -145,22 +151,11 @@ pub(in crate::server::metadata) fn capture(_: &Path, config: &Path, snapshot: &m
     capture_games(&root, snapshot);
     capture_credential(&root, snapshot, ("github.token", "GitHub token"))?;
     capture_credential(&root, snapshot, ("nexus.token", "Nexus API key"))?;
-    capture_policy(&root, snapshot);
     Ok(())
 }
 
-// 原始摘要仅用于确认现场未变化；普通配置值不会来自损坏字节。
-type Failure = (io::Error, io::Result<Option<String>>);
-
-fn report_file(snapshot: &mut Snapshot, (kind, key): (&str, &str), (error, witness): Failure) {
-    if let Ok(Some(witness)) = witness {
-        snapshot.witnesses.insert((kind.into(), key.into()), witness);
-    }
-    let role = match kind {
-        GLOBAL => "global.conf",
-        GAME => "games/*.conf",
-        _ => "log-storage.json",
-    };
+fn report_file(snapshot: &mut Snapshot, (kind, key): (&str, &str), error: io::Error) {
+    let role = if kind == HOME { "global.conf" } else { "games/*.conf" };
     snapshot.issues.push((kind.into(), key.into(), format!("{role}: {}", diagnostic(error))));
 }
 

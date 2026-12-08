@@ -5,15 +5,16 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { bindGameProfiles } from '../../library/game-profiles.mjs'
 import { attachDiagnostics } from '../../shared/operation.mjs'
+import { nativeWorkspace } from '../fixtures/coverage-ipc.mjs'
 
-function bridge(run, openPath = async () => '', root = '/fixture', writer) {
+function bridge(run, openPath = async () => '', root = '/fixture', writer, screen) {
   // IPC 模拟使用同一个窗口对象和主帧对象，便于单独替换其中一个来验证拒绝条件。
   const page = new URL('file:///fixture/index.html')
   let invoke
   const mainFrame = { url: page.href + '#/' }
   const contents = { mainFrame, ipc: { handle: (_channel, handler) => { invoke = handler } } }
   // 直接调用注册的处理器，仍保留来自 Electron 的 sender 和 senderFrame 两项身份。
-  bindGameProfiles(contents, page, { root, run, openPath, writer })
+  bindGameProfiles(contents, page, { root, run, openPath, writer, screen })
   return { call: (...args) => invoke({ sender: contents, senderFrame: mainFrame }, ...args), invoke, contents }
 }
 
@@ -38,6 +39,51 @@ test('启动等待同游戏已发出的保存，且不能提交草稿作为启�
   assert.deepEqual(await write, { value: {} })
   assert.deepEqual(await launch, { value: { completed: true } })
   assert.deepEqual(calls.at(-1), ['launch', 'fixture', undefined])
+})
+
+test('保存关闭单游戏的配置可返回清理阶段代码，而不是成功回执', async t => {
+  // 已保存的配置和未完成的部署清理是两个结果，页面要能区分二者。
+  const { root } = await nativeWorkspace(t, `
+    test "$*:$#" = "ui-game-profile save fixture:3"
+    test "$(cat)" = '{"launch":{"migotoEnabled":false}}'
+    printf '{"kind":"businessError","operationId":"%s","errorCode":"MIGOTO_CLEANUP_PARTIAL"}\\n' "$SSMT4_OPERATION_ID" >&2
+    printf '{"operationId":"%s","level":"ERROR","cause":"无法确认部署清理结果"}\\n' "$SSMT4_OPERATION_ID" >&2
+    exit 65
+  `)
+  // 验证转发的原生诊断号，而不是只检查窗口能显示通用失败。
+  const { call, contents } = bridge(undefined, undefined, root)
+  const events = []
+  attachDiagnostics(contents, { native: event => events.push(event), electron: event => events.push(event) })
+  const result = await call('save', 'fixture', '{"launch":{"migotoEnabled":false}}')
+  assert.equal(result.errorCode, 'MIGOTO_CLEANUP_PARTIAL')
+  assert.equal(result.value, undefined)
+  assert.match(result.error, /\[诊断 [0-9a-f-]+\]$/)
+  assert.deepEqual(events.map(event => [event.level, event.operationId]), [['ERROR', result.operationId]])
+})
+
+test('启动和预览将原生导入错误码与诊断编号传给页面', async t => {
+  // 预览能单独报告目录拒绝；实际启动时无法确认目录状态是另一种故障。
+  const { root } = await nativeWorkspace(t, `
+    case "$2" in
+      preview) code=GAME_IMPORT_ACCESS_DENIED ;;
+      launch) code=GAME_IMPORT_STATUS_UNKNOWN ;;
+      *) exit 2 ;;
+    esac
+    printf '{"kind":"businessError","operationId":"%s","errorCode":"%s"}\\n' "$SSMT4_OPERATION_ID" "$code" >&2
+    printf '{"operationId":"%s","level":"ERROR","cause":"无法核实导入目录"}\\n' "$SSMT4_OPERATION_ID" >&2
+    exit 65
+  `)
+  const { call, contents } = bridge(undefined, undefined, root)
+  attachDiagnostics(contents, { native: () => {}, electron: () => {} })
+  // 启动需要已有资料，只允许预览携带草稿配置。
+  const preview = await call('preview', 'fixture', '{}')
+  const launch = await call('launch', 'fixture')
+  assert.equal(preview.errorCode, 'GAME_IMPORT_ACCESS_DENIED')
+  assert.equal(launch.errorCode, 'GAME_IMPORT_STATUS_UNKNOWN')
+  for (const failure of [preview, launch]) {
+    assert.equal(failure.value, undefined)
+    assert.match(failure.error, /\[诊断 [0-9a-f-]+\]$/)
+  }
 })
 
 test('目录动作只在原主帧获授权时打开宿主核对的路径', async () => {
@@ -139,7 +185,7 @@ test('重开窗口可读取并终止未完成的启动，配置保存不会阻�
 async function captureFixture(t) {
   const root = await mkdtemp(join(tmpdir(), 'ssmt4-game-log-'))
   const helper = join(root, 'helper.cjs')
-  const env = { SSMT4_HOST_BINARY: helper, SSMT4_GAME_LOG_FD: '9' }
+  const env = { SSMT4_HOST_BINARY: helper, SSMT4_GAME_LOG_FD: '9', SSMT4_GAME_DISPLAY_SIZE: 'stale' }
   // 故意设置继承值，区分桌面为本次启动公布的 fd 与调用进程环境。
   const previous = Object.entries(env).map(([name]) => [name, process.env[name]])
   t.after(() => {
@@ -177,7 +223,7 @@ const receipt = JSON.stringify(action === 'session' ? { phase: 'idle' }
   : action === 'stop' ? { completed: input === ${JSON.stringify(gameToken)} && fd === null }
   : id === 'failed' ? { captureWarnings: ${JSON.stringify(captureWarnings)} }
   : id === 'warnings' ? { completed: true, captureWarnings: ${JSON.stringify(captureWarnings)} }
-  : { fd, ...(action === 'launch' && { completed: true }) })
+  : { fd, size: process.env.SSMT4_GAME_DISPLAY_SIZE, ...(action === 'launch' && { completed: true }) })
 if (action !== 'stop') equal(input, '')
 if (action === 'session') equal(fd, null)
 equal(writeSync(1, receipt), Buffer.byteLength(receipt), '助手回执写入不完整')
@@ -205,9 +251,9 @@ test('启动助手无需开窗便通过私有 fd 3 转发到宿主，其他操�
   const { call } = bridge(undefined, undefined, root, { request(action, { events }) {
     seen.push([action, events])
     return { accepted: events.length, dropped: 0, rejected: 0 }
-  } })
+  } }, { getPrimaryDisplay: () => ({ detected: true, size: { width: 1600, height: 900 }, scaleFactor: 1.5 }) })
   assert.deepEqual(await call('read', 'fixture'), { value: { fd: null } })
-  assert.deepEqual(await call('launch', 'fixture'), { value: { fd: '3', completed: true } })
+  assert.deepEqual(await call('launch', 'fixture'), { value: { fd: '3', size: '2400x1350', completed: true } })
   assert.deepEqual(await call('session', 'fixture'), { value: { phase: 'idle' } })
   assert.deepEqual(await call('stop', 'fixture', gameToken), { value: { completed: true } })
   assert.deepEqual(seen, [['externalBatch', [runtime]]])

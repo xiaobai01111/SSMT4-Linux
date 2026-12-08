@@ -160,9 +160,10 @@ def seed(binary, home, http):
     if (home / '.SSMT4-Linux').exists():
         raise ValueError('HOME 已有应用数据，请使用新的临时目录')
     home.mkdir(parents=True, exist_ok=True)
-    # 主数据根也必须是私有目录；不能依赖运行验收的终端恰好使用 022 umask。
-    (home / '.SSMT4-Linux').mkdir(mode=0o700)
     (home / '.tmp').mkdir(exist_ok=False)
+    # 让正式首启登记空布局，不把稍后写入的组件清单当成首次授权依据。
+    subprocess.run([binary, 'db', 'migrate'], cwd=home, env=environment(home),
+                   check=True, stdout=subprocess.PIPE, timeout=15)
     seed_resource_index(home)
     install_wrapper(home)
     rules = {}

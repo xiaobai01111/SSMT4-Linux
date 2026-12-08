@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url'
 const root = 'target/backend-checks'
 const usage = '用法：node scripts/check-backend.mjs [required|extended|miri|bench|concurrency]'
 // 后端和前端使用同一份原始分数门禁；分析失败时不能沿用旧报告。
-const quality = 'fuck-u-code analyze . --format json > "$1" && jq -ers -f scripts/checks/quality-gate.jq "$1"'
+const quality = 'sh scripts/checks/quality-tool.sh analyze . --format json > "$1" && jq -ers -f scripts/checks/quality-gate.jq "$1"'
 
 const modes = {
   required: reports => [

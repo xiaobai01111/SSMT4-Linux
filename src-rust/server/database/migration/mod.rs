@@ -2,8 +2,10 @@
 
 mod backup;
 mod catalog;
+mod equivalence;
 mod history;
 mod legacy;
+mod retention;
 mod snapshot;
 
 use super::{DatabaseError, DatabaseResult, guarded};
@@ -11,10 +13,16 @@ use crate::server::logging::{Event, Level};
 #[cfg(ssmt4_database_dev)]
 pub(super) use catalog::require_development_marker;
 use catalog::{Catalog, State};
-pub(in crate::server) use legacy::{pre_refactor, stage_pre_refactor};
+pub(in crate::server) use legacy::{pre_refactor, stage_pre_refactor_in};
 use refinery_core::{Report, Runner};
 use rusqlite::{Connection, Transaction};
-use std::{io::Write, path::Path};
+use std::{
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+pub(in crate::server) use backup::backup_snapshot_in;
+pub(super) use backup::before_upgrade;
 
 // 此导出只供开发重置使用；正式构建仅能在升级写锁下调用备份。
 #[cfg(ssmt4_database_dev)]
@@ -93,29 +101,30 @@ fn description(catalog: &Catalog, state: &State<'_>) -> String {
     )
 }
 
-// 测试可以使用纯内存库；所有文件库都由调用方提供备份所在的目录。
-pub(super) fn apply(db: &mut Connection, path: Option<&Path>) -> DatabaseResult<()> {
-    apply_catalog(db, catalog::active()?, path)
+type MakeBackup<'a> = dyn Fn(&Connection) -> DatabaseResult<PathBuf> + 'a;
+
+pub(super) fn apply(db: &mut Connection, backup: &MakeBackup<'_>, first: bool) -> DatabaseResult<()> {
+    apply_with_backup(db, catalog::active()?, (Some(backup), first))
 }
 
-fn apply_catalog(db: &mut Connection, catalog: &Catalog, path: Option<&Path>) -> DatabaseResult<()> {
+// 迁移夹具通常使用内存库；文件夹具只在真正升级时打开备份目录。
+#[cfg(test)]
+fn apply_catalog(db: &mut Connection, catalog: &Catalog, (path, first): (Option<&Path>, bool)) -> DatabaseResult<()> {
+    let backup = |expected: &Connection| backup::test_backup(path.expect("文件迁移夹具必须提供路径"), expected);
+    apply_with_backup(db, catalog, (path.map(|_| &backup as &MakeBackup<'_>), first))
+}
+
+fn apply_with_backup(db: &mut Connection, catalog: &Catalog, (backup, first): (Option<&MakeBackup<'_>>, bool)) -> DatabaseResult<()> {
     let mut saved = None;
     // SQLite 先取得写锁；只读备份和版本确认之间不会出现其他提交。
     let outcome = guarded(
         db,
         |tx| {
-            let state = catalog.inspect(tx)?;
-            log_plan(catalog, &state);
-            // 业务助手可能反复打开当前库；完整检查由启动核对和 db verify 执行。
-            if state.pending().is_empty() {
+            let Some((runner, point)) = prepare_upgrade(tx, catalog, (backup, first))? else {
                 return Ok(false);
-            }
-            let version = state.version();
-            if version != 0 {
-                catalog.verify(tx, version)?;
-                saved = path.map(backup::before_upgrade).transpose()?;
-            }
-            run_scripts(tx, state.runner)?;
+            };
+            saved = point;
+            run_scripts(tx, runner)?;
             Ok(true)
         },
         |tx, changed| finish(tx, catalog, *changed),
@@ -125,6 +134,36 @@ fn apply_catalog(db: &mut Connection, catalog: &Catalog, path: Option<&Path>) ->
         Event::new(Level::Info, ("database", "migration_committed"), "结构、完整性及外键校验通过；迁移已提交").record();
     }
     Ok(())
+}
+
+fn prepare_upgrade<'a>(
+    tx: &Transaction<'_>,
+    catalog: &'a Catalog,
+    (backup, first): (Option<&MakeBackup<'_>>, bool),
+) -> DatabaseResult<Option<(&'a Runner, Option<PathBuf>)>> {
+    let state = inspect_before_migration(catalog, tx, first)?;
+    log_plan(catalog, &state);
+    // 业务助手可能反复打开当前库；完整检查由启动核对和 db verify 执行。
+    if state.pending().is_empty() {
+        return Ok(None);
+    }
+    let version = state.version();
+    if version == 0 {
+        // 新库没有已发布版本可供备份。
+        return Ok(Some((state.runner, None)));
+    }
+    catalog.verify(tx, version)?;
+    let saved = backup.map(|save| save(tx)).transpose()?;
+    Ok(Some((state.runner, saved)))
+}
+
+fn inspect_before_migration<'a>(catalog: &'a Catalog, tx: &Transaction<'_>, first: bool) -> DatabaseResult<State<'a>> {
+    let state = catalog.inspect(tx)?;
+    if !first {
+        // 有文件名不代表曾发布正式结构，不能接管同名空库。
+        require_version(&state)?;
+    }
+    Ok(state)
 }
 
 // 回调阶段不得写版本头，由事务收尾统一发布。

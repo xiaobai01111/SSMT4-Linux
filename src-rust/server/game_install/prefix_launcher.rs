@@ -53,6 +53,14 @@ pub(crate) fn validate_exe(path: &str) -> io::Result<()> {
 }
 
 pub(crate) fn select(db: &Connection, row: &Installed, source: Option<&InstallSource>) -> io::Result<Option<PrefixLauncher>> {
+    select_for_launch((db, row), source, true)
+}
+
+pub(crate) fn select_for_launch(
+    (db, row): (&Connection, &Installed),
+    source: Option<&InstallSource>,
+    persist: bool,
+) -> io::Result<Option<PrefixLauncher>> {
     // 调用者已核验在线收据；在 SQLite 中再比对任务、游戏、计划和渠道。
     let identity = params![row.job_id, row.game_id, row.plan_sha256, row.channel];
     let stored: Option<String> = db
@@ -74,6 +82,10 @@ pub(crate) fn select(db: &Connection, row: &Installed, source: Option<&InstallSo
     // 状态可能频繁轮询；重复观察同一个值不应争用写事务。
     if current == offline.as_ref() {
         return Ok(offline);
+    }
+    // 预检仍可报告最新身份，但不在查询时更新离线缓存。
+    if !persist {
+        return Ok(current.cloned());
     }
     let value = PrefixLauncher::serialize_for_channel(&row.channel, current)?;
     // 展示缓存不能覆盖已经卸载或另行发布的安装。

@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>SSMT4-Linux</title>
+  <link rel="stylesheet" href="../../../node_modules/daisyui/components/button.css">
+  <link rel="stylesheet" href="../../../node_modules/daisyui/components/card.css">
+  <link rel="stylesheet" href="../../../node_modules/daisyui/components/input.css">
+  <link rel="stylesheet" href="./style.css">
+</head>
+<body>
+  <main class="card card-border" aria-labelledby="rescue-title">
+    <div class="card-body">
+      <h1 id="rescue-title" class="card-title" data-label="title"></h1>
+      <p id="rescue-reason" data-label="reason"></p>
+      <p data-label="readOnly"></p>
+      <details>
+        <summary data-label="diagnostic"></summary>
+        <pre id="rescue-diagnostic" tabindex="0"></pre>
+      </details>
+      <div class="card-actions">
+        <button id="rescue-portable-open" class="btn" type="button" aria-haspopup="dialog" aria-controls="rescue-portable-dialog" data-portable-label="rescue"></button>
+        <button id="rescue-retry" class="btn" type="button" data-label="retry"></button>
+      </div>
+      <p id="rescue-portable-status" role="status" hidden></p>
+    </div>
+  </main>
+  <dialog id="rescue-confirmation" aria-labelledby="rescue-confirm-title" aria-describedby="rescue-confirm-detail">
+    <h2 id="rescue-confirm-title" data-label="retry"></h2>
+    <p id="rescue-confirm-detail" data-label="confirmDetail"></p>
+    <p id="rescue-error" role="alert" data-label="retryError" hidden></p>
+    <div class="card-actions">
+      <button id="rescue-cancel" class="btn" type="button" data-label="cancel" autofocus></button>
+      <button id="rescue-confirm" class="btn" type="button" data-label="confirm"></button>
+    </div>
+  </dialog>
+  <dialog id="rescue-portable-dialog" aria-labelledby="rescue-portable-title" aria-describedby="rescue-portable-help">
+    <h2 id="rescue-portable-title" data-portable-label="rescue"></h2>
+    <p id="rescue-portable-help" data-portable-label="rescueHelp"></p>
+    <form id="rescue-portable-form">
+      <p data-portable-label="sourceTrust"></p>
+      <label for="rescue-portable-code" data-portable-label="code"></label>
+      <input id="rescue-portable-code" class="input" type="password" maxlength="64" autocomplete="off" spellcheck="false" autofocus>
+      <button id="rescue-portable-verify" class="btn" type="submit" data-portable-label="verify" disabled></button>
+    </form>
+    <pre id="rescue-portable-preview" hidden></pre>
+    <p id="rescue-portable-error" role="alert" data-portable-label="verifyError" hidden></p>
+    <div class="card-actions">
+      <button id="rescue-portable-close" class="btn" type="button" data-portable-label="close"></button>
+    </div>
+  </dialog>
+</body>
+</html>

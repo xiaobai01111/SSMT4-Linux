@@ -1,0 +1,78 @@
+diff --git a/dist/parser/tree-sitter-parser.js b/dist/parser/tree-sitter-parser.js
+--- a/dist/parser/tree-sitter-parser.js
++++ b/dist/parser/tree-sitter-parser.js
+@@ -620,5 +620,9 @@
+             const lineCount = this.calculateOwnLineCount(node);
+             const parameterCount = this.countParameters(node);
++            // 与 Clippy 一样，单独标记受非 Rust 调用约定约束的签名。
++            const abi = this.language === 'rust' && node.namedChildren
++                .find(child => child.type === 'function_modifiers')?.namedChildren
++                .find(child => child.type === 'extern_modifier');
+             const bodyNode = node.childForFieldName(this.config.functionBodyField);
+             const complexity = bodyNode ? this.calculateComplexity(bodyNode) + 1 : 1;
+             const nestingDepth = bodyNode ? this.calculateMaxNesting(bodyNode, 0) : 0;
+@@ -631,5 +635,6 @@
+                 complexity,
+                 parameterCount,
++                foreignAbi: Boolean(abi && abi.firstNamedChild?.text !== '"Rust"'),
+                 nestingDepth,
+                 hasDocstring,
+             });
+@@ -723,6 +728,9 @@
+                 name = node.childForFieldName(this.config.classNameField)?.text ?? null;
+                 bodyNode = node.childForFieldName(this.config.classBodyField);
+             }
++            // 类型位置上的无正文标签只是引用；独立前置声明仍须检查名称。
++            if ((this.language === 'c' || this.language === 'cpp') && !bodyNode && node.parent?.childForFieldName('type')?.id === node.id)
++                return;
+             if (!name)
+                 return;
+             const startLine = node.startPosition.row + 1;
+diff --git a/dist/metrics/size/parameter-count.js b/dist/metrics/size/parameter-count.js
+--- a/dist/metrics/size/parameter-count.js
++++ b/dist/metrics/size/parameter-count.js
+@@ -30,7 +30,12 @@
+         }
++        let counted = 0;
+         let totalParams = 0;
+         let maxParams = 0;
+         const locations = [];
+         for (const func of functions) {
++            // 固定 ABI 参数不计为本项目设计的参数；其他指标仍检查完整函数。
++            if (func.foreignAbi)
++                continue;
++            counted++;
+             totalParams += func.parameterCount;
+             if (func.parameterCount > maxParams) {
+@@ -47,3 +52,3 @@
+         }
+-        const avgParams = totalParams / functions.length;
++        const avgParams = counted === 0 ? 0 : totalParams / counted;
+         let normalizedScore;
+diff --git a/dist/metrics/error/error-handling.js b/dist/metrics/error/error-handling.js
+--- a/dist/metrics/error/error-handling.js
++++ b/dist/metrics/error/error-handling.js
+@@ -32,3 +32,3 @@
+     calculate(parseResult) {
+-        const { functions, filePath, content } = parseResult;
++        const { functions, filePath, content, language } = parseResult;
+         if (functions.length === 0 || !content) {
+@@ -43,3 +43,3 @@
+         }
+-        const { errorProneCallCount, locations } = this.analyzeErrorHandling(content, filePath);
++        const { errorProneCallCount, locations } = this.analyzeErrorHandling(content, filePath, language);
+         if (errorProneCallCount === 0) {
+@@ -104,3 +104,3 @@
+     }
+-    analyzeErrorHandling(content, filePath) {
++    analyzeErrorHandling(content, filePath, language) {
+         const lines = content.split('\n');
+@@ -129,5 +129,7 @@
+                 continue;
+             }
+-            if (!this.isErrorProneCall(trimmed))
++            // Rust 的声明名不是调用；同一行的实际调用仍交给原有规则。
++            const calls = language === 'rust' ? trimmed.replace(/\bfn\s+(?:r#)?\w+(?=\s*\()/g, 'fn') : trimmed;
++            if (!this.isErrorProneCall(calls))
+                 continue;
+             errorProneCallCount++;

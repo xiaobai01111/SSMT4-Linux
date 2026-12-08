@@ -2,6 +2,7 @@ import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { join } from 'node:path'
 import { isFile } from '../options.mjs'
+import { isProtonBuild } from './proton-header.mjs'
 
 const channels = { dll: 'loaddll', seh: 'seh', thread: 'thread', process: 'process', registry: 'reg', sync: 'sync', memory: 'heap', audio: 'mmdevapi', input: 'dinput', network: 'winsock', mono: 'mscoree', gecko: 'mshtml' }
 const dxvk = { OFF: 'none', ERROR: 'error', WARN: 'warn', INFO: 'info', DEBUG: 'debug' }
@@ -93,7 +94,7 @@ async function configureProton(plan, session) {
   const { fields, settings, set } = session
   const script = await prefix(join(files.proton, 'proton'), 384 * 1024)
   const version = (await prefix(join(files.proton, 'version'), 128)).split('\n', 1)[0].trim()
-  if (/^[\w .+-]{1,100}$/.test(version)) fields.protonBuild = version
+  if (isProtonBuild(version)) fields.protonBuild = version
   // 不使用 default/experimental 等偏好充当版本号。
   if (script.includes('WINEDEBUG')) set('WINEDEBUG', wine(settings))
   if (config.runtime.dxvk.version === 'disabled') return

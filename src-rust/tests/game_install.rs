@@ -5,12 +5,16 @@ use std::process::Command;
 const FIXTURES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src-rust/tests/fixtures");
 
 fn scenario(name: &str) {
-    let status = Command::new("python3")
-        .arg("-B")
-        .arg(FIXTURES)
-        .args(["game.cases", name, env!("CARGO_BIN_EXE_ssmt4-linux")])
-        .status()
-        .expect("启动游戏安装场景");
+    let mut runner = if matches!(name, "external-access" | "external-launcher") && rustix::process::geteuid().is_root() {
+        // 仅降权这个夹具的子进程：root 的 DAC 能力会绕过真实权限故障。
+        let mut command = Command::new("setpriv");
+        command.args(["--bounding-set=-dac_override,-dac_read_search", "--", "python3"]);
+        command
+    } else {
+        Command::new("python3")
+    };
+    let status =
+        runner.arg("-B").arg(FIXTURES).args(["game.cases", name, env!("CARGO_BIN_EXE_ssmt4-linux")]).status().expect("启动游戏安装场景");
     assert!(status.success(), "游戏安装场景 {name}：{status}");
 }
 
@@ -24,6 +28,11 @@ fn preserves_tree_without_running_programs() {
 #[test]
 fn external_directory_keeps_source_and_private_workspace_separate() {
     scenario("external-directory");
+}
+
+#[test]
+fn external_access_failures_preserve_binding_and_pending_update() {
+    scenario("external-access");
 }
 
 #[test]
@@ -63,6 +72,17 @@ fn external_update_preserves_a_corrected_import_entry() {
     scenario("update-corrected");
 }
 
+// 实际发布的默认目标决定支持路径；游戏本体和传输均使用隔离夹具。
+#[test]
+fn external_update_covers_all_shipped_games() {
+    scenario("update-shipped-games");
+}
+
+#[test]
+fn external_update_patcher_pak_rejects_a_mirror_that_ignores_range() {
+    scenario("update-patcher-pak-ignores-range");
+}
+
 #[test]
 fn extracts_byte_split_zip_without_disturbing_other_tasks() {
     scenario("split");
@@ -83,6 +103,18 @@ fn patcher_pak_refuses_mismatched_member() {
 #[test]
 fn resumes_frozen_plan_after_host_restart() {
     scenario("pause");
+}
+
+// 旧宿主误封存的子任务仍应保留原父任务、冻结选择和暂停意图。
+#[test]
+fn renumbered_game_download_recovers_a_frozen_paused_task() {
+    scenario("pause-renumber");
+}
+
+// 同卷改号后的向导介质可以继续校验，但不能消耗用户的执行确认。
+#[test]
+fn renumbered_installer_recovers_without_starting_the_wizard() {
+    scenario("installer-renumber");
 }
 
 // 成员先于父日志暂停时重启也不准联网；继续的父日志落盘失败不得提前派工。
@@ -115,6 +147,26 @@ fn replays_prepared_candidate_before_publication() {
 #[test]
 fn replays_registration_without_second_extraction() {
     scenario("after-rename");
+}
+
+#[test]
+fn recovery_contention_during_install_publication() {
+    scenario("recovery-during-install");
+}
+
+#[test]
+fn recovery_contention_during_uninstall_isolation() {
+    scenario("recovery-during-uninstall");
+}
+
+#[test]
+fn recovery_contention_blocks_installer_until_backup_writer_exits() {
+    scenario("install-during-recovery");
+}
+
+#[test]
+fn interrupted_recursive_uninstall_never_deletes_a_replacement() {
+    scenario("uninstall-partial");
 }
 
 // 容量按卷检查；正文摘要错误与预检不足是两种不同的终态原因。
@@ -158,7 +210,7 @@ fn legacy_tree_needs_its_original_checksums() {
 // 两个缓存场景都用正式下载宿主，从磁盘和原有游戏维护入口验证结果。
 fn fixture_case(name: &str) -> std::io::Result<()> {
     let status = Command::new("python3").arg("-B").arg(FIXTURES).args([name, env!("CARGO_BIN_EXE_ssmt4-linux")]).status()?;
-    assert!(status.success(), "游戏缓存场景 {name} 失败：{status}");
+    assert!(status.success(), "游戏场景 {name} 失败：{status}");
     Ok(())
 }
 
@@ -177,4 +229,11 @@ fn cache_cleanup_preserves_legacy_verification_and_uninstall() -> std::io::Resul
 #[test]
 fn restarts_retirement_without_claiming_replaced_logs() -> std::io::Result<()> {
     fixture_case("game.retirement_restart")
+}
+
+// 需要调用者提供独立的 X 显示器；受控本地子进程不需要 Wine 或下载运行时。
+#[test]
+#[ignore = "需要专用 DISPLAY 和相同的 SSMT4_WIZARD_TEST_DISPLAY"]
+fn interrupted_installer_without_receipt_is_not_replayed() -> std::io::Result<()> {
+    fixture_case("game.wizard_receipt")
 }

@@ -1,6 +1,10 @@
 allowBuilds:
   esbuild: true
+  tree-sitter-bash: set this to true or false
 
 overrides:
+  # node-pre-gyp 2 仍锁在含安全问题的 tar 7；归档接口在 tar 8 保留。
+  '@mapbox/node-pre-gyp@2.0.3>tar': 8.0.2
   # archiver 8 仍依赖 readdir-glob 3；只替换该链上的受影响版本。
-  'readdir-glob@3.0.0>minimatch': 11.0.9
+  'readdir-glob@3.0.0>minimatch': 11.0.10
+  "eff-u-code>tree-sitter": "0.24.3"

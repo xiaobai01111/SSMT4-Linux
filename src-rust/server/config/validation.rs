@@ -54,7 +54,7 @@ fn read_lines(text: &str) -> io::Result<Settings> {
 }
 
 /// 去除并验证归属头，保留版本号和原始字段供父模块执行迁移。
-pub(super) fn read_document(scope: Scope<'_>, text: &str) -> io::Result<Settings> {
+pub(in crate::server) fn read_document(scope: Scope<'_>, text: &str) -> io::Result<Settings> {
     let mut fields = read_lines(text)?;
     // 全局文件没有 game_id。手工复制或错放的游戏文件也须通过归属检查。
     let game_id = fields.remove("game_id");

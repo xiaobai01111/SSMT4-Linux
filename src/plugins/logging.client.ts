@@ -1,15 +1,15 @@
 import { createLogger, errorDetails, rendererErrors } from '../diagnostics/logging.ts'
+import { publicLogSource } from '../shared/log-fields.ts'
 
-// 只接收会影响页面执行或显示的资源，地址服从统一日志的字段限额。
+// 只接收会影响页面执行或显示的资源，不把实际加载的地址重复放入原因文本。
 function resourceFailure(event: Event) {
   const target = event.target as HTMLElement | null
   if (!target?.tagName) return
   const tag = target.tagName
   if (!['SCRIPT', 'LINK', 'IMG', 'VIDEO', 'AUDIO', 'SOURCE'].includes(tag)) return
   if (tag === 'LINK' && !['stylesheet', 'modulepreload'].includes(target.getAttribute('rel') ?? '')) return
-  const resource = target.getAttribute(tag === 'LINK' ? 'href' : 'src')
-  const cause = tag + ' 元素加载失败' + (resource ? '：' + resource : '')
-  return { ...rendererErrors.resource, phase: tag.toLowerCase(), file: resource || undefined, cause }
+  const file = publicLogSource(target.getAttribute(tag === 'LINK' ? 'href' : 'src'))
+  return { ...rendererErrors.resource, phase: tag.toLowerCase(), file, cause: tag + ' 元素加载失败' }
 }
 
 function collectWindowErrors(log: ReturnType<typeof createLogger>, seen: Set<unknown>) {
@@ -23,7 +23,7 @@ function collectWindowErrors(log: ReturnType<typeof createLogger>, seen: Set<unk
     if (seen.has(event.error)) return
     void log.error({
       ...rendererErrors.runtime, ...errorDetails(event.error ?? event.message),
-      file: event.filename || undefined, line: event.lineno || undefined,
+      file: publicLogSource(event.filename), line: event.lineno || undefined,
     })
   }
   const onRejection = (event: PromiseRejectionEvent) => {

@@ -24,12 +24,12 @@ const props = defineProps<{
   details?: { item: RemoteModItem, details: RemoteModDetails }
   selectedEntry?: GameModSummary
   modsDirectory: string
+  updateNexusToken: (token: string | null) => Promise<'read-only' | undefined>
 }>()
 const emit = defineEmits<{
   refresh: [query: string, page: number, provider?: RemoteModProvider]
   inspect: [item: RemoteModItem]
   download: [file: number, grant?: string]
-  nexusToken: [token: string | null]
   closeDetails: []
 }>()
 
@@ -96,10 +96,12 @@ function switchProvider(event: Event) {
   emit('refresh', submittedQuery.value, 1, source)
 }
 
-function saveNexusToken() {
-  const value = token.value.trim()
-  token.value = ''
-  if (value) emit('nexusToken', value)
+async function saveNexusToken() {
+  const draft = token.value
+  const value = draft.trim()
+  if (!value || props.remoteLoading || props.actionBusy) return
+  const result = await props.updateNexusToken(value)
+  if (result !== 'read-only' && token.value === draft) token.value = ''
 }
 
 function download(file: number) {
@@ -145,7 +147,10 @@ async function openWebsite(event: MouseEvent, url: string, name: string) {
   <div class="remote-mods">
     <section class="group-card" :aria-labelledby="`${id}-title`">
       <header class="panel-head">
-      <h2 :id="`${id}-title`" class="group-title">{{ t('mods.remote.title') }}</h2>
+      <div class="panel-title">
+        <h2 :id="`${id}-title`" class="group-title">{{ t('mods.remote.title') }}</h2>
+        <span v-if="catalog" class="badge badge-xs badge-ghost tabular-nums">{{ t('mods.remote.listCount', { count: catalog.items.length }) }}</span>
+      </div>
       <div class="panel-actions">
         <a
           v-for="(url, name) in sites?.websites"
@@ -189,7 +194,8 @@ async function openWebsite(event: MouseEvent, url: string, name: string) {
     </form>
 
     <div v-if="nexus" class="nexus-band">
-      <p class="nexus-help">{{ t(nexus.configured ? 'mods.remote.nexusTokenConfigured' : 'mods.remote.nexusTokenHelp') }}</p>
+      <p class="nexus-help" role="status">{{ t(nexus.configured === null ? 'configSave.unconfirmed'
+        : nexus.configured ? 'mods.remote.nexusTokenConfigured' : 'mods.remote.nexusTokenHelp') }}</p>
       <form class="panel-actions" @submit.prevent="saveNexusToken">
         <input
           v-model="token"
@@ -197,16 +203,17 @@ async function openWebsite(event: MouseEvent, url: string, name: string) {
           type="password"
           maxlength="256"
           autocomplete="off"
+          :disabled="nexus.configured === null"
           :aria-label="t('mods.remote.nexusToken')"
           :placeholder="t('mods.remote.nexusToken')"
         />
-        <button class="btn btn-sm" :disabled="remoteLoading || actionBusy || !token.trim()">{{ t('mods.remote.nexusTokenSave') }}</button>
+        <button class="btn btn-sm" :disabled="remoteLoading || actionBusy || nexus.configured === null || !token.trim()">{{ t('mods.remote.nexusTokenSave') }}</button>
         <button
           v-if="nexus.configured"
           type="button"
           class="btn btn-sm"
           :disabled="remoteLoading || actionBusy"
-          @click="emit('nexusToken', null)"
+          @click="updateNexusToken(null)"
         >
           {{ t('mods.remote.nexusTokenClear') }}
         </button>
@@ -230,12 +237,12 @@ async function openWebsite(event: MouseEvent, url: string, name: string) {
     </div>
 
     <template v-if="catalog && provider">
-      <div class="list-header">
-        <strong>{{ providerName(provider) }}</strong>
-        <span>{{ t('mods.remote.listCount', { count: catalog.items.length }) }}</span>
+      <div class="list-header remote-grid">
+        <strong class="list-header__name">{{ providerName(provider) }}</strong>
+        <span class="list-header__count tabular-nums">{{ t('mods.remote.listCount', { count: catalog.items.length }) }}</span>
       </div>
       <ul v-if="catalog.items.length" class="list mod-list">
-        <li v-for="item in catalog.items" :key="item.id" class="list-row remote-row">
+        <li v-for="item in catalog.items" :key="item.id" class="list-row remote-grid remote-row">
           <button
             v-if="item.image && !failedImages.has(item.image.thumbnail)"
             type="button" class="btn btn-ghost btn-square btn-xs remote-row__icon"
@@ -354,15 +361,12 @@ async function openWebsite(event: MouseEvent, url: string, name: string) {
 </template>
 
 <style scoped>
-/* 与本地列表统一采用 AppearanceGroup 分区卡样式和全宽筛选条带。 */
-.remote-mods,
-.group-card {
+/* 与本地列表统一：标题栏、全宽筛选条带、表头与行共用同一组列宽。 */
+.remote-mods {
+  --remote-cols: 1.5rem minmax(0, 1fr) 15rem;
   display: flex;
   flex: 1;
   flex-direction: column;
-}
-
-.group-card {
   overflow: hidden;
   border: 1px solid var(--appearance-border);
   border-radius: 0.625rem;
@@ -370,10 +374,10 @@ async function openWebsite(event: MouseEvent, url: string, name: string) {
 }
 
 .panel-head,
+.panel-title,
 .panel-actions,
 .remote-filters,
 .target-inline,
-.list-header,
 .row-actions,
 .pagination-bar {
   display: flex;
@@ -382,14 +386,14 @@ async function openWebsite(event: MouseEvent, url: string, name: string) {
   gap: 0.5rem;
 }
 
-.panel-head,
-.list-header {
+.panel-head {
   justify-content: space-between;
+  padding: 0.875rem var(--group-inset);
+  border-block-end: 1px solid var(--appearance-border);
 }
 
-.panel-head {
-  padding: 1rem var(--group-inset);
-  border-block-end: 1px solid var(--appearance-border);
+.panel-title {
+  gap: 0.625rem;
 }
 
 .group-title {
@@ -457,13 +461,26 @@ async function openWebsite(event: MouseEvent, url: string, name: string) {
   color: var(--text);
 }
 
+/* 表头与行共用同一组网格列，来源名与数量、操作列纵向对齐。 */
+.remote-grid {
+  display: grid;
+  grid-template-columns: var(--remote-cols);
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.625rem var(--group-inset);
+}
+
 .list-header {
-  padding: 0.5625rem var(--group-inset);
   border-block-end: 1px solid var(--appearance-border);
   background: var(--color-base-200);
-  font-size: 0.8125rem;
+  font-size: 0.75rem;
   font-weight: 600;
   color: var(--appearance-muted);
+}
+
+/* 表头与行共用固定列宽，来源名与数量、操作列纵向对齐。 */
+.list-header__count {
+  text-align: end;
 }
 
 .mod-list {
@@ -472,10 +489,11 @@ async function openWebsite(event: MouseEvent, url: string, name: string) {
 }
 
 .remote-row {
-  align-items: center;
-  gap: 0.75rem;
-  padding: 0.75rem var(--group-inset);
   border-block-end: 1px solid color-mix(in srgb, var(--appearance-border) 60%, transparent);
+}
+
+.remote-row:last-child {
+  border-block-end: 0;
 }
 
 .remote-row:hover {
@@ -514,6 +532,18 @@ async function openWebsite(event: MouseEvent, url: string, name: string) {
   display: grid;
   gap: 0.25rem;
   min-inline-size: 0;
+}
+
+.row-actions {
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  gap: 0.125rem;
+}
+
+.row-actions svg {
+  inline-size: 0.9375rem;
+  block-size: 0.9375rem;
+  flex: none;
 }
 
 .remote-row__title,
@@ -586,14 +616,21 @@ async function openWebsite(event: MouseEvent, url: string, name: string) {
 }
 
 @container (max-width: 48rem) {
-  .remote-row {
-    grid-auto-flow: row;
-    grid-template-columns: auto minmax(0, 1fr);
+  .remote-mods {
+    --remote-cols: 1.5rem minmax(0, 1fr);
+  }
+
+  .list-header__count {
+    display: none;
   }
 
   .row-actions {
     grid-column: 1 / -1;
-    justify-content: flex-end;
+    justify-content: flex-start;
   }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 </style>

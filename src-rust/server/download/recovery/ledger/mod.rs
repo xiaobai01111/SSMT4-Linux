@@ -8,7 +8,7 @@ use super::{
     ranges::{Proof, RangeLayout},
 };
 use crate::server::{
-    filesystem::{descriptor, open_existing},
+    filesystem::{descriptor, open_existing, storage_volume},
     task_cache as cache,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -34,10 +34,10 @@ impl Slot {
         Ok(Self { key: record.key, file: stage.data })
     }
 
-    pub(super) fn checked(record: &Record, file: Identity) -> io::Result<Self> {
+    pub(super) fn checked(record: &Record, file: &File) -> io::Result<Self> {
         // 调用者持有的文件描述符必须指向原始暂存文件，而不仅是同一路径。
         let slot = Self::registered(record)?;
-        if file != slot.file {
+        if !storage_volume::matches(file, slot.file)? {
             return Err(invalid("固定文件的身份与检查点登记不符"));
         }
         Ok(slot)

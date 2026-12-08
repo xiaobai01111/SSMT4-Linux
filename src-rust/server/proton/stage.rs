@@ -7,7 +7,7 @@ mod tests;
 use super::{install::Private, layout};
 use crate::server::{
     download::object_identity,
-    filesystem::{clear_directory, descriptor},
+    filesystem::{clear_directory, descriptor, storage_volume},
     task_cache,
 };
 use rustix::fs::{AtFlags, Mode, mkdirat, unlinkat};
@@ -42,6 +42,12 @@ fn conflict() -> io::Error {
     io::Error::other("解包暂存的路径或对象身份与本任务不符")
 }
 
+fn matches_directory(file: &File, identity: [u8; 16]) -> io::Result<bool> {
+    // 解包目录沿用组件布局的大端身份，不能按下载归档的字节序读取。
+    let identity = u128::from_be_bytes(identity);
+    storage_volume::matches(file, ((identity >> 64) as u64, identity as u64))
+}
+
 // 仅缺失表示清理已完成；链接、跨挂载或权限错误都需要保留凭据。
 fn optional<T>(result: io::Result<T>) -> io::Result<Option<T>> {
     match result {
@@ -63,7 +69,7 @@ pub(super) fn inspect(private: &Private) -> io::Result<Option<(File, Proof)>> {
     let proof: Proof = serde_json::from_reader(BufReader::new(&file))?;
     let token = proof.name.strip_prefix(PREFIX).ok_or_else(conflict)?;
     // 不能拿另一任务或另一类别的日志授权删除，更不从磁盘接收带路径分隔符的暂存名。
-    if proof.task != layout::identity(&private.directory)?
+    if !matches_directory(&private.directory, proof.task)?
         || proof.kind != private.kind
         || token.len() != 16
         || !token.bytes().all(|ch| ch.is_ascii_alphanumeric())
@@ -77,7 +83,7 @@ impl Proof {
     fn directory(&self, parent: &File, name: &str, identity: [u8; 16]) -> io::Result<Option<File>> {
         let directory = optional(layout::local_dir(parent, name))?;
         if let Some(held) = &directory
-            && layout::identity(held)? != identity
+            && !matches_directory(held, identity)?
         {
             return Err(conflict());
         }

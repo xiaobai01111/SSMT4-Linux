@@ -14,13 +14,15 @@ pub(crate) use cache_scan::{cache_release, cache_scan};
 pub(in crate::server::proton) use publication::{complete_publication, require_publication};
 
 use super::{DownloadJob, Job, Kind, Release, TaskId};
-use crate::server::{database::Database, metadata::history as recovery_history, task_cache};
+use crate::server::{database::Database, task_cache};
 use journal::Journal;
 use rusqlite::Connection;
 use std::{collections::HashSet, io, path::PathBuf};
 
 pub(super) struct Store {
     db: Database,
+    // 清空只有当前下载宿主能提交，独立结算者不推进这个世代。
+    history_revision: i64,
     pub(super) root: PathBuf,
     // 仅本轮确证过归属的停止任务可读取传输器的内存快照；历史本身不保存进度。
     stopped_transfers: HashSet<i64>,
@@ -33,7 +35,11 @@ fn changed() -> io::Error {
 
 impl Store {
     pub(super) fn for_user() -> io::Result<Self> {
-        Ok(Self { db: super::super::database()?, root: task_cache::root()?, stopped_transfers: HashSet::new(), remote: Default::default() })
+        let _layout = crate::server::filesystem::locations::writer_session()?;
+        crate::server::filesystem::UserDirs::current()?.open_data_dir()?;
+        let db = super::super::database()?;
+        let history_revision = history::revision(db.read_connection().map_err(io::Error::other)?).map_err(io::Error::other)?;
+        Ok(Self { db, history_revision, root: task_cache::root()?, stopped_transfers: HashSet::new(), remote: Default::default() })
     }
 
     // job.json 已同步后才保存公开阶段，派工仍以持锁原件为准。
@@ -224,16 +230,7 @@ impl Store {
     fn finish_stop(&mut self, held: Journal) -> io::Result<()> {
         let job = &held.job;
         // 终态阶段、关联和回执由同一个事务提交。提交前失败保留停止日志，下一次只重放结算。
-        let change = self
-            .db
-            .write_transaction(|tx| {
-                let before = recovery_history::Changes::track(tx, recovery_history::Key::Job(job.id))?;
-                history::insert(tx, job, (&job.phase, job.error.as_deref()))?;
-                Ok(before.prepare_commit(tx)?)
-            })
-            .map_err(io::Error::other)?;
-        // 源库已经提交；即使确认归档失败也必须退役，不能让旧日志再次派工。
-        let protection = change.finish(&self.db);
+        self.db.write_transaction(|tx| Ok(history::insert(tx, job, (&job.phase, job.error.as_deref()))?)).map_err(io::Error::other)?;
         // 仅已核实的绑定进入本轮计量集合；
         // 不可信或缺失的缓存不影响历史结算。
         if job.work_name.is_some() && matches!(crate::server::download::transfer_binding(&self.root, job.id), Ok(Some(_))) {
@@ -242,7 +239,7 @@ impl Store {
         held.retire(&self.root, false);
         // 只有首次写入停止历史才触发，轮询时重放旧历史不重复登记。
         crate::server::cache_management::settled(crate::server::cache_management::Source::Proton);
-        protection
+        Ok(())
     }
 
     // 只在首次解析成功时冻结附件；
@@ -296,17 +293,22 @@ impl Store {
     pub(super) fn clear_history(&mut self) -> io::Result<()> {
         // 与组件及游戏结算按提交顺序串行；
         // 删除全部可见行，不以编号上界猜测结算先后。
-        let change = self
-            .db
+        let before = self.history_revision;
+        let after = before.checked_add(1).ok_or_else(|| io::Error::other("下载历史世代已达上限"))?;
+        self.db
             .write_transaction(|tx| {
-                let before = recovery_history::Changes::clearing(tx)?;
                 tx.execute_batch("DELETE FROM visible_install_history")?;
-                tx.query_row("UPDATE download_history_state SET revision=revision+1 WHERE singleton=1 RETURNING revision", [], |_| Ok(()))?;
-                Ok(before.prepare_commit(tx)?)
+                let changed =
+                    tx.execute("UPDATE download_history_state SET revision=?2 WHERE singleton=1 AND revision=?1", (before, after))?;
+                if changed != 1 {
+                    return Err(io::Error::other("下载历史源前态与可信版本不符").into());
+                }
+                Ok(())
             })
             .map_err(io::Error::other)?;
-        // 确认只读已提交的世代和可见性，不以写事务准备的数据作凭据。
-        change.finish(&self.db)
+        // SQLite 提交失败不会推进宿主世代；恢复后仍可重试同一操作。
+        self.history_revision = after;
+        Ok(())
     }
 
     pub(super) fn history_page(&mut self, cursor: Option<i64>) -> io::Result<(Vec<DownloadJob>, i64)> {

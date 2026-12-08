@@ -40,11 +40,30 @@ path = "src-rust/build/release/mod.rs"
 name = "database_catalog"
 path = "src-rust/build/database_migrations.rs"
 
+[[test]]
+name = "storage_locations"
+path = "src-rust/tests/storage_locations/mod.rs"
+
+[[test]]
+name = "proton"
+path = "src-rust/tests/proton/mod.rs"
+
+[[test]]
+name = "resource_updater"
+path = "src-rust/tests/resource_updater/mod.rs"
+
+[[test]]
+name = "game_install"
+path = "src-rust/tests/game_install.rs"
+
+[[test]]
+name = "metadata_recovery"
+path = "src-rust/tests/metadata_recovery.rs"
+
 [build-dependencies]
 semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "1"
 
 [dependencies]
 anyhow = "1"
@@ -74,6 +93,7 @@ thiserror = "2"
 toml = "1"
 httpdate = "1.0.3"
 sha2 = "0.11"
+ring = "0.17"
 md5 = { package = "md-5", version = "0.11" }
 unicode-normalization = "0.1"
 prost = "0.14"
@@ -83,22 +103,3 @@ flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 signal-hook = { version = "0.4.5", default-features = false }
 semver = "1"
 
-[[test]]
-name = "storage_locations"
-path = "src-rust/tests/storage_locations/mod.rs"
-
-[[test]]
-name = "proton"
-path = "src-rust/tests/proton/mod.rs"
-
-[[test]]
-name = "resource_updater"
-path = "src-rust/tests/resource_updater/mod.rs"
-
-[[test]]
-name = "game_install"
-path = "src-rust/tests/game_install.rs"
-
-[[test]]
-name = "metadata_recovery"
-path = "src-rust/tests/metadata_recovery.rs"

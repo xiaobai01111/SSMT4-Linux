@@ -44,11 +44,14 @@ pub(super) fn destination<'a>(root: &Root, target: &'a Path) -> io::Result<(File
     Ok((root.open_relative(parent, OFlags::RDONLY | OFlags::DIRECTORY)?, name))
 }
 
-/// 仅已存在的普通文件可以替换；悬空链接和特殊文件不视为首次创建。
-fn existing(parent: &File, name: &OsStr) -> io::Result<bool> {
+/// 检查目录条目本身；只有显式恢复可以替换末级链接。
+fn existing(parent: &File, name: &OsStr, allow_symlink: bool) -> io::Result<bool> {
     match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => Ok(true),
-        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidInput, "拒绝覆盖链接或特殊文件")),
+        Ok(stat) => match FileType::from_raw_mode(stat.st_mode) {
+            FileType::RegularFile => Ok(true),
+            FileType::Symlink if allow_symlink => Ok(true),
+            _ => Err(io::Error::new(io::ErrorKind::InvalidInput, "拒绝覆盖链接或特殊文件")),
+        },
         Err(Errno::NOENT) => Ok(false),
         Err(error) => Err(error.into()),
     }
@@ -69,6 +72,14 @@ fn publish(stage: NamedTempFile, destination: &Path, replace: bool) -> io::Resul
     published.map(|_| ()).map_err(|failure| discard(failure.file, failure.error))
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("文件已发布，父目录同步失败：{0}")]
+struct PublishedUnsynced(#[source] io::Error);
+
+pub(crate) fn published_unsynced(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|cause| cause.is::<PublishedUnsynced>())
+}
+
 /// 写入与同步全部成功后才移交文件名；错误保留系统报告的权限、空间等类别。
 fn replace_with(root: &Root, target: &Path, write_body: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
     let (parent, name) = destination(root, target)?;
@@ -77,7 +88,15 @@ fn replace_with(root: &Root, target: &Path, write_body: impl FnOnce(&mut File) -
 
 /// 父目录由调用方逐级打开并持有，可与资源目录锁共用同一个锚点。
 pub(crate) fn write_at(parent: &File, name: &OsStr, write_body: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    write_at_mode((parent, name), existing(parent, name)?, write_body)
+    write_at_mode((parent, name), existing(parent, name, false)?, write_body)
+}
+
+/// 只替换普通文件或链接本身；缺失时不覆盖后来创建的条目。
+pub(crate) fn restore_at(parent: &File, name: &OsStr, write_body: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    if Path::new(name).file_name() != Some(name) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "写入目标缺少普通文件名"));
+    }
+    write_at_mode((parent, name), existing(parent, name, true)?, write_body)
 }
 
 // 独立事务首次登记时，同号的现有文件必须原样保留。
@@ -95,7 +114,7 @@ pub(crate) fn stage_metadata(parent: &File, bytes: &[u8]) -> io::Result<NamedTem
 }
 
 pub(crate) fn publish_metadata((parent, name): (&File, &OsStr), stage: NamedTempFile, initial: bool) -> io::Result<()> {
-    publish(stage, &descriptor(parent).join(name), !initial && existing(parent, name)?)
+    publish(stage, &descriptor(parent).join(name), !initial && existing(parent, name, false)?)
 }
 
 fn write_at_mode((parent, name): (&File, &OsStr), replace: bool, write_body: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
@@ -104,11 +123,13 @@ fn write_at_mode((parent, name): (&File, &OsStr), replace: bool, write_body: imp
     let mut stage = Builder::new().prefix(".ssmt4-").tempfile_in(&directory)?;
     let written = write_body(stage.as_file_mut()).and_then(|()| stage.as_file().sync_all());
     if let Err(error) = written {
+        // 回调可调用其他发布操作，但它的提交点不属于本次写入。
+        let error = if published_unsynced(&error) { io::Error::new(error.kind(), error) } else { error };
         return Err(discard(stage, error));
     }
     publish(stage, &directory.join(name), replace)?;
     // 发布是提交点；此后的同步错误表示持久性未知，不能假称原文件仍在。
-    parent.sync_all().map_err(|e| io::Error::new(e.kind(), format!("文件已发布，父目录同步失败：{e}")))
+    parent.sync_all().map_err(|error| io::Error::new(error.kind(), PublishedUnsynced(error)))
 }
 
 pub(super) fn write_bytes(root: &Root, target: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -150,11 +171,13 @@ mod tests {
         let path = Path::new("data");
         root.atomic_write(path, b"original")?;
         root.atomic_write(Path::new(".ssmt4-unrelated"), b"other")?;
-        let failed = replace_with(&root, path, |file| {
+        let error = replace_with(&root, path, |file| {
             file.write_all(b"partial")?;
             Err(Errno::NOSPC.into())
-        });
-        assert_eq!(failed.unwrap_err().raw_os_error(), Some(Errno::NOSPC.raw_os_error()));
+        })
+        .unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(Errno::NOSPC.raw_os_error()));
+        assert!(!published_unsynced(&error));
         assert_eq!(root.safe_read(path)?, b"original");
         assert_eq!(fs::read_dir(temp.path())?.count(), 2);
         Ok(())
@@ -165,12 +188,62 @@ mod tests {
     fn concurrent_creation_keeps_the_winning_file() -> io::Result<()> {
         let (_temp, root) = temp_root()?;
         let path = Path::new("new");
-        let failed = replace_with(&root, path, |file| {
+        let error = replace_with(&root, path, |file| {
             root.atomic_write(path, b"winner")?;
             file.write_all(b"too late")
-        });
-        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::AlreadyExists);
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert!(!published_unsynced(&error));
         assert_eq!(root.safe_read(path)?, b"winner");
+        Ok(())
+    }
+
+    #[test]
+    fn parent_sync_failure_is_reported_after_publication() -> io::Result<()> {
+        use rustix::fs::{Mode, open};
+
+        let temp = tempfile::tempdir()?;
+        let parent = File::from(open(temp.path(), OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
+        let name = OsStr::new("data");
+        let path = temp.path().join(name);
+        let seeded = fs::write(&path, b"original");
+        seeded?;
+
+        // O_PATH 仍可定位子条目，但不能用作 fsync 的句柄。
+        let error = write_at(&parent, name, |file| file.write_all(b"published")).unwrap_err();
+        let visible = fs::read(&path)?;
+        assert_eq!(visible, b"published");
+        assert_eq!(error.kind(), io::Error::from(Errno::BADF).kind());
+        assert!(published_unsynced(&error));
+        let source = error.get_ref().unwrap().downcast_ref::<PublishedUnsynced>().unwrap();
+        assert_eq!(source.0.raw_os_error(), Some(Errno::BADF.raw_os_error()));
+
+        let error = write_at(&parent, OsStr::new("other"), |_| Err(error)).unwrap_err();
+        assert!(!published_unsynced(&error));
+        assert!(!temp.path().join("other").try_exists()?);
+        Ok(())
+    }
+
+    #[test]
+    fn restoration_replaces_only_the_leaf_link() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let parent = File::open(temp.path())?;
+        let outside = tempfile::tempdir()?;
+        let link = temp.path().join("link");
+        symlink(outside.path(), &link)?;
+        let referent = outside.path().join("settings");
+        let seeded = fs::write(&referent, b"original");
+        seeded?;
+
+        let write = |file: &mut File| file.write_all(b"restored");
+        let error = restore_at(&parent, OsStr::new("link/settings"), write).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        restore_at(&parent, OsStr::new("link"), write)?;
+        let restored = fs::read(&link)?;
+        let original = fs::read(&referent)?;
+        assert_eq!(restored, b"restored");
+        assert_eq!(original, b"original");
         Ok(())
     }
 

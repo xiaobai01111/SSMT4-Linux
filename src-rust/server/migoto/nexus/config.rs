@@ -1,6 +1,7 @@
 //! 资源清单只指定服务路径；接收凭据的主机仍由应用固定。
 //! 模板不接收查询或片段，以免与下载签名和文件选择参数混用。
 
+use super::super::endpoint::{clean_https, endpoint};
 use super::invalid;
 use serde::Deserialize;
 use std::io;
@@ -51,16 +52,6 @@ impl Config {
     }
 }
 
-// 标准端口由 URL 归一化；其余端口、凭据及客户端片段都拒绝。
-fn clean_https(url: &Url) -> bool {
-    url.scheme() == "https"
-        && url.has_host()
-        && url.port().is_none()
-        && url.username().is_empty()
-        && url.password().is_none()
-        && url.fragment().is_none()
-}
-
 pub(super) fn api_origin(url: &Url) -> bool {
     clean_https(url) && url.host_str() == Some(API_HOST)
 }
@@ -88,45 +79,6 @@ fn host_matches(host: &str, rule: &str) -> bool {
     let start = host.len().saturating_sub(suffix.len());
     let host = host.as_bytes();
     start > 1 && host[start - 1] == b'.' && host[start..].eq_ignore_ascii_case(suffix.as_bytes())
-}
-
-pub(super) fn endpoint(template: &str, slots: &[(&str, &str)]) -> io::Result<Url> {
-    let (authority, path) = template_parts(template).ok_or_else(invalid_template)?;
-    let has_slots = slots.iter().all(|(key, _)| path.split('/').any(|segment| segment == *key));
-    if !has_slots {
-        return Err(invalid_template());
-    }
-
-    // 先按原始路径段替换再解析，避免 URL 归一化提前吞掉点路径或转义占位符。
-    let mut rendered = String::with_capacity(template.len() + slots.iter().map(|(_, value)| value.len()).sum::<usize>());
-    rendered.push_str("https://");
-    rendered.push_str(authority);
-    for segment in path.split('/') {
-        rendered.push('/');
-        rendered.push_str(substitute(segment, slots)?);
-    }
-    let url = Url::parse(&rendered).map_err(|_| invalid_template())?;
-    clean_https(&url).then_some(url).ok_or_else(invalid_template)
-}
-
-fn template_parts(template: &str) -> Option<(&str, &str)> {
-    let (authority, path) = template.strip_prefix("https://")?.split_once('/')?;
-    let valid = !authority.is_empty() && !authority.contains(['@', '{', '}']) && !template.contains(['\\', '?', '#']);
-    valid.then_some((authority, path))
-}
-
-fn substitute<'a>(segment: &'a str, slots: &[(&str, &'a str)]) -> io::Result<&'a str> {
-    let slot = slots.iter().find(|(key, _)| segment == *key);
-    if let Some((_, value)) = slot {
-        return Ok(value);
-    }
-    // 禁止转义和点路径，仅允许清单中无需二次编码的字面段。
-    let literal = !matches!(segment, "." | "..") && segment.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'));
-    literal.then_some(segment).ok_or_else(invalid_template)
-}
-
-fn invalid_template() -> io::Error {
-    invalid("Nexus Mods URL 模板必须使用无凭据的 HTTPS，且占位符必须是完整路径段。")
 }
 
 // 游戏域名来自资源映射；必须始终能嵌入单个路径段。

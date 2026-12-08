@@ -15,6 +15,12 @@ use std::{fs::File, io, path::Path};
 pub(crate) const KIND: &str = "game_directory_imports";
 const VERSION: u32 = 1;
 
+// 报告的理由字段传语义键；普通操作仍有稳定业务码和可读的原生文案。
+pub(crate) fn reason_key(error: &io::Error) -> Option<&'static str> {
+    let state = ImportState::from_code(crate::UiIssue::from_io(error)?.code)?;
+    Some(state.details().2)
+}
+
 // 逻辑记录独立于 SQLite 迁移版本，按游戏稳定标识保存原代次。
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -127,20 +133,20 @@ fn from_item(item: &Item) -> io::Result<Binding> {
     Ok(record.binding)
 }
 
+pub(crate) fn required_installation(item: &Item) -> io::Result<Option<String>> {
+    let binding = from_item(item)?;
+    Ok(binding.associated().then(|| format!("{}/{}", item.key, binding.job_id)))
+}
+
 // 普通重提只验证已确认的目录；恢复另外验证登记中声明的入口。
 pub(super) fn verify_binding(data: &Path, game: &str, binding: &Binding) -> io::Result<File> {
     let root = binding.root_at(data);
-    store::check_location(data, &root, binding.drive_relative.as_deref())?;
-    // 可固定的同名目录不等于原对象；外盘断开时不能补造登记。
-    let directory = match source::attached(&root, &binding.root_id)? {
-        Ok(directory) => directory,
-        Err(ImportState::Offline) => return Err(invalid("原外部游戏目录离线，不能重新登记")),
-        Err(_) => return Err(invalid("原外部游戏目录身份已变化，不能重新登记")),
-    };
+    let directory = binding.open_root(data, &root).map_err(ImportState::error)?;
+    store::check_location(data, &root, binding.drive_relative.as_deref()).map_err(|e| source::mapping_error(&e).error())?;
     // 外盘身份不授予工作区权限，令牌或受管收据须独立核验。
     match binding.workspace_token.as_deref() {
-        Some(token) => workspace::verify(data, binding, token)?,
-        None => verify_launcher((data, &root), game, binding)?,
+        Some(token) => workspace::verify(data, binding, token).map_err(ImportState::error)?,
+        None => verify_launcher((data, &root), game, binding).map_err(|e| source::mapping_error(&e).error())?,
     }
     Ok(directory)
 }
@@ -148,15 +154,16 @@ pub(super) fn verify_binding(data: &Path, game: &str, binding: &Binding) -> io::
 fn verify_launcher((data, root): (&Path, &Path), game: &str, binding: &Binding) -> io::Result<()> {
     // 三个冻结的登记字段和游戏键必须同时匹配，不能借用新安装的收据。
     let expected = (game, binding.job_id, binding.folder.as_str(), binding.channel.as_str());
-    let receipt = binding.receipt.as_ref()
+    let receipt = binding
+        .receipt
+        .as_ref()
         .filter(|row| (row.game_id.as_str(), row.job_id, row.folder.as_str(), row.channel.as_str()) == expected)
         .ok_or_else(|| invalid("缺少同一游戏、任务和渠道的原受管启动器收据"))?;
     manifest::labels(&receipt.channel, &receipt.quality, &receipt.version)?;
     if !manifest::hex(&receipt.plan_sha256, 64) {
         return Err(invalid("原受管启动器收据摘要无效"));
     }
-    let relative = windows::body_location(data, receipt, (root, &binding.root_id))
-        .map_err(|_| invalid("无法核验原受管启动器收据、入口或 C: 路径"))?;
+    let relative = windows::body_location(data, receipt, (root, &binding.root_id))?;
     if relative != binding.drive_relative.as_deref() {
         return Err(invalid("外部游戏目录不再对应原启动器路径"));
     }
@@ -166,18 +173,15 @@ fn verify_launcher((data, root): (&Path, &Path), game: &str, binding: &Binding) 
 fn verify_restore(data: &Path, game: &str, binding: &Binding) -> io::Result<()> {
     // 已登记非空入口必须可读；只有原本省略入口的关联可以不提供游戏 EXE。
     let directory = verify_binding(data, game, binding)?;
-    if !binding.entry.is_empty() && !source::entry_present(&directory, &binding.entry)? {
-        return Err(invalid("原游戏入口已丢失或不可读，不能重新登记"));
-    }
-    Ok(())
+    source::entry_state(&directory, &binding.entry).require_ready()
 }
 
 pub(crate) fn preflight(data: &Path, item: &Item) -> io::Result<()> {
     let mut binding = from_item(item)?;
     // 预览不依赖待替换的数据库，但必须读到真实的原启动器收据。
     if binding.associated() {
-        let task = workspace::task(data, binding.job_id)?;
-        binding.receipt = task_cache::load(&task, layout::RECEIPT.as_ref())?;
+        let task = workspace::task(data, binding.job_id).map_err(|e| source::directory_error(&e).error())?;
+        binding.receipt = task_cache::load(&task, layout::RECEIPT.as_ref()).map_err(|e| source::mapping_error(&e).error())?;
     }
     verify_restore(data, &item.key, &binding)
 }
@@ -194,7 +198,8 @@ fn task_conflict(db: &Connection, game: &str, binding: &Binding) -> io::Result<(
         OR EXISTS(SELECT 1 FROM remote_mod_jobs WHERE job_id=?1 OR install_task=?1 OR game=?2)
         OR EXISTS(SELECT 1 FROM game_directory_updates WHERE current=1 AND (game_id=?2 OR job_id=?1)
             AND phase IN ('checking','ready','applying','interrupted'))";
-    let occupied = db.query_row(sql, params![binding.job_id, game, binding.associated()], first_column::<bool>).map_err(io::Error::other)?;
+    let occupied =
+        db.query_row(sql, params![binding.job_id, game, binding.associated()], first_column::<bool>).map_err(io::Error::other)?;
     if occupied {
         return Err(invalid("游戏存在未结操作或任务编号冲突，不能重新登记"));
     }
@@ -212,8 +217,6 @@ pub(crate) fn restore(data: &Path, db: &Connection, item: &Item) -> io::Result<(
 
 fn restore_binding((data, game): (&Path, &str), db: &Connection, mut binding: Binding) -> io::Result<()> {
     task_conflict(db, game, &binding)?;
-    let root = binding.root_at(data);
-    store::check_overlap(db, (data, game), (&root, &binding.root_id))?;
     let actual = store::stored(db, game)?;
     if actual.as_ref().is_some_and(|row| row != &binding) {
         return Err(invalid("已有不同的外部目录绑定，不能覆盖"));
@@ -221,6 +224,7 @@ fn restore_binding((data, game): (&Path, &str), db: &Connection, mut binding: Bi
     // 磁盘收据还须匹配目标库中的现有安装，不能靠导入恢复建立受管关系。
     binding.receipt = binding.linked_receipt(db, game)?;
     verify_restore(data, game, &binding)?;
+    store::check_overlap(db, (data, game), (&binding.root_at(data), &binding.root_id))?;
     // 完全相同的行可安全续作，但同样要通过刚才的磁盘核验。
     if actual.is_some() {
         return Ok(());

@@ -9,11 +9,14 @@ mod io;
 pub(crate) mod locations;
 mod path;
 mod space;
+pub(crate) use space::ensure_writable_mount;
+pub(crate) mod storage_volume;
 mod symlink;
 mod user_dir;
+pub(crate) mod volume;
 
 pub(crate) use cleanup::{clear_directory, remove_held_dir};
-pub(crate) use io::{publish_metadata, stage_metadata, write_at, write_new_at};
+pub(crate) use io::{publish_metadata, published_unsynced, restore_at, stage_metadata, write_at, write_new_at};
 pub(crate) use user_dir::open_child;
 pub(crate) use user_dir::{open_existing, storage_base, user_home};
 
@@ -99,11 +102,6 @@ impl Root {
         path::root(root)
     }
 
-    /// 获取可同步的父目录句柄和原始文件名，供大文件在同卷暂存及发布。
-    pub(crate) fn destination<'a>(&self, target: &'a Path) -> IoResult<(File, &'a std::ffi::OsStr)> {
-        io::destination(self, target)
-    }
-
     pub(crate) fn resolve_path(&self, target: &Path) -> IoResult<ResolvedPath> {
         path::resolve(self, target)
     }
@@ -160,23 +158,20 @@ impl UserDirs {
 
     /// 仅写入方调用。返回实际目录的句柄，可用于同步和跨进程加锁。
     pub(crate) fn open_data_dir(&self) -> IoResult<File> {
-        if self.paths.logs.parent() == Some(self.paths.data.as_path()) {
-            return user_dir::ensure_directory(&self.paths.data);
-        }
-        // 自定义磁盘被卸载后不能在原挂载路径下新建同名的空数据库。
-        user_dir::open_existing(&self.paths.data)
+        locations::authorized_data(&self.paths)
     }
 
-    /// 从已打开的数据根创建配置目录，路径选择到初始化期间沿用同一个锚点。
+    /// 继承的配置目录必须属于同一已认证数据根；此入口不创建缺失的目录。
     pub(crate) fn open_config_dir(&self, data: &File) -> IoResult<File> {
-        self.open_storage_child(data, user_dir::CONFIG, &self.paths.config)
+        locations::authorized_config(&self.paths, Some(data))
     }
 
-    fn open_storage_child(&self, data: &File, name: &str, path: &Path) -> IoResult<File> {
-        if path == self.paths.data.join(name) {
-            return user_dir::open_child(data, Path::new(name));
+    /// 独立配置卷不依赖数据卷在线；继承配置目录时须从已授权的数据根打开。
+    pub(crate) fn open_config_root(&self) -> IoResult<File> {
+        if self.paths.config == self.paths.data.join(user_dir::CONFIG) {
+            return self.open_config_dir(&self.open_data_dir()?);
         }
-        user_dir::open_existing(path)
+        locations::authorized_config(&self.paths, None)
     }
 }
 

@@ -1,7 +1,10 @@
 //! 暂存目录与目标位于同一卷，发布之前所有字节只写入任务私有的普通文件。
 
-use super::super::filesystem::{Root, descriptor};
-use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, ResolveFlags, openat, openat2, renameat_with, statat, unlinkat};
+use super::super::{
+    filesystem::{descriptor, storage_volume},
+    task_cache,
+};
+use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, ResolveFlags, fstatvfs, openat, openat2, renameat_with, statat, unlinkat};
 use rustix::io::Errno;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -23,7 +26,6 @@ fn conflict(message: &'static str) -> io::Error {
 
 /// 打开时绑定父目录。原始路径仅用于检查重挂载或被替换的目录。
 pub(super) struct Target {
-    root: Root,
     /// 同步和改名都使用以读方式打开的目录描述符。
     parent: File,
     path: PathBuf,
@@ -36,14 +38,22 @@ impl Target {
     pub(super) fn anchor(path: &Path) -> io::Result<Self> {
         super::validate_target(path)?;
         let base = path.parent().ok_or_else(|| conflict("目标缺少父目录"))?;
-        let root = Root::open_dir(base)?;
-        let (parent, leaf) = root.destination(path)?;
-        Ok(Self { root, parent, path: path.to_owned(), leaf: leaf.to_owned() })
+        let parent = task_cache::open_business_path(base)?;
+        let leaf = path.file_name().ok_or_else(|| conflict("目标缺少文件名"))?.to_owned();
+        Ok(Self { parent, path: path.to_owned(), leaf })
     }
 
     /// 同一父目录的多个路径别名共享一个占用键。
     pub(super) fn location(&self) -> io::Result<(Identity, OsString)> {
-        Ok((identity(&self.parent)?, self.leaf.clone()))
+        Ok((self.parent_identity()?, self.leaf.clone()))
+    }
+
+    pub(super) fn parent_identity(&self) -> io::Result<Identity> {
+        identity(&self.parent)
+    }
+
+    pub(super) fn matches_location(&self, expected: &(Identity, OsString)) -> io::Result<bool> {
+        Ok(self.leaf == expected.1 && storage_volume::matches(&self.parent, expected.0)?)
     }
 
     pub(super) fn parallel_names(&self) -> bool {
@@ -61,8 +71,12 @@ impl Target {
 
     /// 只检查当前快照；真正的写入、同步和改名仍须分别报告失败。
     pub(super) fn check_space(&self, amount: u64) -> io::Result<()> {
-        let space = self.root.filesystem_space(Path::new("."))?;
-        if !space.has_enough_space(amount) {
+        let stat = fstatvfs(&self.parent)?;
+        if stat.f_frsize == 0 || stat.f_bavail > stat.f_blocks {
+            return Err(conflict("文件系统报告了无效容量"));
+        }
+        let available = stat.f_bavail.checked_mul(stat.f_frsize).ok_or_else(|| conflict("文件系统容量超过 u64 字节范围"))?;
+        if available < amount {
             return Err(io::Error::new(io::ErrorKind::StorageFull, "目标卷空间不足"));
         }
         Ok(())
@@ -72,6 +86,8 @@ impl Target {
 /// 文件与暂存目录的描述符贯穿整次传输。取消后可以保留可核对的对象。
 pub(super) struct Stage {
     file: File,
+    // 重新接管的暂存仍沿用原代在回执中使用的数值身份。
+    data_id: Identity,
     directory: File,
     name: OsString,
 }
@@ -89,16 +105,21 @@ impl Stage {
         let directory = open_directory(&target.parent, &name)?;
         let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let file = File::from(openat(&directory, "data", flags, Mode::from_raw_mode(0o600))?);
+        let data_id = identity(&file)?;
         directory.sync_all()?;
         target.parent.sync_all()?;
         // 创建失败时 TempDir 清理未交付的对象。
         // 登记之后文件属于任务，等待显式发布。
         let _kept = folder.keep();
-        Ok(Self { file, directory, name })
+        Ok(Self { file, data_id, directory, name })
     }
 
     pub(super) fn file(&self) -> &File {
         &self.file
+    }
+
+    pub(super) fn registered_data_identity(&self) -> Identity {
+        self.data_id
     }
 
     /// 定位写不共享文件游标，短写由 write_all_at 补齐。
@@ -203,7 +224,7 @@ impl Stage {
         let directory = open_directory(&target.parent, name)?;
         let handle =
             File::from(openat2(&directory, "data", OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty(), local_resolution())?);
-        let stage = Self { directory, file: handle, name: name.to_owned() };
+        let stage = Self { directory, file: handle, data_id: ids.1, name: name.to_owned() };
         stage.validate_owner(ids)?;
         Ok(stage)
     }
@@ -212,7 +233,7 @@ impl Stage {
         // ENOENT 只说明已选叶不存在。若暂存目录仍在，须另外排除同名替换目录。
         match Self::pin(target, name, ids) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => match open_directory(&target.parent, name) {
-                Ok(dir) if identity(&dir)? == ids.0 => Ok(None),
+                Ok(dir) if storage_volume::matches(&dir, ids.0)? => Ok(None),
                 Ok(_) => Err(conflict("暂存目录已被替换")),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
                 Err(error) => Err(error),
@@ -225,7 +246,7 @@ impl Stage {
         let directory = self.directory.metadata()?;
         let file = self.file.metadata()?;
         let uid = rustix::process::geteuid().as_raw();
-        if (self.directory_identity()?, identity(&self.file)?) != ids {
+        if !storage_volume::matches(&self.directory, ids.0)? || !storage_volume::matches(&self.file, self.data_id)? {
             return Err(conflict("暂存身份与持久记录不同"));
         }
         if file.uid() != uid || directory.uid() != uid || file.nlink() != 1 || !file.is_file() {
@@ -256,7 +277,7 @@ impl Stage {
     /// 重启时可能只剩最终名。仅回收仍属于该次发布的空暂存目录。
     pub(super) fn sync_after_rename(target: &Target, name: &OsStr, expected: Identity) -> io::Result<()> {
         match open_directory(&target.parent, name) {
-            Ok(dir) if identity(&dir)? == expected => {
+            Ok(dir) if storage_volume::matches(&dir, expected)? => {
                 // 已改名的注册目录只准删除空目录，未知内容或身份变化原样返回错误。
                 dir.sync_all()?;
                 target.sync()?;

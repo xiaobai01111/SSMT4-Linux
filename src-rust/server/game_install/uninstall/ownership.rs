@@ -2,7 +2,7 @@
 //! 只能认领发布时固定的本体，或从它复制的迁移副本。
 
 use super::{Installed, Site, conflict, disk::identity};
-use crate::server::{download::object_identity, filesystem::open_existing, game_install::layout, task_cache};
+use crate::server::{download::object_identity, game_install::layout, task_cache};
 use rusqlite::{Connection, params};
 use serde::Deserialize;
 use std::{
@@ -126,11 +126,10 @@ struct Original {
 // V5 的完成事务之前已持久化候选、正文与原始收据身份；
 // 只解析这一小份日志，不重读整份计划。
 fn legacy(site: &Site<'_>, body: &File) -> io::Result<()> {
-    let data = open_existing(site.data)?;
-    let cache = task_cache::local_child(&data, "cache".as_ref())?;
+    let cache = task_cache::local_child(&site.data, "cache".as_ref())?;
     let name = site.row.job_id.to_string();
     let task = task_cache::local_child(&cache, name.as_ref())?;
-    let games = task_cache::local_child(&data, "Game".as_ref())?;
+    let games = task_cache::local_child(&site.data, "Game".as_ref())?;
     legacy_at(site.row, (&task, &games), (&site.root, body, &site.receipt()?)).map(|_| ())
 }
 

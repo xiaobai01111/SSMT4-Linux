@@ -130,7 +130,7 @@ pnpm generate
 cargo run --locked -- desktop
 ```
 
-静态前端位于 `.output/public/`。开发桌面默认把数据放在仓库内的 `.SSMT4-Linux/`，静态桌面和发行版则默认使用 `~/.SSMT4-Linux/`。如需将启动器加入本机应用菜单，生成前端后运行 `pnpm desktop:install`；它需要 `resource/` 中有 `release-resource.rev` 指定的提交。
+静态前端位于 `.output/public/`。开发桌面默认把数据放在仓库内的 `.SSMT4-Linux/`，静态桌面和发行版则默认使用 `~/.SSMT4-Linux/`。`pnpm dev cargo run` 只临时启动桌面，不注册应用菜单或登录自启项，也不修改已有的 `.desktop` 文件。
 
 在联网的 Linux x86_64 工作站上运行 `pnpm build:linux`，可在 `build/` 生成上述六种独立安装包。打包需要普通用户、可访问的 Docker Engine、Flatpak 1.14+ 和 Python 3.11+ 等依赖；详见 [Linux 打包要求](AGENTS.md#versioning-release-and-linux-packaging)。
 

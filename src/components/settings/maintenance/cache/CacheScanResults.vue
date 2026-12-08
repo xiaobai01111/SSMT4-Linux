@@ -100,14 +100,15 @@ const fileCount = (count: number) => t('cache.fileCount', { n: count })
 </template>
 
 <style scoped>
-.results { min-inline-size: 0; background: var(--appearance-card); border-color: var(--appearance-border); }
-.card-body { padding: 1rem; gap: 0.625rem; }
+.results { display: flex; flex-direction: column; min-inline-size: 0; background: var(--appearance-card); border-color: var(--appearance-border); }
+/* 卡片撑满网格行高，内容区吸收剩余高度；表格在卡片内滚动而不是把卡片撑高。 */
+.card-body { flex: 1; min-block-size: 0; padding: 1rem; gap: 0.625rem; }
 header, .pages, .estimate { display: flex; flex-wrap: wrap; align-items: center; gap: 0.5rem 0.9rem; }
 header, .pages { justify-content: space-between; }
 .card-title { margin: 0; font-size: 1rem; }
 .muted { color: var(--appearance-muted); font-size: 0.8125rem; }
 .empty { flex: 1; min-block-size: 10rem; display: grid; place-content: center; justify-items: center; gap: 0.4rem; text-align: center; }
-.results-table { overflow: auto; max-block-size: 24rem; }
+.results-table { flex: 1; min-block-size: 0; overflow: auto; }
 .table { min-inline-size: 31rem; }
 .table thead th { color: var(--appearance-muted); }
 .group { background: var(--color-base-200); }

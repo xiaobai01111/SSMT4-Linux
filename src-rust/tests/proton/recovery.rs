@@ -1,7 +1,7 @@
 //! 已提交的组件登记在类别锁和发布崩溃后仍可独立核对。
 //! 夹具使用真实宿主进程、目录锁和 SQLite 事务边界。
 
-use super::{by_id, cli, database, discovery, helper, isolated, json, old_bundle, relocate};
+use super::{by_id, cli, database, discovery, helper, isolated, json, migrate_database, old_bundle, relocate};
 use std::{
     fs, io,
     os::unix::{fs::MetadataExt, process::ExitStatusExt},
@@ -16,6 +16,7 @@ use tempfile::tempdir;
 fn busy_library_local_reads_only_committed_rows() -> io::Result<()> {
     let temp = tempdir()?;
     let home = temp.path();
+    migrate_database(home)?;
     let data = home.join(".SSMT4-Linux");
     let published = data.join("Proton");
     let existing = published.join("Family/v0");
@@ -54,7 +55,7 @@ fn busy_library_local_reads_only_committed_rows() -> io::Result<()> {
 fn migrated_rename_survives_sigkill_before_final_transaction() -> Result<(), Box<dyn std::error::Error>> {
     let temp = tempdir()?;
     let home = temp.path();
-    cli(home, "ui-proton", &["local"])?;
+    migrate_database(home)?;
     let db = database(home)?;
     let old = home.join(".SSMT4-Linux/proton/stable");
     discovery::tool(&old)?;

@@ -74,8 +74,8 @@ const rows = computed(() => [
   { label: 'settings.storage.dataDirectory', text: dataPath.value ?? unverified() },
   { label: 'onboarding.storage.resources', text: resourcePath.value ?? unverified() },
   { label: 'onboarding.storage.games', text: dataPath.value ? `${dataPath.value.replace(/\/$/, '')}/Game` : unverified() },
-  { label: 'settings.general.theme', text: t(`onboarding.experience.theme.${preferences.values.theme}`) },
-  { label: 'onboarding.experience.updates', text: enabled(preferences.values.checkUpdatesOnStart) },
+  { label: 'settings.general.theme', text: preferences.unconfirmed ? unverified() : t(`onboarding.experience.theme.${preferences.values.theme}`) },
+  { label: 'onboarding.experience.updates', text: preferences.unconfirmed ? unverified() : enabled(preferences.values.checkUpdatesOnStart) },
   { label: 'onboarding.experience.telemetry', text: enabled(false) },
   { label: 'settings.logs.writeFiles', text: logsEnabled.value === undefined ? unverified() : enabled(logsEnabled.value) },
 ])

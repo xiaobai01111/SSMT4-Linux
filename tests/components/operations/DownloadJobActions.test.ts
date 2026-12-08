@@ -19,7 +19,7 @@ test('暂停、继续和取消都等待宿主回执，取消确认不会跨阶�
   bridge.pause.mockReturnValue(pause.promise)
   bridge.resume.mockReturnValue(resume.promise)
   bridge.cancel.mockReturnValue(cancel.promise)
-  const { root } = await mountSurface(App, { path: '/downloads', globals: { ssmt4Desktop: { downloads: bridge } } })
+  const { root } = await mountSurface(App, { path: '/downloads', globals: { ssmt4Desktop: { databaseReady: true, downloads: bridge } } })
   const selector = `#download-${parentId}`
   const row = await vi.waitFor(() => {
     expect(root.querySelector(selector)).not.toBeNull()
@@ -85,7 +85,7 @@ test('安装器审批属于父任务，用户稍后处理后轮询不会再打�
   const { bridge } = downloadsHost([waiting])
   bridge.installerDetails.mockResolvedValue({ value: details })
   const { root } = await mountSurface(App, { path: `/downloads?job=${parentId}`,
-    globals: { ssmt4Desktop: { downloads: bridge } } })
+    globals: { ssmt4Desktop: { databaseReady: true, downloads: bridge } } })
   await vi.waitFor(() => expect(document.activeElement?.id).toBe(`download-${parentId}`))
   expect(root.querySelector('#installer-title')).toBeNull()
 

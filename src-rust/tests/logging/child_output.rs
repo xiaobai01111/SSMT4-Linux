@@ -12,11 +12,13 @@ fn run(mode: &str) -> Result<String, Box<dyn std::error::Error>> {
     fs::create_dir_all(&bin)?;
     seed_worktree(project.path())?;
     symlink(fixture.join("nuxt.mjs"), bin.join("nuxt.mjs"))?;
-    let output = Command::new(APP)
+    let mut command = Command::new(APP);
+    use_versioned_electron(&mut command, project.path(), "electron43")?;
+    let output = command
         .args(["dev", "cargo", "run"])
         .env("SSMT4_TEST_PROCESS_OUTPUT", mode)
         .env("SSMT4_TEST_STORAGE_MODE", "development")
-        .env("SSMT4_ELECTRON", fixture.join("electron"))
+        .env("SSMT4_TEST_NO_VIEW", "1")
         .env("HOME", home.path())
         .current_dir(project.path())
         .output()?;
@@ -47,31 +49,77 @@ fn dev_collects_frontend_warnings_and_chromium_without_frontend_debug() -> TestR
         "ERROR [frontend] Nuxt 开发服务器诊断：[fatal] compiler unavailable",
         "ERROR [electron.chromium] Chromium 运行时诊断：vaInitialize failed: unknown libva error",
         "WARNING [electron.chromium] Chromium 运行时诊断：driver warning",
+        "ERROR [electron] ELECTRON_DESKTOP_BOOTSTRAP 初始化桌面运行环境失败",
         "Nuxt 开发服务器诊断：■ Failed to compile /home/test-user/dev project/src/App.vue",
+        "ERROR [frontend] Nuxt 开发服务器诊断：[REDACTED]",
         r"\n  at compile (/home/test-user/dev project/src/App.vue:9:4)",
-        r"Nuxt 开发服务器诊断：[error] HTTP request rejected\n  Authorization: Bearer synthetic-http-bearer\n  Upstream detail:\tconnection reset",
         "Nuxt 开发服务器诊断：Error: compiler shutdown diagnostic",
     ] {
         assert!(logs.contains(message), "缺少 {message}：{logs}");
     }
+    assert!(!logs.contains("synthetic-http-bearer"), "{logs}");
     Ok(())
 }
 
 #[test]
-fn devtools_requests_keep_the_hint_and_original_codes() -> TestResult {
+fn devtools_requests_log_only_the_fixed_hint() -> TestResult {
     let logs = run("auth")?;
-    // 授权 URL、延迟送达的手动授权码以及后续错误都必须保留。
-    assert_eq!(logs.matches("运行 pnpm devtools:auth").count(), 2, "{logs}");
-    for message in [
-        "> http://127.0.0.1:3000/__nuxt_devtools__/auth?token=FakeConsoleA1234",
-        "│  http://127.0.0.1:3000/__nuxt_devtools__/auth?token=FakeConsoleU5678  │",
-        "> Or manually copy and paste the following token:",
-        "> FakeConsoleA1234",
-        "│  FakeConsoleU5678  │",
-    ] {
-        assert!(logs.contains(message), "缺少 {message}：{logs}");
+    let prompts: Vec<_> = logs.lines().filter(|line| line.contains("Nuxt DevTools 请求授权")).collect();
+    assert_eq!(prompts.len(), 2, "{logs}");
+    assert!(prompts.iter().all(|line| line.ends_with("运行 pnpm devtools:auth，将授权码粘贴回面板。")), "{logs}");
+    for private in
+        ["FakeConsoleA1234", "FakeConsoleU5678", "/__nuxt_devtools__/auth", "Or manually copy and paste", "private-browser-description"]
+    {
+        assert!(!logs.contains(private), "{logs}");
     }
     assert!(logs.contains("[error] after permission requests"));
+    Ok(())
+}
+
+#[test]
+fn explicit_devtools_auth_keeps_the_code_outside_session_logging() -> TestResult {
+    // 仅向显式查询脚本提供私有 XDG 路径，不触碰真实开发者的认证文件。
+    let config = tempfile::tempdir()?;
+    let directory = config.path().join(".nuxt/devtools");
+    fs::create_dir_all(&directory)?;
+    let written = fs::write(directory.join("dev-auth-token.txt"), "explicit-test-token");
+    written?;
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("scripts/dev/devtools-auth.sh");
+    let output = Command::new("sh").arg(script).env("XDG_CONFIG_HOME", config.path()).output()?;
+    // 显式查询允许向调用者交付认证码，但它不能进入诊断流。
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"explicit-test-token\n");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    Ok(())
+}
+
+#[test]
+fn direct_helper_stderr_redacts_credentials_and_preserves_failure_status() -> TestResult {
+    let project = tempfile::tempdir()?;
+    // 伪凭据位于路径中，用于核对短命助手也使用同一脱敏边界。
+    let path = project.path().join("checkout --token=helper-cli-secret");
+    fs::create_dir(&path)?;
+    // 缺少开发资源会在创建写者前让真实入口回退到短命助手的 stderr。
+    let output = Command::new(APP)
+        .args(["dev", "cargo", "run"])
+        .current_dir(path)
+        .env("HOME", project.path())
+        .env_remove("SSMT4_DESKTOP_BUSINESS")
+        .env_remove("SSMT4_NATIVE_LOG_PIPE")
+        .env_remove("SSMT4_OPERATION_ID")
+        .output()?;
+    assert_native_failure(&output)?;
+    assert!(!project.path().join(".SSMT4-Linux").exists());
+    Ok(())
+}
+
+fn assert_native_failure(output: &Output) -> TestResult {
+    // 脱敏只作用于显示文本，不能把原本的失败改判为成功或改写退出码。
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = std::str::from_utf8(&output.stderr)?;
+    assert!(stderr.contains("NATIVE_HELPER") && stderr.contains("NotFound"), "{stderr}");
+    assert!(!stderr.contains("helper-cli-secret"), "{stderr}");
     Ok(())
 }
 

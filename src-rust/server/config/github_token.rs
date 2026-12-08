@@ -1,21 +1,13 @@
 //! 令牌单独存放在当前配置目录，不进入普通偏好快照或 global.conf 备份。
 
-use super::{Config, descriptor, invalid, storage};
+use super::{descriptor, invalid, storage};
 use std::{
     ffi::OsString,
-    fs,
     io::{self, Read, Write},
-    path::Path,
 };
 
 const LIMIT: usize = 256;
-
-// 与配置写入共用目录锁和 0600 原子替换，读取与清除均使用固定的目录句柄。
-fn with_file<T>(operation: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
-    let config = Config::for_user()?;
-    let directory = storage::lock_directory(config.directory())?;
-    operation(&descriptor(&directory).join("github.token"))
-}
+const NAME: &str = "github.token";
 
 fn checked(token: String) -> io::Result<String> {
     // 同时接受 classic 和 fine-grained PAT，不依赖前缀或某一代令牌的固定长度。
@@ -26,7 +18,7 @@ fn checked(token: String) -> io::Result<String> {
 }
 
 pub(in crate::server) fn load() -> io::Result<Option<String>> {
-    with_file(|path| storage::read_optional(path)?.map(checked).transpose())
+    storage::with_user_directory(|dir| storage::read_optional(&descriptor(dir).join(NAME))?.map(checked).transpose())
 }
 
 fn save(input: impl Read) -> io::Result<bool> {
@@ -34,15 +26,12 @@ fn save(input: impl Read) -> io::Result<bool> {
     let mut token = String::new();
     input.take(LIMIT as u64 + 1).read_to_string(&mut token)?;
     let token = checked(token)?;
-    with_file(|path| storage::replace(path, &token))?;
+    storage::with_user_directory(|dir| storage::replace((dir, NAME.as_ref()), &token))?;
     Ok(true)
 }
 
 fn clear() -> io::Result<bool> {
-    with_file(|path| match fs::remove_file(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        result => result,
-    })?;
+    storage::with_user_directory(|dir| storage::remove_token(dir, NAME))?;
     Ok(false)
 }
 

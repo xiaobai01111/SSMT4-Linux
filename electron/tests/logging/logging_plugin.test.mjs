@@ -42,7 +42,7 @@ test('Nuxt 采集 Vue 和浏览器故障，不输出页面挂载调试日志', a
   assert.equal(browser.dispatchEvent(resource), true)
 
   const script = new ErrorEvent('error', {
-    error: new Error('示例脚本错误'), filename: 'https://example.test/script.js', lineno: 21, cancelable: true,
+    error: new Error('示例脚本错误'), filename: 'https://user:fixture-auth@example.test/script.js#fixture-fragment', lineno: 21, cancelable: true,
   })
   assert.equal(browser.dispatchEvent(script), false)
   // Node 没有 PromiseRejectionEvent 构造函数，reason 仍与浏览器实际事件一致。
@@ -53,7 +53,7 @@ test('Nuxt 采集 Vue 和浏览器故障，不输出页面挂载调试日志', a
   assert.ok(sent.every(event => event.level === 'ERROR'))
   assert.match(sent[0].message, /mounted hook/)
   assert.equal(sent[0].stack, componentError.stack)
-  assert.equal(sent[1].file, script.filename)
+  assert.equal(sent[1].file, 'https://example.test/script.js')
   assert.equal(sent[1].line, 21)
   assert.equal(sent[2].cause, promise.reason)
   // 卸载后窗口事件与已销毁的 Vue 应用无关。
@@ -61,17 +61,24 @@ test('Nuxt 采集 Vue 和浏览器故障，不输出页面挂载调试日志', a
   appError(componentError)
   appError(new Error('初始化失败'))
   const stylesheet = new Event('error')
-  // 资源错误没有 ErrorEvent 属性；地址作为原因的一部分进入单行日志。
-  const url = '/_nuxt/start.css?token=fixture-asset'
+  // 资源错误可以保留文件位置，但相对 URL 的凭据不能进入 file 或 cause。
+  const url = '/_nuxt/start.css?token=fixture-asset#fixture-hash'
   Object.defineProperty(stylesheet, 'target', { value: { tagName: 'LINK', getAttribute: name =>
     name === 'rel' ? 'stylesheet' : url } })
   browser.dispatchEvent(stylesheet)
   assert.deepEqual(sent.slice(3).map(entry => entry.event), ['app_error', 'resource_load_failed'])
-  assert.equal(sent[4].file, url)
-  assert.equal(sent[4].cause, 'LINK 元素加载失败：' + url)
+  assert.equal(sent[4].file, '/_nuxt/start.css')
+  assert.equal(sent[4].cause, 'LINK 元素加载失败')
+  const image = new Event('error')
+  Object.defineProperty(image, 'target', { value: { tagName: 'IMG', getAttribute: () => 'data:image/png;base64,fixture-payload' } })
+  browser.dispatchEvent(image)
+  assert.equal(sent[5].file, undefined)
+  assert.equal(sent[5].cause, 'IMG 元素加载失败')
+  const evidence = JSON.stringify(sent)
+  assert.doesNotMatch(evidence, /fixture-(?:auth|fragment|asset|hash|payload)/, '全局故障诊断不得保留资源 URL 的凭据和正文')
   unmount()
   browser.dispatchEvent(new ErrorEvent('error', { error: new Error('卸载后') }))
-  assert.equal(sent.length, 5)
+  assert.equal(sent.length, 6)
 })
 
 test('已提交的页面切换为 INFO，首次载入、查询变动和取消的导航不记录', async t => {

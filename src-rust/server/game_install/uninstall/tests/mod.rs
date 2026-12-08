@@ -165,7 +165,9 @@ impl Fixture {
     }
 
     fn uninstall(&mut self) -> io::Result<()> {
-        run(&self.row, self.tmp.path(), &mut self.db)
+        let data = self.tmp.path();
+        let root = File::open(data)?;
+        run(&self.row, (data, root), &mut self.db)
     }
 
     fn key(&self) -> String {

@@ -1,8 +1,9 @@
 import { handledFailure, pollRecovered } from '@/diagnostics/operations'
+import { gameErrorKey } from '@/features/games/error'
 import type { GameLaunch } from '@/features/games/launch'
 import type { GameRuntime } from '@/features/games/runtime'
 
-type Input = { gameId?: string, target?: object | null, launch: GameLaunch, runtime: GameRuntime }
+type Input = { gameId?: string, target?: object | null, blocked?: string, launch: GameLaunch, runtime: GameRuntime }
 
 const fallback = 'game.launch.previewFailed'
 
@@ -29,18 +30,19 @@ export function useGameCommandPreview(input: () => Input) {
       command.value = reply.value.command
       pollRecovered('game_preview', { gameId: id })
     } catch (cause) {
-      if (current()) error.value = handledFailure('game_preview', cause, { notice: fallback, gameId: id, polling: true })
+      if (current()) error.value = handledFailure('game_preview', cause, { notice: gameErrorKey(cause) ?? fallback, gameId: id, polling: true })
     } finally { if (current()) pending.value = false }
   }
 
   const request = computed(() => {
-    const { gameId, target, launch, runtime } = input()
+    const { gameId, target, blocked, launch, runtime } = input()
     // 安装或外部登记晚于配置到达时，也要重新解析默认入口及前缀。
-    return { gameId, target, json: JSON.stringify({ launch, runtime }) }
+    return { gameId, target, blocked, json: blocked ? '' : JSON.stringify({ launch, runtime }) }
   })
 
-  watch(request, ({ gameId, json }, _, onCleanup) => {
+  watch(request, ({ gameId, blocked, json }, _, onCleanup) => {
     command.value = ''; error.value = ''; pending.value = false
+    if (blocked) return
     if (!bridge || !gameId) {
       command.value = browserPreview(input().launch)
       return

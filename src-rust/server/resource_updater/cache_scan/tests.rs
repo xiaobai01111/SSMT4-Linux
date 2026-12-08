@@ -10,7 +10,7 @@ use crate::server::{
     cache_management::{Release, State, in_test_home},
     config::{Config, DATABASE_FILE},
     database::{self, Database},
-    filesystem::{UserDirs, open_child},
+    filesystem::{UserDirs, open_child, open_existing},
 };
 use std::{
     fs,

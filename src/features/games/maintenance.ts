@@ -22,7 +22,8 @@ export async function readGameInstallStatus(game?: string): Promise<GameInstallS
     return { status, error: '' }
   } catch (cause) {
     // 通信失败不能继续使用旧登记执行破坏性操作；保留显式重试入口。
-    return { status: null, error: handledFailure('game_status', cause, { notice: errorText(cause, fallback), gameId: game, polling: true }) }
+    const notice = gameErrorKey(cause) ?? errorText(cause, fallback)
+    return { status: null, error: handledFailure('game_status', cause, { notice, gameId: game, polling: true }) }
   }
 }
 
@@ -43,9 +44,15 @@ function verifiedCount({ action, verifiedFiles }: GameMaintenance, t: Translate)
   return ' · ' + t('game.maintenance.filesVerified', { n: verifiedFiles.toLocaleString() })
 }
 
+// 本地化稳定错误码时替换宿主文案，但仍保留可检索原故障的诊断号。
+export function gameResultError(report: { error?: string | null, errorCode?: string | null }, t: Translate) {
+  const key = gameErrorKey(report), error = report.error ?? ''
+  return key ? t(key) + (diagnosticSuffix.exec(error)?.[0] ?? '') : error
+}
+
 // 后台通知附上详情入口，从详情页主动打开的通知无需再指向当前页。
 export function showGameMaintenanceResult(report: GameMaintenance, game: string, { t, followUp = false }: { t: Translate, followUp?: boolean }) {
-  const { jobId, action, phase, error } = report
+  const { jobId, action, phase } = report
   const label = labels[action], target = `${game} · #${jobId}`
   if (phase === 'complete') {
     showNotification('success', t(label.complete), target + verifiedCount(report, t))
@@ -54,9 +61,7 @@ export function showGameMaintenanceResult(report: GameMaintenance, game: string,
   if (phase !== 'failed' && phase !== 'interrupted') return
   const interrupted = phase === 'interrupted'
   const title = t(interrupted ? 'game.maintenance.interrupted' : label.failed)
-  const key = gameErrorKey(report)
-  // 本地化稳定错误码时替换宿主文案，但仍保留可检索原故障的诊断号。
-  const detail = key ? t(key) + (diagnosticSuffix.exec(error ?? '')?.[0] ?? '') : error || t('game.maintenance.noDetail')
+  const detail = gameResultError(report, t) || t('game.maintenance.noDetail')
   const parts = [target, t(label.action), detail]
   if (followUp) parts.push(t('game.maintenance.followUp'))
   showNotification(interrupted ? 'warning' : 'error', title, parts.join(' · '))
@@ -134,10 +139,11 @@ type UpdateOperation = { gameId: string, jobId: string, gameName?: string } &
   ({ action: 'check', quality: string, previousToken?: string } | { action: 'apply', token: string })
 
 export function showGameDirectoryUpdateResult(report: GameDirectoryUpdate, game: string, t: Translate) {
-  const { phase, version, error } = report
+  const { phase, version } = report
   if (phase === 'checking' || phase === 'applying') return
   const title = t(`game.update.${phase}`)
   const target = version ? `${game} · ${version}` : game
+  const error = gameResultError(report, t)
   const text = error ? `${target} · ${error}` : target
   showNotification(phase === 'interrupted' ? 'warning' : phase === 'failed' ? 'error' : 'success', title, text)
 }

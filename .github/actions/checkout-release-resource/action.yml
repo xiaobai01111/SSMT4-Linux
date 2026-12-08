@@ -4,22 +4,15 @@ description: Checkout the resource commit recorded by the application
 runs:
   using: composite
   steps:
-    - name: Read resource commit pin
-      id: pin
+    - name: Fetch and verify pinned release resources
       shell: bash
+      env:
+        GIT_CONFIG_GLOBAL: /dev/null
+        GIT_CONFIG_NOSYSTEM: '1'
       run: |
-        # read 在 NUL 而非 EOF 结束时返回成功；提交号仅允许一个末尾换行。
-        revision=
-        if IFS= read -r -d '' revision < release-resource.rev ||
-          [[ ! ${revision%$'\n'} =~ ^[0-9a-f]{40}$ ]]; then
-          echo '::error::release-resource.rev 必须只包含 40 位小写 Git 提交 SHA'
-          exit 1
-        fi
-        printf 'revision=%s\n' "${revision%$'\n'}" >> "$GITHUB_OUTPUT"
-
-    - uses: actions/checkout@v6
-      with:
-        repository: xiaobai01111/SSMT4-Linux-resource
-        ref: ${{ steps.pin.outputs.revision }}
-        path: resource
-        persist-credentials: false
+        # 资源是公开的；新仓库不继承主仓库的 GitHub 凭据。
+        source scripts/linux/release-resource.sh
+        revision=$(release_resource_revision)
+        git init --quiet resource
+        fetch_release_resource resource/.git "$revision"
+        git --no-replace-objects -C resource checkout --quiet --detach "$revision"

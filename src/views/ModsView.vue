@@ -15,13 +15,13 @@ const activeSection = computed<ModSection>(() => resolveModSection(route.query.t
 
 const {
   available,
-  games,
   pinned,
   busy,
   migotoSnapshot,
   gameEntries,
   selectedGameId,
   selectedEntry,
+  selectedProfile,
   installStatus,
   installReading,
   totalGamesCount,
@@ -36,6 +36,7 @@ const {
   modPreferences,
   togglingGameMigoto,
   localModBusy,
+  localModBlocked,
   hasRemoteBridge,
   remoteCatalog,
   remoteSites,
@@ -57,7 +58,13 @@ const {
   resetModPreferences,
   toggleSelectedGameMigoto,
 } = useModWorkspace(() => requestedGameId.value)
+useInitialPageLoad(() => busy.value)
 
+function workspacePath(path: string) {
+  return localModBlocked.value ? '' : path
+}
+
+// 分区只写 tab 参数，其余查询参数原样保留，深链接来源不会因切换而丢失。
 function switchSection(section: ModSection) {
   const query = { ...route.query }
   if (section === 'local') delete query.tab
@@ -65,6 +72,7 @@ function switchSection(section: ModSection) {
   void router.replace({ name: 'mods', query })
 }
 
+// 下拉选中的游戏同步回地址栏，刷新页面后仍回到同一工作区。
 function handleSelectGame(gameId: string) {
   selectGame(gameId)
   if (!route.query.game) return
@@ -79,85 +87,88 @@ useHead(() => ({ title: t('mods.pageTitle', { section: t(`mods.nav.${activeSecti
   <div class="mods-page">
     <ModSidebar
       :active-section="activeSection"
-      :local-mod-total="currentLocalMods.length"
-      :global-enabled="Boolean(migotoSnapshot?.enabled)"
-      :selected-entry="selectedEntry"
-      :mods-directory="modsDirectory"
+      :local-mod-total="localModBlocked ? undefined : currentLocalMods.length"
+      :mods-directory="workspacePath(modsDirectory)"
       @select-section="switchSection"
     />
 
     <section class="mods__content" :aria-label="t(`mods.nav.${activeSection}`)">
-      <div class="mods-form">
-        <ModOverviewCard
-          :available="available"
-          :busy="busy"
-          :games="gameEntries"
-          :selected-game-id="selectedGameId"
-          :selected-entry="selectedEntry"
-          :migoto-snapshot="migotoSnapshot"
-          :total-games-count="totalGamesCount"
-          :pinned-count="pinned.length"
-          :migoto-enabled-games-count="migotoEnabledGamesCount"
-          :supported-importers-count="supportedImportersCount"
-          :loaded-mods-count="loadedModsCount"
-          :disabled-mods-count="disabledModsCount"
-          @select-game="handleSelectGame"
-          @refresh="refreshAll"
-        />
+      <ModOverviewCard
+        :available="available"
+        :busy="busy"
+        :games="gameEntries"
+        :selected-game-id="selectedGameId"
+        :selected-entry="selectedEntry"
+        :migoto-mode="selectedProfile?.launch.migotoMode"
+        :migoto-snapshot="migotoSnapshot"
+        :total-games-count="totalGamesCount"
+        :pinned-count="pinned.length"
+        :migoto-enabled-games-count="migotoEnabledGamesCount"
+        :supported-importers-count="supportedImportersCount"
+        :loaded-mods-count="localModBlocked ? undefined : loadedModsCount"
+        :disabled-mods-count="localModBlocked ? undefined : disabledModsCount"
+        @select-game="handleSelectGame"
+        @refresh="refreshAll"
+      />
 
-        <LocalModsPanel
-          v-if="activeSection === 'local'"
-          :available="available"
-          :selected-entry="selectedEntry"
-          :mods="currentLocalMods"
-          :mods-directory="modsDirectory"
-          :disabled-mods-directory="disabledModsDirectory"
-          :shader-fixes-directory="shaderFixesDirectory"
-          :preferences="modPreferences"
-          :busy="localModBusy"
-          @change="changeLocalMods"
-          @refresh="refreshLocalMods()"
-          @open-folder="openModFolder"
-        />
-        <RemoteModsPanel
-          v-else-if="activeSection === 'remote'"
-          :has-remote-bridge="hasRemoteBridge"
-          :remote-loading="remoteLoading"
-          :action-busy="remoteActionBusy"
-          :catalog="remoteCatalog"
-          :sites="remoteSites"
-          :provider="remoteProvider"
-          :details="remoteDetails"
-          :selected-entry="selectedEntry"
-          :mods-directory="disabledModsDirectory"
-          @refresh="refreshRemoteMods"
-          @download="downloadRemoteMod"
-          @inspect="inspectRemoteMod"
-          @nexus-token="updateNexusToken"
-          @close-details="closeRemoteDetails"
-        />
-        <ModSettingsPanel
-          v-else
-          :available="available"
-          :selected-entry="selectedEntry"
-          :install-status="installStatus"
-          :install-reading="installReading"
-          :global-enabled="Boolean(migotoSnapshot?.enabled)"
-          :mods-directory="modsDirectory"
-          :shader-fixes-directory="shaderFixesDirectory"
-          :preferences="modPreferences"
-          :toggling-game-migoto="togglingGameMigoto"
-          @toggle-game-migoto="toggleSelectedGameMigoto"
-          @update-preferences="updateModPreferences"
-          @reset-preferences="resetModPreferences"
-        />
-      </div>
+      <LocalModsPanel
+        v-if="activeSection === 'local'"
+        class="mods__panel"
+        :available="available"
+        :selected-entry="selectedEntry"
+        :mods="currentLocalMods"
+        :mods-directory="workspacePath(modsDirectory)"
+        :disabled-mods-directory="workspacePath(disabledModsDirectory)"
+        :shader-fixes-directory="workspacePath(shaderFixesDirectory)"
+        :preferences="modPreferences"
+        :busy="localModBusy"
+        :blocked="localModBlocked"
+        @change="changeLocalMods"
+        @refresh="refreshLocalMods()"
+        @open-folder="openModFolder"
+      />
+      <RemoteModsPanel
+        v-else-if="activeSection === 'remote'"
+        class="mods__panel"
+        :has-remote-bridge="hasRemoteBridge"
+        :remote-loading="remoteLoading"
+        :action-busy="remoteActionBusy"
+        :catalog="remoteCatalog"
+        :sites="remoteSites"
+        :provider="remoteProvider"
+        :details="remoteDetails"
+        :selected-entry="selectedEntry"
+        :mods-directory="workspacePath(disabledModsDirectory)"
+        :update-nexus-token="updateNexusToken"
+        @refresh="refreshRemoteMods"
+        @download="downloadRemoteMod"
+        @inspect="inspectRemoteMod"
+        @close-details="closeRemoteDetails"
+      />
+      <ModSettingsPanel
+        v-else
+        class="mods__panel"
+        :available="available"
+        :selected-entry="selectedEntry"
+        :profile="selectedProfile"
+        :install-status="installStatus"
+        :install-reading="installReading"
+        :global-enabled="Boolean(migotoSnapshot?.enabled)"
+        :mods-directory="workspacePath(modsDirectory)"
+        :shader-fixes-directory="workspacePath(shaderFixesDirectory)"
+        :preferences="modPreferences"
+        :toggling-game-migoto="togglingGameMigoto"
+        @toggle-game-migoto="toggleSelectedGameMigoto"
+        @update-preferences="updateModPreferences"
+        @reset-preferences="resetModPreferences"
+      />
     </section>
   </div>
 </template>
 
 <style scoped>
-/* 沿用设置页的双栏分栏与表面/边框/强调色令牌，保持全站菜单与表单观感一致。 */
+/* 页面只有两层：左侧导航与右侧内容。内容区不再套边框容器，
+   各个面板自带表面与分隔，避免出现框套框的多余层次。 */
 .mods-page {
   --appearance-card: light-dark(#fff, #1a1c1e);
   --appearance-border: light-dark(#d6d9de, #303235);
@@ -190,27 +201,24 @@ useHead(() => ({ title: t('mods.pageTitle', { section: t(`mods.nav.${activeSecti
   --noise: 0;
   display: grid;
   flex: 1;
-  grid-template-columns: clamp(11.5rem, 21vw, 16rem) minmax(0, 1fr);
-  block-size: calc(100dvh - var(--titlebar-height) - 2px);
+  grid-template-columns: clamp(11.5rem, 19vw, 14.5rem) minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
+  block-size: 100%;
   min-inline-size: 0;
+  min-block-size: 0;
 }
 
+/* 面板之间只靠间距分组；容器查询以内容区宽度为基准，各面板据此切换列数。 */
 .mods__content {
-  padding: 0.5rem clamp(0.5rem, 0.9vw, 1rem);
-  overflow: auto;
-  scrollbar-width: thin;
-}
-
-.mods-form {
   container-type: inline-size;
   display: flex;
   flex-direction: column;
-  gap: clamp(0.875rem, 1.5vw, 1.375rem);
-  min-block-size: 100%;
-  padding: clamp(0.875rem, 2vw, 1.75rem);
-  border: 1px solid light-dark(#dfe2e8, #25272b);
-  border-radius: 0.875rem;
-  background: light-dark(#f6f7f9, #14171a);
+  gap: clamp(0.75rem, 1.2vw, 1.125rem);
+  min-inline-size: 0;
+  padding: clamp(0.75rem, 1.4vw, 1.25rem);
+  overflow: auto;
+  scrollbar-gutter: stable;
+  scrollbar-width: thin;
 }
 
 .mods-page :deep(.btn:enabled) {
@@ -225,6 +233,16 @@ useHead(() => ({ title: t('mods.pageTitle', { section: t(`mods.nav.${activeSecti
 .mods-page :deep(.btn-primary:disabled) {
   color: color-mix(in srgb, var(--color-primary-content) 78%, transparent);
   background: color-mix(in srgb, var(--color-primary) 35%, var(--appearance-card));
+}
+
+.mods__panel {
+  animation: content-reveal 180ms var(--ease-enter) backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mods__panel {
+    animation: none;
+  }
 }
 
 @media (max-width: 36rem) {

@@ -19,7 +19,7 @@ use std::{
 type Test = Result<(), Box<dyn std::error::Error>>;
 
 fn database(root: &Path) -> DatabaseResult<Database> {
-    Database::open_at(&root.join("fixture.sqlite3"))
+    Database::open_at(&root.join(crate::server::config::DATABASE_FILE))
 }
 
 // 哨兵内容无法解析；成功归档只跳过解读，不授予启动扫描删文件的权限。
@@ -82,7 +82,7 @@ fn completed_legacy_children_do_not_block_ordinary_download_recovery() -> Test {
     cache::write_json(&path, "game.json", &record)?;
     let malformed = malformed_nested(&path)?;
     let database = database(tmp.path())?;
-    let journal = TransferJournal::with_database(root, Some(tmp.path().join("fixture.sqlite3")));
+    let journal = TransferJournal::with_database(root, Some(fs::File::open(tmp.path())?));
     // 旧日志本身不证明成功；损坏的活动成员保持原恢复检查。
     assert!(journal.recover().is_err());
     let db = database.read_connection()?;
@@ -123,7 +123,7 @@ fn archive_skips_members_only_after_matching_history_on_the_same_directory() -> 
     let (task, dir) = cache::open_task(root, id)?;
     let leaf = malformed_nested(&task)?;
     let database = database(root)?;
-    let archive_path = root.join("fixture.sqlite3");
+    let config = fs::File::open(root)?;
     let db = database.read_connection()?;
     let record = json!({"id":id,"game_id":"fixture","phase":"publishing",
         "directory":object_identity(&dir)?,"settled":false});
@@ -132,7 +132,7 @@ fn archive_skips_members_only_after_matching_history_on_the_same_directory() -> 
     assert_eq!(inserted, 1);
 
     // 快照可以早于成功历史持久化；单独存在时不允许跳过活跃成员。
-    let scan = || Index::scan(root, Some(&archive_path));
+    let scan = || Index::scan(root, Some(&config));
     assert!(scan().is_err());
     success(db, id, "other")?;
     assert!(scan().is_err());

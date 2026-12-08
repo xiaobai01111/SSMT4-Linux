@@ -1,7 +1,7 @@
 //! 总索引登记相对路径。头部探测只识别前三行中的顶层 TOML 版本。
 
 use super::invalid;
-use crate::server::{proton, resource_version::ResourceVersion};
+use crate::server::{migoto, proton, resource_version::ResourceVersion};
 use serde::Deserialize;
 use std::{collections::HashSet, io};
 
@@ -112,9 +112,14 @@ fn validate(path: &str, bytes: &[u8], publication: bool) -> io::Result<ResourceV
     if path == INDEX {
         return Ok(Index::from_bytes(bytes)?.version);
     }
-    let id = child_id(path)?;
-    let version =
-        if id == "Mods" { crate::server::migoto::mod_sources::version(bytes)? } else { proton::manifest_version(bytes, publication)? };
+    let version = match child_id(path)? {
+        "Mods" => migoto::mod_sources::version(bytes)?,
+        id => {
+            // 只豁免经专用校验核准的固定附件，不跳过其他仓库来源或版本校验。
+            let direct = if id == "3DMigoto" { migoto::validate_sources(bytes)? } else { None };
+            proton::manifest_version(bytes, publication, direct)?
+        }
+    };
     if version != header_version(bytes)? {
         return Err(invalid("子清单的文件头与正文版本不同"));
     }

@@ -1,7 +1,7 @@
 //! 计划先经过序列化往返，再用真实文件句柄复核和发布。
 //! 测试不读取活动来源，也不访问 GitHub。
 
-use super::super::{contains, publish};
+use super::super::{contains_plan, publish};
 use super::*;
 use crate::server::filesystem::open_existing;
 use sha2::{Digest, Sha256};
@@ -20,6 +20,8 @@ fn library(zip_size: u64) -> PackagePlan {
         published_at: "2026-01-01T00:00:00Z".into(),
         zip: Attachment { name: "LIB-v1.0-beta+2.zip".into(), size: zip_size, sha256: None },
         manifest: Some(Attachment { name: MANIFEST.into(), size: 2, sha256: None }),
+        download_url: None,
+        runtime_sha256: None,
     }
 }
 
@@ -116,7 +118,7 @@ fn package_publish_requires_detached_manifest_and_never_clobbers_cache() -> anyh
 
     plan.verify(1, &mut manifest)?;
     publish(&data, &plan, (zip, Some(manifest)))?;
-    assert!(contains(temp.path(), LIBRARY, &plan.version)?);
+    assert!(contains_plan(temp.path(), &plan)?);
     // 第二次有效发布应复用第一个结果，不能混入替代 ZIP 或签名清单。
     let mut replacement = archive("d3dx.ini", b"other")?;
     let mut manifest = body(b"[]")?;

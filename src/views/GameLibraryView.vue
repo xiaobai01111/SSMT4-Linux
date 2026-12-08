@@ -6,6 +6,7 @@ import GameLibraryCard from '@/components/games/GameLibraryCard.vue'
 import { gameCoverSources } from '@/features/games/info'
 
 const { available, loaded, games, pinned, current, busy, failure, refresh, change } = useHomeGames()
+useInitialPageLoad(() => !loaded.value)
 const saved = useSavedGameInfo(games)
 // 封面只读取当前工作区，Dock 为空时取列表首款游戏。
 const featured = computed(() => current.value ?? games.value[0])

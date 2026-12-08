@@ -25,9 +25,9 @@ test('总览使用个人封面与游戏名称，错误的封面回退到目录�
   expect(overview.textContent).toContain('#' + importer.taskId)
   expect(overview.textContent).toContain(t('migoto.global.enabled'))
   // 顶部总览同时依赖游戏清单、已保存配置和磁盘扫描结果。
-  expect([...overview.querySelectorAll('.stat-value')].map(node => node.textContent)).toEqual(['2', '1', '2', '1'])
+  expect([...overview.querySelectorAll('.stat-value')].map(node => node.textContent)).toEqual(['2', '1', '1', '2'])
   expect(overview.textContent).toContain(t('mods.overview.totalGamesDesc', { pinned: 1 }))
-  expect(element(root, '.sidebar-context').textContent).toContain(t('mods.sidebar.deployed'))
+  expect(overview.textContent).toContain(t('mods.sidebar.deployed'))
   expect(element(root, '.sidebar-context').textContent).toContain(gameDirectory + '/Mod')
 
   // 封面失败应丢弃当前候选，而非移除游戏或改变目录中的状态。
@@ -62,7 +62,7 @@ test('分区与游戏深链接保留无关查询参数，切换后清除旧游�
   button(dialog, 'mods.local.confirm').click()
   expect(host.migoto.mods.mock.calls.every(([, , operation]) => operation.kind === 'list')).toBe(true)
   expect(local.textContent).toContain(t('mods.local.noImporter', { game: otherGame.name }))
-  expect(element(root, '.sidebar-context').textContent).toContain(t('mods.sidebar.noImporter'))
+  expect(element(root, '.overview-card').textContent).toContain(t('mods.sidebar.noImporter'))
   expect(element<HTMLAnchorElement>(local, 'a').getAttribute('href')).toBe('/settings?section=3dmigoto')
 
   // 切分区时继续沿用同一款无导入器的游戏。
@@ -110,7 +110,7 @@ test('刷新保留忙碌提示和诊断，重新扫描后显示尚未安装的�
   openModsFolder.click()
   expect(host.migoto.openModFolder).not.toHaveBeenCalled()
   expect(element<HTMLAnchorElement>(local, 'a').getAttribute('href')).toBe('/library')
-  expect(element(root, '.sidebar-context').textContent).toContain(t('mods.sidebar.notDeployed'))
+  expect(element(root, '.overview-card').textContent).toContain(t('mods.sidebar.notDeployed'))
 })
 
 test('同游戏重装会关闭旧卸载确认，即使新安装重新扫描到同一 ID', async () => {

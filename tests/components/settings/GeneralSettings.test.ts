@@ -38,6 +38,34 @@ test('主题保存期间锁定界面选择，并按宿主语言刷新整个页�
   expect(set).toHaveBeenLastCalledWith('language', 'en')
 })
 
+test('只读配置拒绝主题和语言，不重读或更改当前界面', async () => {
+  // 用两个独立的拒绝回执区分主题失败与语言失败，防止只回滚前一笔。
+  const theme = Promise.withResolvers<IpcFailure>(), languageSave = Promise.withResolvers<IpcFailure>()
+  const set = vi.fn().mockReturnValueOnce(theme.promise).mockReturnValueOnce(languageSave.promise)
+  const read = vi.fn().mockResolvedValue(defaults)
+  const { root } = await mountSurface(GeneralSettings, { globals: {
+    ssmt4Preferences: { set, read, githubToken: async () => false }, ssmt4Desktop: { storage, autostart: async () => false },
+  } })
+  const dark = root.querySelector<HTMLInputElement>('input[name="theme"][value="dark"]')!
+  const light = root.querySelector<HTMLInputElement>('input[name="theme"][value="light"]')!
+  const language = root.querySelector<HTMLSelectElement>('#display-language')!
+  light.click()
+  await nextTick()
+  theme.resolve({ ...failure('native theme refusal'), errorCode: 'CONFIG_READ_ONLY' })
+  await notice(`${t('configSave.readOnly')} [诊断 ${operationId}]`)
+  expect(dark.checked).toBe(true)
+  expect(light.checked).toBe(false)
+
+  await enter(language, 'en')
+  // 语言草稿已提交但尚未确认；拒绝之后现有标签仍按原语言显示。
+  languageSave.resolve({ error: 'native language refusal', errorCode: 'CONFIG_READ_ONLY', operationId: 'aa-42-02' })
+  await notice(`${t('configSave.readOnly')} [诊断 aa-42-02]`)
+  expect(language.value).toBe('zh-CN')
+  expect(root.textContent).not.toContain('Display language')
+  expect(set.mock.calls).toEqual([['theme', 'light'], ['language', 'en']])
+  expect(read).not.toHaveBeenCalled()
+})
+
 test('登录项读失败可重试，失败的保存回滚且不影响窗口偏好', async () => {
   const saving = Promise.withResolvers<boolean | IpcFailure>()
   const autostart = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce(true)

@@ -124,6 +124,7 @@ pub(crate) fn in_test_home(name: &str, run: impl FnOnce() -> io::Result<()>) -> 
     const MARKER: &str = "SSMT4_CACHE_FIXTURE_HOME";
     if let Some(expected) = env::var_os(MARKER) {
         assert_eq!(Some(expected), env::var_os("HOME"));
+        crate::server::filesystem::locations::writer_session()?;
         return run();
     }
     let dir = tempfile::tempdir()?;

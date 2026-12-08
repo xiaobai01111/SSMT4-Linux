@@ -82,7 +82,10 @@ pub(super) fn open_existing_child(parent: &File, name: &Path) -> io::Result<File
 mod tests {
     use super::super::UserDirs;
     use super::*;
-    use std::{fs, os::unix::fs::symlink};
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, symlink},
+    };
 
     /// 无效 HOME 不应产生任何默认存储位置；普通文件也不能充当 HOME。
     #[test]
@@ -97,7 +100,7 @@ mod tests {
         Ok(())
     }
 
-    /// 数据根和配置目录分开按需创建，查询任一路径都没有写入副作用。
+    /// 查询不创建业务目录；正式引导后分别打开已登记的数据根和配置根。
     #[test]
     fn computes_paths_without_creating_unused_directories() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
@@ -105,10 +108,10 @@ mod tests {
         assert_eq!(dirs.data_dir(), temp.path().join(".SSMT4-Linux"));
         assert_eq!(dirs.config_dir(), dirs.data_dir().join("config"));
         assert!(!dirs.data_dir().try_exists()?);
+        super::super::locations::initialize_for_test(temp.path())?;
         let data = dirs.open_data_dir()?;
-        assert!(!dirs.config_dir().try_exists()?);
-        dirs.open_config_dir(&data)?;
-        assert_eq!(fs::read_dir(dirs.data_dir())?.count(), 1);
+        let config = dirs.open_config_dir(&data)?;
+        assert_eq!(config.metadata()?.ino(), fs::metadata(dirs.config_dir())?.ino());
         Ok(())
     }
 
@@ -137,10 +140,13 @@ mod tests {
     fn refuses_traversal_and_redirected_storage() -> io::Result<()> {
         let temp = tempfile::tempdir()?;
         let dirs = UserDirs::at(temp.path())?;
+        super::super::locations::initialize_for_test(temp.path())?;
         let parent = dirs.open_data_dir()?;
         for name in ["", ".", "..", "../other", "/absolute", "a/b"] {
             assert_eq!(open_child(&parent, Path::new(name)).unwrap_err().kind(), io::ErrorKind::InvalidInput);
         }
+        let archived = fs::rename(dirs.config_dir(), temp.path().join("original-config"));
+        archived?;
         symlink(temp.path(), dirs.config_dir())?;
         assert!(dirs.open_config_dir(&parent).is_err());
         let other = tempfile::tempdir()?;

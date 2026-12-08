@@ -4,7 +4,7 @@
 use super::{
     disk::{self, Blob},
     invalid,
-    model::Action,
+    model::{Action, FileAction},
 };
 use crate::server::{
     download::DownloadManager,
@@ -53,6 +53,9 @@ pub(super) struct Journal {
     moves: Vec<(String, String)>,
     order: Vec<String>,
     pub files: BTreeMap<String, Change>,
+    // 旧回执只有文件凭据，不根据当前资源补猜动作。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub file_actions: Vec<FileAction>,
 }
 
 impl Journal {
@@ -67,6 +70,7 @@ impl Journal {
             moves: Vec::new(),
             order: Vec::new(),
             files: BTreeMap::new(),
+            file_actions: Vec::new(),
         }
     }
 

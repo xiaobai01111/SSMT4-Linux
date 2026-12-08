@@ -44,3 +44,15 @@ test('摘要不接受无效阶段，翻页不展示越界路径或超出预览�
   // 即使没有 error 字段，ok=false 也不代表原地更新已提交。
   assert.equal((await call(apply, gameId, jobId, token)).errorCode, 'DOWNLOAD_INVALID_REPLY')
 })
+
+test('已受理的更新保留故障原因码，拒绝非字符串代码', async t => {
+  const errorCode = 'GAME_IMPORT_ACCESS_DENIED'
+  const externalUpdate = { token, phase: 'interrupted', quality: '', version: '1.0.0', downloadBytes: 10,
+    added: 0, replaced: 1, error: '权限被拒绝', errorCode }
+  const status = { gameId, imported: null, importChannels: [], externalUpdate, error: null }
+  const replies = [status, { ...status, externalUpdate: { ...externalUpdate, errorCode: [errorCode] } }]
+  const { client } = await fixture(t, { reply: stream => respond(stream, replies.shift()) })
+  const { call } = windowFor(client)
+  assert.deepEqual(await call('gameStatus', gameId), { value: status })
+  assert.equal((await call('gameStatus', gameId)).errorCode, 'DOWNLOAD_INVALID_REPLY')
+})

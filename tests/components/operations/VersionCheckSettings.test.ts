@@ -3,11 +3,12 @@ import VersionCheckSettings from '@/components/settings/maintenance/VersionCheck
 import type { ProgramVersions } from '@/desktop/bridge'
 import { mountSurface } from '../support/mount'
 import { button, notice, readText } from './dom'
+import notesFile from '../../../.version?raw'
 
 type VersionBridge = NonNullable<Window['ssmt4Desktop']>['versionCheck']
 type VersionReply = Awaited<ReturnType<VersionBridge>>
 // 来源位置来自完整宿主列表，失败镜像也要占一个原始位置。
-const fresh: ProgramVersions = { local: 'v1.0.0', configuration: '/data/version.toml', sources: [
+const fresh: ProgramVersions = { local: '1.0.0', build: '1.0.0-bace014', configuration: '/data/version.toml', sources: [
   { name: 'Mirror', release: { error: 'Mirror did not respond' } },
   { name: 'Official', release: { status: 'update', tag: 'v2.0.0' } },
   { name: 'Secondary', release: { status: 'update', tag: 'v3.0.0' } },
@@ -26,9 +27,14 @@ test('优先展示首个确定的发布版本，系统浏览器打开原始来�
   expect(button(root, '正在读取…').disabled).toBe(true)
   expect(readText(root, '.stat-value')).toEqual(['—', '—'])
 
-  // 第一个镜像坏了也不能误用第三个结果或将筛选后的索引交还宿主。
-  report.resolve({ report: fresh })
-  await vi.waitFor(() => expect(readText(root, '.stat-value')).toEqual(['v1.0.0', 'v2.0.0']))
+  // 失败、空列表和预发布都占用原始位置，不得盖过首个正式版结果。
+  report.resolve({ report: { ...fresh, sources: [
+    { name: 'Empty', release: { status: 'unavailable' } },
+    { name: 'Preview', release: { status: 'prerelease_only', tag: 'v4.0.0-alpha' } },
+    ...fresh.sources,
+  ] } })
+  await vi.waitFor(() => expect(readText(root, '.stat-value')).toEqual(['1.0.0', 'v2.0.0']))
+  expect(readText(root, '.stat-desc')).toEqual(['构建：1.0.0-bace014'])
   expect(notice('有新版本')).toBeDefined()
   expect(notice('Mirror did not respond')).toBeUndefined()
   // 打开失败不撤销已知的更新状态，用户可以重新尝试系统浏览器。
@@ -37,7 +43,38 @@ test('优先展示首个确定的发布版本，系统浏览器打开原始来�
   // 成功回执应重新启用链接按钮，不要求再检测版本。
   button(root, '前往发布页更新').click()
   await vi.waitFor(() => expect(button(root, '前往发布页更新').disabled).toBe(false))
-  expect(versionCheck.mock.calls).toEqual([['read'], ['open', 1], ['open', 1]])
+  expect(versionCheck.mock.calls).toEqual([['read'], ['open', 3], ['open', 3]])
+})
+
+test('确认无发布和仅有预发布均不是更新，预发布栏保留原标签', async () => {
+  const local: ProgramVersions = { ...fresh, local: '1.0.0', sources: [{ name: 'Official' }] }
+  const empty: ProgramVersions = { ...local, sources: [{ name: 'Mirror', release: { status: 'unavailable' } }] }
+  const versionCheck = vi.fn<VersionBridge>().mockResolvedValueOnce({ report: local })
+    .mockResolvedValueOnce({ report: empty }).mockResolvedValueOnce({ report: { ...empty, sources: [
+      ...empty.sources, { name: 'Official', release: { status: 'prerelease_only', tag: 'v1.0.0-alpha' } },
+    ] } })
+  const root = await mountVersions(versionCheck)
+  await vi.waitFor(() => expect(button(root, '检测版本').disabled).toBe(false))
+
+  // 已确认的空列表不是源故障，不提供故障重试或发布页操作。
+  button(root, '检测版本').click()
+  const noReleases = await vi.waitFor(() => {
+    const feedback = notice('该来源尚未发布任何版本。')
+    expect(feedback).toBeDefined()
+    return feedback!
+  })
+  expect(readText(noReleases, 'button')).not.toContain('重试')
+  expect(readText(root, '.stat-value')).toEqual(['1.0.0', '—'])
+  expect(readText(root, 'button')).not.toContain('前往发布页更新')
+
+  // 同版本的 alpha 是已知预发布，不比较为升级或降级，也不标记为最新正式版。
+  button(root, '检测版本').click()
+  await vi.waitFor(() => expect(notice('暂无正式版，已有预发布 v1.0.0-alpha')).toBeDefined())
+  expect(readText(root, '.stat-title')).toEqual(['当前版本', '预发布版本'])
+  expect(readText(root, '.stat-value')).toEqual(['1.0.0', 'v1.0.0-alpha'])
+  expect(readText(root, 'button')).not.toContain('前往发布页更新')
+  expect(notice('有新版本')).toBeUndefined()
+  expect(notice('本地版本较新')).toBeUndefined()
 })
 
 test('可恢复的发布源错误重试原动作；检查完后无更新时移除发布页按钮', async () => {
@@ -51,14 +88,14 @@ test('可恢复的发布源错误重试原动作；检查完后无更新时移�
   const readError = 'Source connection failed'
   await vi.waitFor(() => expect(notice(readError)).toBeDefined())
   // 所有来源都失败时仍保留本地版本，但不能给出可信的最新版本。
-  expect(readText(root, '.stat-value')).toEqual(['v1.0.0', '—'])
+  expect(readText(root, '.stat-value')).toEqual(['1.0.0', '—'])
   // 上次操作是读取，而不是在线检测；重试不能擅自切换操作。
   button(notice(readError)!, '重试').click()
   await vi.waitFor(() => expect(button(root, '前往发布页更新').disabled).toBe(false))
   button(root, '检测版本').click()
   const noReply = '无法连接桌面更新服务。'
   await vi.waitFor(() => expect(notice(noReply)).toBeDefined())
-  expect(readText(root, '.stat-value')).toEqual(['v1.0.0', 'v2.0.0'])
+  expect(readText(root, '.stat-value')).toEqual(['1.0.0', 'v2.0.0'])
   expect(readText(root, 'button')).not.toContain('前往发布页更新')
   // 无回执时保留旧版本只供查阅，不能按旧发布源重新打开更新链接。
   button(notice(noReply)!, '重试').click()
@@ -83,7 +120,7 @@ test('空发布源与宿主拒绝是不同反馈，重试后重新读取版本',
   // 空对象不是报告；不能显示检测成功，也不能丢掉上次读取的本地版本。
   const incomplete = '无法连接桌面更新服务。'
   await vi.waitFor(() => expect(notice(incomplete)).toBeDefined())
-  expect(readText(root, '.stat-value')).toEqual(['v1.0.0', '—'])
+  expect(readText(root, '.stat-value')).toEqual(['1.0.0', '—'])
   button(notice(incomplete)!, '重试').click()
   await vi.waitFor(() => expect(notice('有新版本')).toBeDefined())
   expect(versionCheck.mock.calls).toEqual([['read'], ['check'], ['check'], ['check']])
@@ -99,7 +136,9 @@ test('桥接拒绝时保留本地版本与宿主诊断，仍可重新检测', as
   button(root, '检测版本').click()
   const failed = '无法连接桌面更新服务。 [诊断 4-2-b]'
   await vi.waitFor(() => expect(notice(failed)).toBeDefined())
-  expect(readText(root, '.stat-value')).toEqual(['v1.0.0', 'v2.0.0'])
+  expect(readText(root, '.stat-value')).toEqual(['1.0.0', 'v2.0.0'])
+  // 即使无法检测远端版本，当前安装的更新说明也仍然可读。
+  expect(readText(root, '#version-notes-title')).toEqual(['版本更新说明'])
   expect(readText(root, 'button')).not.toContain('前往发布页更新')
   // 恢复连接之后，以新报告确认发布页入口重新可用。
   button(notice(failed)!, '重试').click()
@@ -108,7 +147,7 @@ test('桥接拒绝时保留本地版本与宿主诊断，仍可重新检测', as
 })
 
 test('工作树版本检测显示本地比较结果，不提供发布页入口', async () => {
-  const checkout: ProgramVersions = { local: '1.0.0', configuration: '/checkout/resource/SSMT4-Linux/sources.toml',
+  const checkout: ProgramVersions = { ...fresh, configuration: '/checkout/.version',
     worktree: true, sources: [{ name: 'SSMT4-Linux' }] }
   const versionCheck = vi.fn<VersionBridge>().mockResolvedValueOnce({ report: checkout })
     .mockResolvedValueOnce({ report: { ...checkout,
@@ -125,9 +164,13 @@ test('工作树版本检测显示本地比较结果，不提供发布页入口',
   expect(versionCheck.mock.calls).toEqual([['read'], ['check']])
 })
 
-test('网页版本检测提示只能在桌面端使用', async () => {
+test('网页无法检测远端版本，仍可离线阅读随应用提供的三类更新说明', async () => {
   const { root } = await mountSurface(VersionCheckSettings)
-  // 网页没有可执行版本查询的进程，因此只提供桌面使用提示。
+  const { added, fixed, removed } = JSON.parse(notesFile)
+  const section = root.querySelector('[aria-labelledby="version-notes-title"]')!
+  expect(readText(section, 'h4')).toEqual(['新增', '修复', '移除'])
+  expect([...section.querySelectorAll('ul')].map(list => readText(list, 'li'))).toEqual([added, fixed, removed])
+  // 没有桌面进程时，显示说明不应同时启用在线检测操作。
   expect(root.querySelector('button')).toBeNull()
   expect(notice('请在桌面应用中使用运维功能。')).toBeDefined()
 })

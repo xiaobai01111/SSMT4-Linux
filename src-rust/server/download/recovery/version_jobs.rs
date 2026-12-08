@@ -2,7 +2,7 @@
 //! 只有已冻结、已选定的归档允许绑定。
 
 use super::{DownloadSpec, Intent, Phase, Record, Target, TaskId, cache, invalid, ledger, lookup, pack_identity};
-use crate::server::filesystem::open_existing;
+use crate::server::filesystem::{open_existing, storage_volume};
 use serde::{Deserialize, Serialize};
 use std::{
     fs::File,
@@ -77,7 +77,7 @@ impl Job {
 
 // 盘点保留发布和停止之间的边界；验证任务所有者时不产生网络意图或重放调度。
 pub(super) fn check_cache((path, task): (&Path, &File), (record, spec): (&Record, &DownloadSpec)) -> io::Result<()> {
-    if record.path != path.join("archive") || record.location.0 != super::identity(task)? || record.game.is_some() {
+    if record.path != path.join("archive") || !storage_volume::matches(task, record.location.0)? || record.game.is_some() {
         return Err(invalid("组件归档目标与原任务目录不符"));
     }
     let owner = Job::load_at(task, record.key.task.0)?.owner(spec)?;
@@ -182,7 +182,7 @@ pub(crate) fn discard_finished(root: &Path, id: i64) -> io::Result<bool> {
         }
     }
     if let Some(stage) = &record.stage {
-        let target = Target::anchor(&record.path)?;
+        let target = super::reconcile::anchor(&record)?;
         super::Stage::discard(&target, &stage.name, (stage.directory, stage.data))?;
     }
     // 分块回执的所有权来自各代布局，所以它们必须在移除提交点前处理。
@@ -196,7 +196,7 @@ fn may_discard(dir: &Path, record: &Record) -> io::Result<bool> {
     if record.job.is_none() || record.phase.holds_destination() || record.path != dir.join("archive") {
         return Ok(false);
     }
-    Ok(record.location.0 == super::identity(&open_existing(dir)?)?)
+    storage_volume::matches(&open_existing(dir)?, record.location.0)
 }
 
 /// 未绑定传输的安装也可能持有缓存卷上的归档或已校验载荷，不能搬走其目录。

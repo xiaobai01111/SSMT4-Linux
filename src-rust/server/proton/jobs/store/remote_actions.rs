@@ -5,7 +5,10 @@ use crate::{
     UiIssue,
     server::{
         migoto::remote_mods,
-        proton::jobs::{Control, DownloadJob, remote_mod::frame},
+        proton::jobs::{
+            Control, DownloadJob,
+            remote_mod::{frame, workspace_conflict},
+        },
     },
 };
 use std::io;
@@ -57,19 +60,15 @@ fn require_remote_control(command: Control, phase: &str) -> io::Result<()> {
 fn recovered_phase<'a>(job: &Saved, interrupted: &'a str) -> (&'static str, Option<&'a str>) {
     match job.phase.as_str() {
         "cancelling" => ("cancelled", None),
-        "publishing" if published(job) => ("complete", None),
+        "publishing" => match remote_mods::published(job.request.provider_download(job.id, None)) {
+            Ok(true) => ("complete", None),
+            Ok(false) => ("failed", Some(interrupted)),
+            // 无法核验发布凭据时不能宣称任务完成；保留可识别的工作区冲突。
+            Err(error) => {
+                crate::logging::business::recovery("remote_mod", Some(job.id), &error.to_string());
+                ("failed", Some(workspace_conflict(&error).unwrap_or(interrupted)))
+            }
+        },
         _ => ("failed", Some(interrupted)),
-    }
-}
-
-fn published(job: &Saved) -> bool {
-    // 仅查询原安装代次。旧包也可能使用相同附件键，必须再核对本次下载号。
-    match remote_mods::published(job.request.provider_download(job.id, None)) {
-        Ok(published) => published,
-        Err(error) => {
-            // 文件系统故障不能冒充成功；保留诊断，以区别于收据确实缺失。
-            crate::logging::business::recovery("remote_mod", Some(job.id), &error.to_string());
-            false
-        }
     }
 }

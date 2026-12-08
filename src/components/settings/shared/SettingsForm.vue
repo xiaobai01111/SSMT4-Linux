@@ -55,4 +55,20 @@ h2 {
   color: var(--appearance-muted);
   font-size: 0.9375rem;
 }
+
+/* 外层设置卡表面保持稳固不闪烁，仅让页头与新挂载的正文区块柔和浮现。 */
+.settings-form > header {
+  animation: header-enter 160ms var(--ease-enter) backwards;
+}
+
+.settings-form > :deep(:not(header):not(dialog):not(.settings-skeleton):not(.initial-loading-hint):not(.recovery-stack)) {
+  animation: content-reveal 200ms var(--ease-enter) backwards;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings-form > header,
+  .settings-form > :deep(:not(header):not(dialog):not(.settings-skeleton):not(.initial-loading-hint):not(.recovery-stack)) {
+    animation: none;
+  }
+}
 </style>

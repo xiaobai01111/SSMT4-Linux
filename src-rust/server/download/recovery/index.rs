@@ -6,7 +6,7 @@ use super::{
     invalid, occupied,
 };
 use crate::server::{
-    filesystem::descriptor,
+    filesystem::{descriptor, storage_volume},
     game_install::task_record,
     migoto::downloads::Frozen as Migoto,
 };
@@ -41,7 +41,7 @@ impl Slot {
 pub(super) struct Index {
     // ID 始终定位原始日志。目标占用则随 Failed、Cancelled 或 Completed 释放。
     pub slots: HashMap<TaskId, (Slot, Kind)>,
-    paths: HashMap<PathBuf, TaskId>,
+    paths: HashMap<PathBuf, (TaskId, u64)>,
     locations: HashMap<(super::Identity, OsString), TaskId>,
     // 新鲜证明只存在于这次服务租约；
     // 恢复的已完成条目必须重读正文。
@@ -51,37 +51,40 @@ pub(super) struct Index {
 impl Index {
     pub(super) fn owner(&self, target: &Target) -> io::Result<Option<TaskId>> {
         // 先查原路径；命中时无需再调用 fstat 取目录身份。
-        if let Some(id) = self.paths.get(target.path()) {
-            return Ok(Some(*id));
+        if let Some(&(id, _)) = self.paths.get(target.path()) {
+            return Ok(Some(id));
         }
         let location = target.location()?;
         let owner = self.locations.get(&location);
         Ok(owner.copied())
     }
-    pub(super) fn hold(&mut self, r: &Record) -> io::Result<()> {
-        if self.paths.contains_key(&r.path) || self.locations.contains_key(&r.location) {
+    pub(super) fn location(&self, r: &Record) -> (super::Identity, OsString) {
+        let ((saved, inode), leaf) = &r.location;
+        let device = self.paths.get(&r.path).filter(|(task, _)| *task == r.key.task).map_or(*saved, |&(_, device)| device);
+        ((device, *inode), leaf.clone())
+    }
+
+    pub(super) fn hold(&mut self, r: &Record, location: (super::Identity, OsString)) -> io::Result<()> {
+        if self.paths.contains_key(&r.path) || self.locations.contains_key(&location) {
             return Err(occupied());
         }
-        self.paths.insert(r.path.clone(), r.key.task);
-        self.locations.insert(r.location.clone(), r.key.task);
+        self.paths.insert(r.path.clone(), (r.key.task, location.0.0));
+        self.locations.insert(location, r.key.task);
         Ok(())
     }
     pub(super) fn release(&mut self, r: &Record) {
         // 迟到的终态不能解除其他任务随后取得的占用。
-        if self.paths.get(&r.path) == Some(&r.key.task) {
-            self.paths.remove_entry(&r.path);
-        }
-        if self.locations.get(&r.location) == Some(&r.key.task) {
-            self.locations.remove_entry(&r.location);
+        let Some(&(task, device)) = self.paths.get(&r.path).filter(|(task, _)| *task == r.key.task) else {
+            return;
+        };
+        self.paths.remove_entry(&r.path);
+        let location = ((device, r.location.0.1), r.location.1.clone());
+        if self.locations.get(&location) == Some(&task) {
+            self.locations.remove_entry(&location);
         }
     }
-    pub(super) fn scan(root: &Path, database: Option<&Path>) -> io::Result<(Self, Vec<Record>)> {
-        let mut scan = IndexScan {
-            index: Self::default(),
-            records: Vec::new(),
-            database_path: database,
-            db: None,
-        };
+    pub(super) fn scan(root: &Path, database: Option<&File>) -> io::Result<(Self, Vec<Record>)> {
+        let mut scan = IndexScan { index: Self::default(), records: Vec::new(), config: database, db: None };
         let mut top = HashSet::new();
         // 未提交的子目录可由相同的父计划补交。
         // 绝不根据目录名构造下载请求。
@@ -94,7 +97,7 @@ impl Index {
         }
         // 先验证全局编号，再让活动记录取得目标占用。
         for record in scan.records.iter().filter(|r| r.phase.holds_destination()) {
-            scan.index.hold(record)?;
+            scan.index.hold(record, live_location(record))?;
         }
         Ok((scan.index, scan.records))
     }
@@ -110,23 +113,30 @@ impl Index {
     }
 }
 
+fn live_location(record: &Record) -> (super::Identity, OsString) {
+    let ((device, inode), leaf) = &record.location;
+    let parent = record.path.parent().expect("绝对目标已核对文件名");
+    ((storage_volume::live_device(parent, *device), *inode), leaf.clone())
+}
+
 struct IndexScan<'a> {
     index: Index,
     records: Vec<Record>,
     // 首次遇到可能有成员的父目录才打开共享库，整个扫描复用同一连接。
-    database_path: Option<&'a Path>,
-    db: Option<rusqlite::Connection>,
+    config: Option<&'a File>,
+    db: Option<crate::server::database::Database>,
 }
 
 impl IndexScan<'_> {
     fn members_retired(&mut self, (root, id): (&Path, i64), parent: &File) -> io::Result<bool> {
-        if let Some(path) = self.database_path.take() {
-            self.db = task_record::open_at(path)?;
+        if let Some(config) = self.config.take() {
+            self.db = task_record::open_in(config)?;
         }
         let Some(db) = self.db.as_ref() else {
             return Ok(false);
         };
         // 先查兼容的游戏终态凭据，不让其他业务的历史改变其恢复顺序。
+        let db = db.read_connection().map_err(io::Error::other)?;
         Ok(task_record::members_retired(db, id, parent)? || Migoto::committed_parent(root, id, db)?)
     }
 

@@ -3,7 +3,7 @@
 use super::{
     bundle::{self, MEMBER_COUNT, Source},
     list, open_private,
-    tests::{assert_windowed_tail, dated, fixture_dir, gzip_fixture, part, private_fixture, tail, windowed_log},
+    tests::{assert_windowed_tail, dated, fixture_dir, gzip_fixture, history_record, part, private_fixture, tail, windowed_log},
 };
 use crate::server::filesystem::FileMark;
 use rustix::fs::{FlockOperation, flock};
@@ -25,7 +25,7 @@ fn sources(dir: &File, path: &Path) -> io::Result<Vec<Source>> {
             let text = match i {
                 1 => windowed_log(),
                 2 => String::new(),
-                _ => format!("分片 {i}\n"),
+                _ => format!("{}\n", history_record(&format!("分片 {i}"))),
             };
             dated(&path.join(&name), text.as_bytes(), UNIX_EPOCH + Duration::from_secs(u64::from(i)))?;
             // 发布夹具也走实际的 inode 校验与独占锁，确保覆盖删除前的身份检查。
@@ -75,27 +75,35 @@ fn zip_preserves_all_names_and_history_windows() -> io::Result<()> {
     // 预留量必须是实际压缩大小；归档时间由最新的原件决定。
     assert_eq!(meta.len(), reserved);
     assert_eq!(meta.modified()?, UNIX_EPOCH + Duration::from_secs(MEMBER_COUNT as u64));
+    let original = fs::read(&packs[0])?;
     let archived = File::open(&packs[0]).expect("应能打开已发布的 ZIP");
-    let zip = zip::ZipArchive::new(archived)?;
+    let mut zip = zip::ZipArchive::new(archived)?;
     assert_eq!(zip.len(), MEMBER_COUNT);
     assert!(sources.iter().all(|source| zip.index_for_name(&source.name).is_some() && !path.join(&source.name).exists()));
+    let mut raw = String::new();
+    io::Read::read_to_string(&mut zip.by_name(first)?, &mut raw)?;
+    assert!(raw.contains("fixture-legacy-nuxt-bare") && raw.contains("fixture-legacy-argv"));
     // 空分片保留目录项；旧的 gzip 查询名也能映射到 ZIP 成员。
     assert_eq!(tail(&dir, first)?, expected);
+    let readback = fs::read(&packs[0])?;
+    assert_eq!(readback, original);
     assert!(tail(&dir, &sources[1].name)?.is_empty());
     assert_eq!(tail(&dir, &format!("{first}.gz"))?, expected);
 
     // 模拟归档后崩溃留下普通文件、旧 gzip 或重复 ZIP；历史仍只出现一次。
-    private_fixture(&path.join(first), "明文副本\n")?;
+    let plain_row = history_record("明文副本");
+    private_fixture(&path.join(first), format!("{plain_row}\n"))?;
     let second = &sources[1].name;
     let gzip = format!("{second}.gz");
-    gzip_fixture(&path.join(&gzip), "旧归档副本\n")?;
+    let gzip_row = history_record("旧归档副本");
+    gzip_fixture(&path.join(&gzip), &format!("{gzip_row}\n"))?;
     fs::copy(&packs[0], path.join(SECOND_ZIP_NAME))?;
     let names = list(&dir)?;
     assert_eq!(names.len(), MEMBER_COUNT);
     assert!(names.contains(first) && names.contains(&gzip) && !names.contains(second));
     // 同一分片有多个副本时，明文与旧 gzip 均优先于 ZIP。
-    assert_eq!(tail(&dir, first)?, ["明文副本"]);
-    assert_eq!(tail(&dir, second)?, ["旧归档副本"]);
+    assert_eq!(tail(&dir, first)?, [plain_row]);
+    assert_eq!(tail(&dir, second)?, [gzip_row]);
     Ok(())
 }
 
@@ -162,6 +170,6 @@ fn zip_rejects_bad_index_and_crc_without_hiding_other_history() -> io::Result<()
     let written = fs::write(&good, &bytes);
     written.expect("应能写入 CRC 损坏的归档");
     assert_eq!(tail(&dir, &sources[0].name).expect_err("必须拒绝 CRC 损坏的成员").kind(), io::ErrorKind::InvalidData);
-    assert_eq!(tail(&dir, &sources[2].name)?, ["分片 3"]);
+    assert_eq!(tail(&dir, &sources[2].name)?, [history_record("分片 3")]);
     Ok(())
 }

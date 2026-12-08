@@ -2,8 +2,9 @@ import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import LogConfig from '@/components/settings/diagnostics/LogConfig.vue'
 import { mountSurface } from '../support/mount'
-import type { StorageSnapshot } from '@/desktop/bridge'
+import type { IpcFailure, StorageSnapshot } from '@/desktop/bridge'
 import type { LogStoragePolicy } from '@/shared/diagnostics/log-storage'
+import { failure, notice, t } from './fixtures'
 
 const savedPolicy: LogStoragePolicy = {
   // 从合法的不轮转策略开始，打开压缩后才触发字段间约束。
@@ -13,8 +14,14 @@ const savedPolicy: LogStoragePolicy = {
 
 type StorageBridge = NonNullable<Window['ssmt4Desktop']>['storage']
 
+// 日志目录不跟随自定义的数据和配置目录。
+const active = { data: '/mnt/custom/data', config: '/mnt/custom/config', logs: '/workspace/.SSMT4-Linux/logs' }
+const state: StorageSnapshot = {
+  active, next: active, overrides: { data: active.data, config: active.config }, pending: false, error: null,
+}
+
 async function mountSettings(storage?: StorageBridge) {
-  const pending = Promise.withResolvers<null>()
+  const pending = Promise.withResolvers<IpcFailure | null>()
   const storagePolicy = vi.fn().mockResolvedValue(savedPolicy)
   // 写者可以拒绝保存，也可以返回与发出的草稿不同的权威快照。
   const setStoragePolicy = vi.fn().mockReturnValueOnce(pending.promise)
@@ -25,15 +32,10 @@ async function mountSettings(storage?: StorageBridge) {
     ssmt4Desktop: storage ? { storage } : undefined,
     ssmt4Logging: storage ? { write } : undefined,
   } })
-  return { root, pending, setStoragePolicy, write }
+  return { root, pending, setStoragePolicy, storagePolicy, write }
 }
 
 test('压缩需要单文件上限；保存失败保留草稿，重试后显示写者快照', async () => {
-  // 日志目录不跟随自定义的数据和配置目录。
-  const active = { data: '/mnt/custom/data', config: '/mnt/custom/config', logs: '/workspace/.SSMT4-Linux/logs' }
-  const state: StorageSnapshot = {
-    active, next: active, overrides: { data: active.data, config: active.config }, pending: false, error: null,
-  }
   const storage = vi.fn<StorageBridge>().mockResolvedValue({ state })
   const { root, pending, setStoragePolicy, write } = await mountSettings(storage)
   const form = await vi.waitFor(() => {
@@ -97,6 +99,33 @@ test('压缩需要单文件上限；保存失败保留草稿，重试后显示�
   expect(write).toHaveBeenLastCalledWith(expect.objectContaining({
     level: 'INFO', module: 'ui', event: 'settings.logs.saved', message: '日志设置已保存。',
   }))
+})
+
+test.each([
+  { code: 'CONFIG_PUBLISHED_UNSYNCED', key: 'configSave.unsynced', sizeAfter: '23', reads: 2 },
+  { code: 'CONFIG_READ_ONLY', key: 'configSave.readOnly', sizeAfter: '16', reads: 1 },
+])('日志设置收到 $code 后区分已写入和保留草稿，不显示保存成功', async ({ code, key, sizeAfter, reads }) => {
+  const { root, pending, storagePolicy, setStoragePolicy } = await mountSettings(vi.fn<StorageBridge>().mockResolvedValue({ state }))
+  const save = await vi.waitFor(() => {
+    const control = root.querySelector<HTMLButtonElement>('#log-storage-save')
+    expect(control).not.toBeNull()
+    return control!
+  })
+  const size = root.querySelector<HTMLInputElement>('[name="maxFileMiB"]')!
+  size.value = '16'
+  size.dispatchEvent(new Event('input', { bubbles: true }))
+  await nextTick()
+  const problem = failure('native save failure')
+  // 让复读与本次草稿不同，才能区分「已发布」和仅保留未提交的编辑。
+  storagePolicy.mockResolvedValueOnce({ ...savedPolicy, maxFileMiB: 23 })
+  save.click()
+  pending.resolve({ ...problem, errorCode: code })
+  await notice(`${t(key)} [诊断 ${problem.operationId}]`)
+  expect(size.value).toBe(sizeAfter)
+  expect(document.querySelector('.el-message.app-feedback')?.textContent ?? '').not.toContain(t('settings.logs.saved'))
+  expect(setStoragePolicy).toHaveBeenCalledExactlyOnceWith({ ...savedPolicy, maxFileMiB: 16 })
+  // 只读拒绝没有发布可复核；复读会丢失用户原本可在恢复可写后重试的草稿。
+  expect(storagePolicy).toHaveBeenCalledTimes(reads)
 })
 
 test('浏览器预览不展示本机日志目录或桌面查看入口', async () => {

@@ -63,7 +63,7 @@ function validImport(value) {
   if (!value || !positiveId(value.jobId) || typeof value.associated !== 'boolean' || !choice(value.channel)) return false
   return [value.root, value.gameDir, value.prefix].every(absolutePath)
     && relativeEntry(value.entry) && (value.associated || value.entry !== '')
-    && ['ready', 'offline', 'changed', 'missingEntry'].includes(value.state)
+    && ['ready', 'offline', 'changed', 'missingEntry', 'accessDenied', 'unknown'].includes(value.state)
     && typeof value.prefixLauncher === 'boolean'
     && (value.windowsPath === null || (typeof value.windowsPath === 'string' && /^[a-z]:\\/i.test(value.windowsPath)))
 }
@@ -74,6 +74,7 @@ function validDirectoryUpdate(value) {
   if (!value || !updateToken(value.token) || !updatePhases.has(value.phase)) return false
   return choice(value.quality) && typeof value.version === 'string' && [value.downloadBytes, value.added, value.replaced].every(count)
     && (value.error == null || typeof value.error === 'string')
+    && (value.errorCode == null || (typeof value.errorCode === 'string' && /^[A-Z][A-Z0-9_]{0,63}$/.test(value.errorCode)))
 }
 
 export function validGameStatus({ gameId }, value) {

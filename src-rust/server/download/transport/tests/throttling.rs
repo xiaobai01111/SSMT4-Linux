@@ -102,6 +102,7 @@ fn download(
         retry: &RetryBudget::default(),
         chunks: None,
         expected_length: None,
+        source_range: None,
         observer: control.1,
         limiter: Some(source.1),
     };

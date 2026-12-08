@@ -2,7 +2,7 @@
 
 use super::deadline::Deadline;
 use std::{
-    io::Read,
+    io::{self, Read},
     net::{IpAddr, SocketAddr},
     process::{Child, Command, ExitStatus, Stdio},
     thread,
@@ -25,25 +25,19 @@ const MAX_OUTPUT: u64 = 8192;
 /// 只在 getent 运行中暂停，不占用额外后台线程。
 const POLL: Duration = Duration::from_millis(10);
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, thiserror::Error)]
 /// 区分系统缺少助手、NSS 未提供地址、以及助手自身异常。
 pub(in super::super) enum DnsFailure {
+    #[error("无法启动系统 DNS 查询助手 getent")]
     Unavailable,
+    #[error("系统 DNS 查询未返回地址")]
     NoAddress,
-    LookupFailed,
+    // ExitStatus 的显示区分退出码和终止信号，无需记录域名或助手的原始输出。
+    #[error("系统 DNS 查询助手 getent 异常退出（{0}）")]
+    HelperExit(ExitStatus),
+    #[error("系统 DNS 查询助手 getent 输出超过 {MAX_OUTPUT} 字节")]
+    OutputTooLarge,
 }
-
-impl std::fmt::Display for DnsFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(match self {
-            Self::Unavailable => "无法启动系统 DNS 查询助手 getent",
-            Self::NoAddress => "系统 DNS 查询未返回地址",
-            Self::LookupFailed => "系统 DNS 查询助手异常退出",
-        })
-    }
-}
-
-impl std::error::Error for DnsFailure {}
 
 #[derive(Debug)]
 pub(super) struct SystemResolver;
@@ -101,40 +95,43 @@ fn lookup(host: &str, timeout: NextTimeout) -> Result<String, Error> {
         .spawn()
         .map_err(|_| Error::Other(Box::new(DnsFailure::Unavailable)))?;
     // 注册回收后再开始等待，后续失败也不会留下未回收的进程。
-    let mut lookup = Lookup(child);
-    let status = lookup.wait(Deadline::new(timeout)?)?;
-    // getent 的未找到状态也可能反映 NSS 的短期故障。
-    match status.code() {
-        Some(0) => lookup.output(),
-        Some(2) => Err(Error::Other(Box::new(DnsFailure::NoAddress))),
-        _ => Err(Error::Other(Box::new(DnsFailure::LookupFailed))),
-    }
+    Lookup(child).output(Deadline::new(timeout)?)
 }
 
 /// 借助 Drop 覆盖正常结束、超时及调用时出错三条退出路径。
 struct Lookup(Child);
 
 impl Lookup {
-    fn wait(&mut self, deadline: Deadline) -> Result<ExitStatus, Error> {
+    fn output(&mut self, deadline: Deadline) -> Result<String, Error> {
+        let mut pipe = self.0.stdout.take().expect("getent stdout 已设为管道");
+        rustix::fs::fcntl_setfl(&pipe, rustix::fs::OFlags::NONBLOCK).map_err(io::Error::from)?;
+        let mut bytes = Vec::new();
         loop {
-            if let Some(status) = self.0.try_wait()? {
-                return Ok(status);
+            // 先取退出状态再排空输出，既不会漏读最后一批，也不会因管道填满而等到超时。
+            let status = self.0.try_wait()?;
+            let remaining = MAX_OUTPUT + 1 - bytes.len() as u64;
+            match pipe.by_ref().take(remaining).read_to_end(&mut bytes) {
+                Err(e) if e.kind() != io::ErrorKind::WouldBlock => return Err(e.into()),
+                _ => (),
+            }
+            if bytes.len() as u64 > MAX_OUTPUT {
+                return Err(Error::Other(Box::new(DnsFailure::OutputTooLarge)));
+            }
+            if let Some(status) = status {
+                return lookup_result(status, bytes);
             }
             // 每轮按剩余时间缩短轮询间隔，短超时不会多支付一个轮询周期。
             thread::sleep(deadline.remaining()?.min(POLL));
         }
     }
+}
 
-    fn output(&mut self) -> Result<String, Error> {
-        // 仅在已确认 getent 退出后读管道。异常的大输出至多填满管道，然后触发超时。
-        let mut output = String::new();
-        let mut pipe = self.0.stdout.take().ok_or(Error::HostNotFound)?.take(MAX_OUTPUT + 1);
-        // 多读一个字节以区分正好达上限和输出超限。
-        pipe.read_to_string(&mut output)?;
-        if output.len() as u64 > MAX_OUTPUT {
-            return Err(Error::Other(Box::new(DnsFailure::LookupFailed)));
-        }
-        Ok(output)
+fn lookup_result(status: ExitStatus, bytes: Vec<u8>) -> Result<String, Error> {
+    // getent 用退出码 2 表示未找到地址，其他异常保留原始退出状态。
+    match status.code() {
+        Some(0) => String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.utf8_error()).into()),
+        Some(2) => Err(Error::Other(Box::new(DnsFailure::NoAddress))),
+        _ => Err(Error::Other(Box::new(DnsFailure::HelperExit(status)))),
     }
 }
 
@@ -147,3 +144,7 @@ impl Drop for Lookup {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "resolver_tests.rs"]
+mod tests;

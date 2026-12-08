@@ -1,4 +1,5 @@
 import { validLogStoragePolicy } from '../../../src/shared/diagnostics/log-storage.ts'
+import { volumeReason } from '../../../src/shared/metadata-status.ts'
 import { authorizedFrame } from '../../shared/ipc.mjs'
 import { rateLimit } from '../../shared/diagnostic-input.mjs'
 import { operation } from '../../shared/operation.mjs'
@@ -47,7 +48,13 @@ export function bindLogStoragePolicy(contents, page, writer) {
         return trace.success({ ok: true, value }, true)
       } catch (cause) {
         if (!isAuthorized(event)) return { ok: false }
-        return trace.failure(cause, { message: reading ? '无法读取日志存储设置。' : '无法保存日志存储设置。' })
+        const published = !reading && cause?.code === 'CONFIG_PUBLISHED_UNSYNCED'
+        const readOnly = !reading && cause?.code === 'CONFIG_READ_ONLY'
+        const errorCode = published || readOnly || volumeReason(cause?.code) ? cause.code : undefined
+        const message = published ? '日志存储设置已写入，但未能同步配置目录。'
+          : readOnly ? '配置目录以只读方式挂载，未保存日志存储设置。'
+          : reading ? '无法读取日志存储设置。' : '无法保存日志存储设置。'
+        return trace.failure(cause, { errorCode, message })
       } finally {
         pending = false
       }

@@ -8,7 +8,7 @@ use crate::{
         download::{DownloadManager, object_identity},
         game_install::{
             external_update::{self, Delta, Media},
-            layout,
+            imports, layout,
             manifest::{self, Install, Plan},
         },
         task_cache,
@@ -172,7 +172,7 @@ impl Work {
         // 不运行安装向导，也不把某个新版程序自动改为已绑定游戏的启动入口。
         if plan.prefix_launcher.is_some()
             || plan.required_launcher.is_some()
-            || !matches!(plan.install, Install::Files {} | Install::Blocks { .. })
+            || !matches!(plan.install, Install::Files {} | Install::Blocks { .. } | Install::PatcherPak { .. })
         {
             return Err(unsupported());
         }
@@ -230,5 +230,10 @@ fn retire(root: &Path, db: &Connection, manager: &DownloadManager) -> io::Result
 fn diagnostic(work: &Work, error: &io::Error) -> String {
     let text = error.to_string();
     business::phase("game_directory_update", (work.binding.job_id, Some(&work.game)), ("error", "interrupted", Some(&text)));
+    if let Some(issue) = crate::UiIssue::from_io(error)
+        && imports::update_issue(issue.code).is_some()
+    {
+        return issue.code.into();
+    }
     text[..text.floor_char_boundary(2048)].to_owned()
 }

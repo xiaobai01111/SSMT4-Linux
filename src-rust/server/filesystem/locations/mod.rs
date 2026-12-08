@@ -3,16 +3,25 @@
 //! 索引与会话锁不会随主数据复制，否则两个进程可能各自持有一把有效的锁。
 
 mod archive;
+mod binding;
 mod control;
 mod copy;
+mod development;
 mod directory;
+mod layout;
 mod recovery;
+mod stage;
+mod target;
 mod transfer;
 
 use super::{Root, user_dir};
 use crate::UiIssue;
+use crate::server::StartupResources;
 use control::Control;
 pub(crate) use copy::backup_sqlite_snapshot;
+use development::check_layouts as check_development_layouts;
+#[cfg(ssmt4_database_dev)]
+pub(crate) use development::with_development_database;
 pub(crate) use directory::existing as open_control;
 pub(crate) use recovery::{capture_active, check_recovery, restore_active, witness_active};
 use serde::{Deserialize, Serialize};
@@ -72,13 +81,17 @@ impl Choices {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+type PlannedParent = (PathBuf, u64, u64);
+
+#[derive(Clone, Deserialize, Serialize)]
 /// 在复制任何数据前持久化请求，以便启动期间中断后继续。
 struct Plan {
     id: String,
     next: Choices,
     // 只比较挂载路径不能识别换盘；发布父目录还必须匹配设备号与 inode。
-    parents: Vec<(PathBuf, u64, u64)>,
+    parents: Vec<PlannedParent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    targets: Option<Vec<target::PlannedTarget>>,
 }
 
 #[derive(Default, Deserialize, Serialize)]
@@ -91,6 +104,8 @@ struct State {
     error_code: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     error_params: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    roots: Option<binding::Roots>,
 }
 
 impl State {
@@ -102,13 +117,18 @@ impl State {
             "overrides": {"data":next.data,"config":next.config},
             "pending": self.pending.is_some(), "error": self.error
         });
+        self.add_error_details(&mut snapshot);
+        snapshot
+    }
+
+    // 仅结构化失败才带稳定错误码；普通 I/O 失败继续只显示已有诊断。
+    fn add_error_details(&self, snapshot: &mut serde_json::Value) {
         if let Some(code) = &self.error_code {
             snapshot["errorCode"] = code.as_str().into();
             if !self.error_params.is_empty() {
                 snapshot["errorParams"] = serde_json::json!(self.error_params);
             }
         }
-        snapshot
     }
 
     fn clear_error(&mut self) {
@@ -134,24 +154,29 @@ impl State {
         *next.field(key)? = value.map(selected_directory).transpose()?;
         let paths = next.resolve(home);
         let active = self.active.resolve(home);
-        transfer::validate(home, &active, &paths)?;
+        layout::validate(home, &active, &paths)?;
         check_development_layouts(&[&active, &paths])?;
-        transfer::check_targets(&active, &paths, self.pending.as_ref().map(|p| p.id.as_str()))?;
         // 变更顺序独立于点击次序。回到同一布局时只更新继承关系，无需复制。
         let before = if active == paths {
             self.pending = None;
             Some(std::mem::replace(&mut self.active, next))
         } else {
-            // 每次独立计划有自己的发布标记，崩溃恢复不会接管其他计划的副本。
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
-            // 编辑待办仍沿用标记，便于识别上次发布但尚未提交的目标。
-            let id =
-                self.pending.as_ref().map(|plan| plan.id.clone()).unwrap_or_else(|| format!("{}-{}", std::process::id(), stamp.as_nanos()));
-            self.pending = Some(Plan { id, parents: transfer::parents(&active, &paths)?, next });
+            self.pending = Some(self.plan_transfer(home, (key, next), (&active, &paths))?);
             None
         };
         self.clear_error();
         Ok(before)
+    }
+
+    fn plan_transfer(&self, home: &Path, (key, next): (&str, Choices), (active, paths): (&Paths, &Paths)) -> io::Result<Plan> {
+        // 每次独立计划有自己的发布标记；编辑待办仍沿用标记以识别已发布的目标。
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?;
+        let id =
+            self.pending.as_ref().map(|plan| plan.id.clone()).unwrap_or_else(|| format!("{}-{}", std::process::id(), stamp.as_nanos()));
+        let previous = self.pending.as_ref().map(|plan| (plan.next.resolve(home), plan));
+        let selected = if key == "data" { &paths.data } else { &paths.config };
+        let (parents, targets) = target::plan_targets((active, paths), selected, previous)?;
+        Ok(Plan { id, parents, targets: Some(targets), next })
     }
 }
 
@@ -173,10 +198,49 @@ pub(super) fn active(home: &Path) -> io::Result<Paths> {
 }
 
 fn raw_active(home: &Path) -> io::Result<Paths> {
-    let snapshot = control::stored_state(home)?;
+    let snapshot = control::stored_state(home).map_err(|error| binding::evidence_error("layout", &defaults(home).data, error))?;
     let paths = snapshot.active.resolve(home);
-    transfer::validate_layout(home, &paths)?;
+    layout::validate_layout(home, &paths)?;
     Ok(paths)
+}
+
+pub(super) fn authorized_data(paths: &Paths) -> io::Result<File> {
+    binding::lookup(paths, "data", |roots, _| roots.data.open_verified(&paths.data, "data"))
+}
+
+pub(super) fn authorized_config(paths: &Paths, data: Option<&File>) -> io::Result<File> {
+    binding::lookup(paths, "config", |roots, inherits| roots.config(paths, data, inherits))
+}
+
+fn observe_roots<T>(role: &str, verify: impl FnOnce(&binding::Roots, &Paths, bool) -> io::Result<T>) -> io::Result<Option<T>> {
+    let home = user_dir::storage_base()?;
+    let default = defaults(&home);
+    let path = if role == "config" { &default.config } else { &default.data };
+    let evidence = |error| binding::evidence_error(role, path, error);
+    let directory = control::existing_optional(&home).map_err(evidence)?;
+    let state = control::stored_state(&home).map_err(evidence)?;
+    let paths = state.active.resolve(&home);
+    layout::validate_layout(&home, &paths)?;
+    check_development_layouts(&[&paths])?;
+    let legacy;
+    let roots = match &state.roots {
+        Some(roots) => roots,
+        None if binding::first_use(&home, &state, directory.as_ref()).map_err(evidence)? => return Ok(None),
+        None => {
+            legacy = binding::legacy(&home, &state, directory.as_ref())?;
+            legacy.as_ref().ok_or_else(|| binding::unverified(role, path, "固定索引没有可信的活动布局"))?
+        }
+    };
+    verify(roots, &paths, state.active.config.is_none()).map(Some)
+}
+
+/// 只有已授权的根或未经使用的默认布局允许读取业务数据。
+pub(crate) fn check_observed_roots() -> io::Result<()> {
+    observe_roots("layout", binding::Roots::open_verified).map(drop)
+}
+
+pub(crate) fn read_config_root() -> io::Result<Option<File>> {
+    observe_roots("config", |roots, paths, inherits| roots.config(paths, None, inherits))
 }
 
 /// 失败的迁移可以继续使用旧布局打开界面，自动清理应等原启动交接完成。
@@ -202,80 +266,19 @@ pub fn storage_session(activate: bool) -> io::Result<File> {
     Control::current()?.session(activate)
 }
 
+/// Native writers may establish first-use authority before taking a shared lease.
+pub fn writer_session() -> io::Result<File> {
+    Control::current()?.writer_session()
+}
+
+#[cfg(test)]
+pub(super) fn initialize_for_test(base: &Path) -> io::Result<()> {
+    Control::at(base.to_owned())?.writer_session().map(drop)
+}
+
 /// 保持索引及独占会话租约；此区内的快照读取不会重复取锁。
 pub(crate) fn exclusive<T>(f: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
     Control::current()?.exclusive(f)
-}
-
-#[cfg(ssmt4_database_dev)]
-pub(crate) fn with_development_database<T>(reset: bool, work: impl FnOnce(super::UserDirs) -> io::Result<T>) -> io::Result<T> {
-    let home = user_dir::user_home()?;
-    let worktree = user_dir::storage_base()?;
-    check_layout_overlap(&defaults(&worktree), &defaults(&home))?;
-
-    let run = || {
-        // 不创建生产索引；已有索引的活动布局在操作期间不能切换。
-        let _production_index = match directory::existing(&user_dir::open_existing(&home)?) {
-            Ok(index) => {
-                index.try_lock_shared().map_err(io::Error::from)?;
-                Some(index)
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error),
-        };
-        work(super::UserDirs::current()?)
-    };
-    if reset {
-        exclusive(run)
-    } else {
-        let _lease = storage_session(false)?;
-        run()
-    }
-}
-
-// 生产原始布局不得通过开发入口解析，否则比较会递归并失去模式隔离。
-fn check_development_layouts(layouts: &[&Paths]) -> io::Result<()> {
-    if super::super::development::storage_resources()?.is_none() {
-        return Ok(());
-    }
-    let home = user_dir::user_home()?;
-    let default = defaults(&home);
-    for layout in layouts {
-        check_layout_overlap(layout, &default)?;
-    }
-    let active = raw_active(&home)?;
-    if active != default {
-        for layout in layouts {
-            check_layout_overlap(layout, &active)?;
-        }
-    }
-    Ok(())
-}
-
-fn check_layout_overlap(development: &Paths, production: &Paths) -> io::Result<()> {
-    use std::{fs, os::unix::fs::MetadataExt};
-
-    fn identity(path: &Path) -> io::Result<Option<(u64, u64)>> {
-        match fs::metadata(path) {
-            Ok(info) => Ok(Some((info.dev(), info.ino()))),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
-    }
-
-    // 路径前缀挡住嵌套，目录身份补足不同路径绑定到同一目录的情况。
-    for dev in [&development.data, &development.config] {
-        let dev_identity = identity(dev)?;
-        for prod in [&production.data, &production.config] {
-            if dev.starts_with(prod) || prod.starts_with(dev) || (dev_identity.is_some() && dev_identity == identity(prod)?) {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("开发存储 {} 与生产存储 {} 重叠；请为开发工作树选择独立目录", dev.display(), prod.display(),),
-                ));
-            }
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn startup_gate() -> io::Result<File> {
@@ -294,19 +297,21 @@ pub(crate) fn observe<T>(read: impl FnOnce(bool) -> io::Result<T>) -> io::Result
     Control::current()?.observe(read)
 }
 
-/// 桌面宿主持有会话租约时，须在启动 Chromium 前确定并创建档案目录。
-pub fn desktop_profile() -> io::Result<PathBuf> {
-    let dirs = super::UserDirs::current()?;
-    user_dir::open_child(&dirs.open_data_dir()?, Path::new("electron"))?;
-    Ok(dirs.data_dir().join("electron"))
+/// 没读到的资源树不冒充已就绪或缺失；明确忙碌时窗口仍可使用独立的业务数据库。
+pub(in crate::server) fn storage_bootstrap(resources: StartupResources, out: impl io::Write) -> io::Result<()> {
+    let control = Control::current()?;
+    write_snapshot((&control.home, &control.state()?), resources, out)
 }
 
-/// 资源引导已固定活动布局并打开数据目录。首次缺失才提示渲染器读资源状态。
-pub fn storage_bootstrap(resource_missing: bool, out: impl io::Write) -> io::Result<()> {
-    let control = Control::current()?;
-    let mut snapshot = control.state()?.snapshot(&control.home);
-    if resource_missing {
-        snapshot["resourceMissing"] = true.into();
+fn write_snapshot((home, state): (&Path, &State), resources: StartupResources, out: impl io::Write) -> io::Result<()> {
+    let mut snapshot = state.snapshot(home);
+    let flag = match resources {
+        StartupResources::Ready => None,
+        StartupResources::Missing => Some("resourceMissing"),
+        StartupResources::Busy => Some("resourceBusy"),
+    };
+    if let Some(flag) = flag {
+        snapshot[flag] = true.into();
     }
     Ok(serde_json::to_writer(out, &snapshot)?)
 }
@@ -315,27 +320,41 @@ pub fn storage_bootstrap(resource_missing: bool, out: impl io::Write) -> io::Res
 pub fn ui_storage(args: &[OsString], out: impl io::Write) -> io::Result<()> {
     let control = Control::current()?;
     let mut state = control.state()?;
+    apply_storage_command(&control, &mut state, args)?;
+    write_snapshot((&control.home, &state), StartupResources::Ready, out)
+}
+
+fn apply_storage_command(control: &Control, state: &mut State, args: &[OsString]) -> io::Result<()> {
     match args {
         [] => {}
         [action] if action == "cancel" => {
             // 取消只撤销待办，当前已发布的位置以及原件都保留。
-            state.pending = None;
-            state.clear_error();
-            control.save(&state)?;
+            if state.pending.take().is_some() || state.error.is_some() {
+                state.clear_error();
+                control.save(state)?;
+            }
         }
         [action, key, rest @ ..] if action == "set" && rest.len() <= 1 => {
             let field = key.to_str().ok_or_else(|| io::Error::other("存储字段无效"))?;
-            let before = state.schedule(&control.home, (field, rest.first().map(Path::new)))?;
-            if let Some(before) = before
-                && !state.active.same_overrides(&before)
-            {
-                control.save_active(&before, &state)?;
-            } else {
-                control.save(&state)?;
-            }
+            schedule_storage(control, state, (field, rest.first().map(Path::new)))?;
         }
         _ => return Err(io::Error::other("存储位置命令无效")),
     }
-    serde_json::to_writer(out, &state.snapshot(&control.home))?;
     Ok(())
+}
+
+fn schedule_storage(control: &Control, state: &mut State, edit: (&str, Option<&Path>)) -> io::Result<()> {
+    if !matches!(edit.0, "data" | "config") {
+        return Err(io::Error::other("存储字段无效"));
+    }
+    control.initialize_for_schedule(state)?;
+    let before = state.schedule(&control.home, edit)?;
+    let Some(before) = before.filter(|before| !state.active.same_overrides(before)) else {
+        return control.save(state);
+    };
+    // 物理位置没变也可能改变继承规则，只有重新打开原布局后才发布恢复点。
+    let paths = before.resolve(&control.home);
+    let roots = state.roots.as_ref().ok_or_else(|| binding::unverified("layout", &paths.data, "活动布局尚未核验"))?;
+    roots.open_verified(&paths, before.config.is_none())?;
+    control.save_active((&before, roots), state)
 }

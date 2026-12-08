@@ -96,46 +96,72 @@ test('系统设置、资源和窗口动作按各自的 IPC 方式交付', async 
   assert.deepEqual(sent, [['ssmt4:quit']])
 })
 
-test('仅普通开发窗口暴露独立的引导读写桥', async () => {
+test('开发引导要求有可用的业务库，与 Chromium 是否隔离无关', async () => {
   const entry = new URL('../../preload.cjs', import.meta.url)
   const { ssmt4Desktop: normal } = load()
-  const { ssmt4Desktop: recovery } = preload.loadPreload(entry, ['--ssmt4-desktop-dev', '--ssmt4-metadata-recovery'])
-  for (const desktop of [normal, recovery]) {
+  const { ssmt4Desktop: unavailable } = preload.loadPreload(entry, ['--ssmt4-desktop-dev', '--ssmt4-database-unavailable'])
+  for (const desktop of [normal, unavailable]) {
     assert.equal(desktop.onboarding, undefined)
     assert.equal(desktop.completeOnboarding, undefined)
   }
   // 完成是无参数写入，调用方传入路径时不能当作合法请求。
-  const { ssmt4Desktop } = preload.loadPreload(entry, ['--ssmt4-desktop-dev'])
+  const { ssmt4Desktop } = preload.loadPreload(entry, ['--ssmt4-desktop-dev', '--ssmt4-metadata-recovery'])
   assert.deepEqual(await ssmt4Desktop.onboarding(), { channel: 'ssmt4:onboarding', args: [] })
   assert.equal(await ssmt4Desktop.completeOnboarding('/arbitrary/database'), null)
   assert.deepEqual(await ssmt4Desktop.completeOnboarding(), { channel: 'ssmt4:onboarding-complete', args: [] })
 })
 
-test('恢复窗口只获得恢复与退出桥，正常窗口区分浏览器检查和封存', async () => {
-  // 仓库有常规和受限两条预加载入口，先断言受限入口的完整公开面。
+test('隔离窗口保留正常桥，但不能上报原 Chromium 档案', async () => {
+  // Chromium 权限独立于普通业务与诊断。
   const entry = new URL('../../preload.cjs', import.meta.url)
-  const restricted = preload.loadPreload(entry, ['--ssmt4-metadata-recovery'])
-  assert.deepEqual(Object.keys(restricted.ssmt4Desktop).sort(), ['metadata', 'quit', 'recovery'])
+  const restricted = preload.loadPreload(entry, ['--ssmt4-metadata-recovery', '--ssmt4-startup-issue'])
   assert.equal(restricted.ssmt4Desktop.recovery, true)
-  for (const bridge of ['ssmt4BrowserStorage', 'ssmt4Logging', 'ssmt4Preferences', 'ssmt4Diagnostics']) {
-    assert.equal(restricted[bridge], undefined)
-  }
+  assert.equal(restricted.ssmt4Desktop.startupIssue, true)
+  assert.equal(restricted.ssmt4BrowserStorage, undefined)
+  const gameProfile = await restricted.ssmt4Desktop.gameProfiles.read('demo')
+  assert.deepEqual(gameProfile, { channel: 'ssmt4:game-profile', args: ['read', 'demo'] })
+  for (const bridge of ['ssmt4Logging', 'ssmt4Preferences', 'ssmt4Diagnostics']) assert.ok(restricted[bridge])
   const { metadata } = restricted.ssmt4Desktop
   // 历史分页保持文本游标，恢复动作不得透传额外路径或原生指令。
   const selected = { reportId: 'report', items: [{ id: 'project', action: 'accept' }] }
   const reportId = 'a'.repeat(64)
+  const rebuild = { reportId, items: [] }
+  const profile = { reportId, items: ['b'.repeat(64)] }
+  const checkId = '26b7833c-b564-4ce4-9512-4e13756564c0'
   for (const [request, args] of [
     [metadata.status(), ['status']],
     [metadata.check(), ['check']],
+    [metadata.check(checkId), ['check', checkId]],
+    [metadata.check(checkId, 'extra'), ['check', checkId, 'extra']],
+    [metadata.safeRepair(), ['safe-repair']],
+    [metadata.safeRepair('extra'), ['safe-repair', 'extra']],
     [metadata.plan(selected), ['plan', selected]],
-    [metadata.rebuild(reportId), ['rebuild', reportId]],
+    [metadata.rebuild(rebuild), ['rebuild', rebuild]],
+    [metadata.rebuildBrowserProfile(profile), ['rebuild-browser-profile', profile]],
+    // 附带来源不是合法请求；不允许预加载丢掉它后将写入误当合法。
+    [metadata.rebuildBrowserProfile(profile, 'file://'), ['rebuild-browser-profile', profile, 'file://']],
     [metadata.cancel(), ['cancel']],
     [metadata.history(), ['history']],
     [metadata.history('9007199254740993'), ['history', '9007199254740993']],
     [metadata.restart(), ['restart']],
   ]) assert.deepEqual(await request, { channel: 'ssmt4:metadata', args })
+  assert.deepEqual(await metadata.cancelCheck(checkId), { channel: 'ssmt4:metadata:cancel-check', args: [checkId] })
+  assert.deepEqual(await metadata.cancelCheck(checkId, 'extra'), { channel: 'ssmt4:metadata:cancel-check', args: [checkId, 'extra'] })
 
-  const { ssmt4BrowserStorage: browser, renderer } = preload.loadPreload(entry)
+  const { ssmt4BrowserStorage: browser, ssmt4Desktop: desktop, renderer } = preload.loadPreload(entry, ['--ssmt4-observe-browser'])
+  // 档案重建确认与原档案观测独立，普通窗口仍应使用相同的确认协议。
+  assert.deepEqual(await desktop.metadata.rebuildBrowserProfile(profile), {
+    channel: 'ssmt4:metadata', args: ['rebuild-browser-profile', profile],
+  })
+  // 两类窗口都只传预览标识；渲染器不能指定报告正文或输出目录。
+  for (const bridge of [metadata, desktop.metadata]) {
+    const channel = 'ssmt4:metadata:diagnostic-report'
+    const id = '26b7833c-b564-4ce4-9512-4e13756564c0'
+    assert.deepEqual(await bridge.previewDiagnosticReport(), { channel, args: ['preview'] })
+    assert.deepEqual(await bridge.saveDiagnosticReport(id), { channel, args: ['save', id] })
+    assert.equal(await bridge.previewDiagnosticReport('私有内容'), null)
+    assert.equal(await bridge.saveDiagnosticReport(id, '/不接受此路径'), null)
+  }
   // 取消订阅应移除包装后的原监听，回调不读取 Electron 事件对象。
   const phases = []
   const unsubscribe = browser.onClose(phase => phases.push(phase))

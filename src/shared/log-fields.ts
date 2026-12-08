@@ -27,6 +27,15 @@ export function boundLogFields<T extends object>(entry: T): T {
   return result
 }
 
+// 诊断只需要地址的来源与路径，查询、片段、用户信息和内嵌资源正文不参与定位。
+export function publicLogSource(source?: string | null) {
+  const value = source?.trim()
+  if (!value || /^data:/i.test(value)) return undefined
+  const end = value.search(/[?#]/)
+  const path = end < 0 ? value : value.slice(0, end)
+  return path.replace(/^((?:[a-z][a-z\d+.-]*:)?\/\/)[^/]*@/i, '$1') || undefined
+}
+
 // 仅供宿主不可达时输出已知安全的固定提示，不打印原始异常。
 export function localLogLine(level: 'WARNING' | 'ERROR', target: string, message: string) {
   const timestamp = new Date().toISOString().replace('T', ' ').slice(0, 23)

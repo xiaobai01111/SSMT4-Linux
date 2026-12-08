@@ -4,7 +4,7 @@ import 'daisyui/components/button.css'
 import 'daisyui/components/select.css'
 import 'daisyui/components/toggle.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import { handledFailure } from '@/diagnostics/operations'
+import { configPublicationNotice, configReadOnlyNotice, handledFailure, storageVolumeNotice } from '@/diagnostics/operations'
 import { usePreferencesStore, type Theme } from '@/stores/preferences'
 import type { LogStoragePolicy } from '@/shared/diagnostics/log-storage'
 
@@ -16,6 +16,7 @@ const logEnabled = defineModel<boolean | undefined>('logEnabled', { required: tr
 const busy = defineModel<boolean>('busy', { required: true })
 const policy = shallowRef<LogStoragePolicy>()
 const logError = ref('')
+const logUnconfirmed = ref(false)
 const themes = ['dark', 'light', 'system'] as const
 const theme = computed({
   get: () => preferences.values.theme,
@@ -25,7 +26,7 @@ const theme = computed({
 async function exchangeLog(enabled?: boolean) {
   if (!diagnostics || busy.value || (enabled !== undefined && !policy.value)) return
   busy.value = true
-  logError.value = ''
+  if (!logUnconfirmed.value) logError.value = ''
   try {
     // 仅改写盘开关，保留宿主读取到的轮换、压缩及留存策略。
     const reply = enabled === undefined || !policy.value ? await diagnostics.storagePolicy()
@@ -33,9 +34,21 @@ async function exchangeLog(enabled?: boolean) {
     if (!reply || 'error' in reply) throw reply
     policy.value = reply
     logEnabled.value = reply.enabled
+    logError.value = ''
+    logUnconfirmed.value = false
   } catch (cause) {
-    const notice = enabled === undefined ? 'settings.logs.readFailed' : 'onboarding.experience.logsSaveFailed'
-    logError.value = handledFailure(enabled === undefined ? 'logs_storage_read' : 'logs_storage_save', cause, notice)
+    const published = enabled !== undefined && configPublicationNotice(cause)
+    if (published) {
+      const actual = await diagnostics.storagePolicy().catch(() => null)
+      policy.value = actual && !('error' in actual) ? actual : undefined
+      logEnabled.value = policy.value?.enabled
+      logUnconfirmed.value = !policy.value
+    }
+    const refused = enabled !== undefined && configReadOnlyNotice(cause)
+    const notice = published || refused || storageVolumeNotice(cause)
+      || (enabled === undefined ? 'settings.logs.readFailed' : 'onboarding.experience.logsSaveFailed')
+    if (published || !logUnconfirmed.value)
+      logError.value = handledFailure(enabled === undefined ? 'logs_storage_read' : 'logs_storage_save', cause, notice)
   } finally {
     busy.value = false
   }
@@ -44,7 +57,7 @@ async function exchangeLog(enabled?: boolean) {
 async function toggleLogs(event: Event) {
   const input = event.target as HTMLInputElement
   await exchangeLog(input.checked)
-  // 用户操作先改变了原生复选框；宿主失败时显示原来的保存值。
+  // 复选框先响应点击，再显示宿主回执所能确认的值。
   input.checked = logEnabled.value === true
 }
 onMounted(() => void exchangeLog())
@@ -91,7 +104,7 @@ onMounted(() => void exchangeLog())
           <p id="setup-logs-help">{{ t('onboarding.experience.logHelp') }}</p>
         </div>
         <input id="setup-logs" type="checkbox" aria-describedby="setup-logs-help" class="toggle toggle-primary"
-          :checked="logEnabled === true" :disabled="!policy || busy" @change="toggleLogs" />
+          :checked="logEnabled === true" :indeterminate="logUnconfirmed" :disabled="!policy || busy" @change="toggleLogs" />
       </div>
     </div>
     <aside class="alert document-note" aria-labelledby="setup-privacy-note">
@@ -105,7 +118,8 @@ onMounted(() => void exchangeLog())
     <p v-else-if="busy" class="setup-message" role="status">{{ t('onboarding.experience.savingLogs') }}</p>
     <div v-if="logError" class="setup-message" role="status">
       <p>{{ t(logError) }}</p>
-      <button type="button" class="btn btn-sm" @click="exchangeLog()">{{ t('settings.retry') }}</button>
+      <p v-if="logUnconfirmed">{{ t('configSave.unconfirmed') }}</p>
+      <button type="button" class="btn btn-sm" :disabled="busy" @click="exchangeLog()">{{ t('configSave.readCurrent') }}</button>
     </div>
   </div>
 </template>

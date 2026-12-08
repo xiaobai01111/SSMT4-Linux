@@ -3,11 +3,11 @@
 //! 维护命令不应用待迁移的存储位置，只使用已经发布的活动配置目录。
 //! 只读操作不调用建库路径；修改操作仍使用应用本身的迁移器。
 
-use super::{Database, DatabaseError, DatabaseResult, connection, migration};
+use super::{Database, DatabaseError, DatabaseResult, migration};
 use crate::server::{
     config::{DATABASE_FILE, database_file_exists},
     development,
-    filesystem::{UserDirs, locations, open_existing},
+    filesystem::{UserDirs, locations},
 };
 #[cfg(ssmt4_database_dev)]
 mod onboarding;
@@ -15,7 +15,7 @@ mod onboarding;
 mod reset;
 #[cfg(ssmt4_database_dev)]
 pub use onboarding::ui_onboarding;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::{
     ffi::OsString,
     fs::File,
@@ -82,44 +82,51 @@ pub fn database_command(args: impl Iterator<Item = OsString>, out: impl Write) -
     let (action, develop) = command;
     // 生产命令必须覆盖可能来自开发桌面的继承环境。
     development::select_desktop_resources(develop)?;
+    if matches!(action, Action::Status | Action::Verify) {
+        return read_command(UserDirs::current()?, command, out);
+    }
     #[cfg(ssmt4_database_dev)]
     if develop {
-        // 重置替换活动 inode，必须独占桌面和助手共享的布局。
-        let reset = matches!(action, Action::Reset);
-        return locations::with_development_database(reset, |dirs| run(dirs, command, out)).map_err(|error| {
-            if error.kind() == io::ErrorKind::WouldBlock {
-                io::Error::new(error.kind(), format!("请关闭使用存储目录的桌面或助手后重试：{error}"))
-            } else {
-                error
-            }
-        });
+        return write_development(command, out);
     }
     // 不激活待处理的布局迁移；维护命令只操作本次固定的活动目录。
-    let _lease = locations::storage_session(false)?;
-    run(UserDirs::current()?, (action, develop), out)
+    let _lease = locations::writer_session()?;
+    run(UserDirs::current()?, command, out)
+}
+
+#[cfg(ssmt4_database_dev)]
+fn write_development(command: (Action, bool), out: impl Write) -> io::Result<()> {
+    // 重置替换活动 inode，必须独占桌面和助手共享的布局。
+    let reset = matches!(command.0, Action::Reset);
+    let _writer = if reset { None } else { Some(locations::writer_session()?) };
+    locations::with_development_database(reset, |dirs| run(dirs, command, out)).map_err(development_lease_error)
+}
+
+#[cfg(ssmt4_database_dev)]
+fn development_lease_error(error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::WouldBlock {
+        io::Error::new(error.kind(), format!("请关闭使用存储目录的桌面或助手后重试：{error}"))
+    } else {
+        error
+    }
 }
 
 fn run(dirs: UserDirs, (action, develop): (Action, bool), mut out: impl Write) -> io::Result<()> {
     let config = dirs.config_dir();
-    let path = config.join(DATABASE_FILE);
-    // 只有显式的修改动作可补建默认配置目录。
-    let writer = !matches!(action, Action::Status | Action::Verify);
-    let directory = config_directory(&dirs, &config, writer)?;
-    // 缺少配置根与缺少主库都可以报告状态，但已存在的日志仍须核对。
-    let found = directory.as_ref().map(|dir| database_file_exists(dir, develop)).transpose()?.unwrap_or(false);
-    let (mode, migrate) = names(develop);
-    // 即使数据库不存在，状态也能说明将使用哪个布局和迁移清单。
-    writeln!(out, "mode: {mode}\ndatabase: {}", path.display())?;
+    print_location(&mut out, &config, names(develop).0)?;
+    let directory = dirs.open_config_root()?;
     match action {
-        Action::Status => status(&path, found, out),
-        Action::Verify => verify(&path, (found, migrate), out),
+        Action::Status | Action::Verify => unreachable!("只读工具不会取得写入租约"),
         Action::Migrate => {
             // 输出成功前显式关闭连接，让 SQLite 写入和关闭错误传给调用者。
-            Database::open_at(&path).and_then(Database::shutdown).map_err(io::Error::other)?;
+            Database::open_user_at(&directory, true).and_then(Database::shutdown).map_err(io::Error::other)?;
             writeln!(out, "migrate: ok")
         }
         #[cfg(ssmt4_database_dev)]
-        Action::Reset => reset::publish((&path, directory.as_ref().expect("已打开写入目录")), found, out),
+        Action::Reset => {
+            let found = database_file_exists(&directory, true)?;
+            reset::publish((&config, &directory), found, out)
+        }
     }
 }
 
@@ -128,39 +135,50 @@ fn names(develop: bool) -> (&'static str, &'static str) {
     if develop { ("development", "dev-migrate") } else { ("production", "migrate") }
 }
 
-fn status(path: &Path, found: bool, out: impl Write) -> io::Result<()> {
-    // 缺少主库不是状态错误；仍能报告目标版本及待执行脚本。
-    if found {
-        inspect(path, |db| migration::status(Some(db), out)).map_err(io::Error::other)
-    } else {
-        migration::status(None, out).map_err(io::Error::other)
+fn read_command(dirs: UserDirs, (action, develop): (Action, bool), mut out: impl Write) -> io::Result<()> {
+    let (mode, migrate) = names(develop);
+    print_location(&mut out, &dirs.config_dir(), mode)?;
+    // 只读取固定位置的身份凭据和已核验的配置目录；全新布局不会为诊断创建任何目录。
+    let directory = locations::read_config_root()?;
+    let database = match &directory {
+        Some(directory) if database_file_exists(directory, develop)? => Some(directory),
+        _ => None,
+    };
+    match action {
+        Action::Status => status_command(database, out),
+        Action::Verify => verify_command(database, migrate, out),
+        _ => unreachable!("修改命令不使用只读入口"),
     }
 }
 
-fn verify(path: &Path, (found, migrate): (bool, &str), mut out: impl Write) -> io::Result<()> {
-    if !found {
-        return Err(io::Error::new(io::ErrorKind::NotFound, format!("数据库不存在；请先运行 SSMT4-Linux db {migrate}")));
+fn print_location(out: &mut impl Write, config: &Path, mode: &str) -> io::Result<()> {
+    writeln!(out, "mode: {mode}\ndatabase: {}", config.join(DATABASE_FILE).display())
+}
+
+fn status_command(database: Option<&File>, out: impl Write) -> io::Result<()> {
+    match database {
+        Some(dir) => inspect(dir, |db| migration::status(Some(db), out)),
+        None => migration::status(None, out),
     }
-    let version = inspect(path, migration::verify_snapshot).map_err(io::Error::other)?;
+    .map_err(io::Error::other)
+}
+
+fn verify_command(database: Option<&File>, migrate: &str, mut out: impl Write) -> io::Result<()> {
+    let dir =
+        database.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("数据库不存在；请先运行 SSMT4-Linux db {migrate}")))?;
+    let version = inspect(dir, migration::verify_snapshot).map_err(io::Error::other)?;
     writeln!(out, "verify: ok (V{version})")
 }
 
-fn config_directory(dirs: &UserDirs, config: &Path, writer: bool) -> io::Result<Option<File>> {
-    if writer {
-        // 复用活动布局的创建约束；离线的自定义存储不会被当作新目录。
-        return dirs.open_config_dir(&dirs.open_data_dir()?).map(Some);
-    }
-    // 状态和校验使用真实存储路径，但不会为了读取而创建配置目录。
-    match open_existing(config) {
-        Ok(dir) => Ok(Some(dir)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error),
-    }
+fn inspect<T>(directory: &File, work: impl FnOnce(&Connection) -> DatabaseResult<T>) -> DatabaseResult<T> {
+    let mut db = Database::open_reading(directory, true)?;
+    let result = read_snapshot(db.connection()?, work)?;
+    db.shutdown()?;
+    Ok(result)
 }
 
-fn inspect<T>(path: &Path, work: impl FnOnce(&Connection) -> DatabaseResult<T>) -> DatabaseResult<T> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let mut db = Connection::open_with_flags(path, flags).map_err(|error| DatabaseError::at_file("只读打开数据库", path, error))?;
+fn read_snapshot<T>(db: &mut Connection, work: impl FnOnce(&Connection) -> DatabaseResult<T>) -> DatabaseResult<T> {
+    let path = Path::new(DATABASE_FILE);
     // 在同一个只读事务中核对迁移历史与结构，避免并发迁移导致两次观察不一致。
     let snapshot = db.transaction();
     let tx = snapshot.map_err(|error| DatabaseError::at_file("取得只读数据库快照", path, error))?;
@@ -168,7 +186,6 @@ fn inspect<T>(path: &Path, work: impl FnOnce(&Connection) -> DatabaseResult<T>) 
     // 检查不提交任何事务；结束快照后才能显式关闭文件。
     let closed_snapshot = tx.rollback();
     closed_snapshot.map_err(|error| DatabaseError::at_file("结束只读数据库快照", path, error))?;
-    connection::close_file(db)?;
     Ok(result)
 }
 

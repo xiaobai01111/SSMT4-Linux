@@ -1,7 +1,7 @@
 //! 只读数据库证明可保护任务编号或跳过已结束工序，不能授权访问缓存文件。
 
 use super::{Header, decode_bound, invalid, legacy, load_legacy, stored};
-use crate::server::{download::object_identity, task_cache};
+use crate::server::{filesystem::storage_volume, task_cache};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Deserialize;
 use std::{fs::File, io};
@@ -91,7 +91,7 @@ fn archived(db: &Connection, id: i64, dir: &File) -> io::Result<bool> {
     let row: Option<String> = db.query_row(sql, [id], crate::server::database::first_column).optional().map_err(io::Error::other)?;
     let identity = row.and_then(|text| serde_json::from_str::<[u8; 16]>(&text).ok());
     match identity {
-        Some(identity) => Ok(identity == object_identity(dir)?),
+        Some(identity) => storage_volume::matches_packed(dir, identity),
         None => Ok(false),
     }
 }

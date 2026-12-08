@@ -2,9 +2,10 @@
 
 use super::super::Integrity;
 use super::super::integrity::hash_span;
-use super::super::storage::{Stage, Target, identity};
+use super::super::storage::{Stage, Target};
 use super::metadata::StoredStage;
 use super::{Generation, Intent, Phase, Record, TransferJournal, lookup, request};
+use crate::server::filesystem::storage_volume;
 use std::{fs::File, io};
 
 /// 本地摘要即使未对照外部清单，也可证明重命名后的文件来自同一代。
@@ -41,7 +42,7 @@ impl Publication {
         let file = stage.file();
         file.sync_all()?;
         length_checked(file, self.length)?;
-        let file_id = identity(file)?;
+        let file_id = stage.registered_data_identity();
         Ok(PreparedPublication { file_id, publication: self })
     }
 }
@@ -78,10 +79,7 @@ impl TransferJournal {
             return Ok(false);
         };
         let proof = Publication { length: meta.len(), digest: *digest, integrity: Integrity::Verified };
-        if record.phase != Phase::Completed
-            || record.publication != Some(proof)
-            || record.stage.as_ref().map(|s| s.data) != Some((meta.dev(), meta.ino()))
-        {
+        if record.phase != Phase::Completed || record.publication != Some(proof) || !record.stage_matches(file)? {
             return Ok(false);
         }
         let spec = request::load(&self.dir(task)?, task, record.path)?;
@@ -94,10 +92,9 @@ impl TransferJournal {
         // 同步可能失败，记录必须在系统调用成功之后提交。
         file.sync_data()?;
         length_checked(file, length)?;
-        let file_id = identity(file)?;
         self.update(key, |record| {
             record.writable()?;
-            if record.phase == Phase::Paused || record.stage.as_ref().map(|s| s.data) != Some(file_id) {
+            if record.phase == Phase::Paused || !record.stage_matches(file)? {
                 return Err(mismatch("顺序流结束回执不属于活动暂存文件"));
             }
             record.eof = Some(length);
@@ -133,7 +130,7 @@ fn length_checked(file: &File, expected: u64) -> io::Result<()> {
 /// 本地恢复凭证同时绑定 inode 和 SHA-256，文件名相同不能代替任一证据。
 fn verify_final(target: &Target, expected: super::Identity, saved: Publication) -> io::Result<()> {
     let actual = target.final_file()?;
-    if expected != identity(&actual)? {
+    if !storage_volume::matches(&actual, expected)? {
         return Err(mismatch("最终名称处的文件身份不同"));
     }
     saved.verify(&actual)

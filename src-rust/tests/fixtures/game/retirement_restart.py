@@ -12,23 +12,21 @@ from game.seed import TREE, seed
 
 
 def interrupt(fixture):
-    captured = []
     def before_unlink(call):
         # 只拦已进入本次退役隔离目录的原件，不拦 SQLite 的临时文件。
         target = call.path_at(0, 1)
         if not target.parent.name.startswith('.game-retire-') or not target.is_file():
             return False
-        captured.append(target)
-        return True
+        return target
     with syscall_cut('unlinkat', before_unlink, fixture.launch) as (child, hit):
         host = Host(child, ready_socket(child.stdout))
         job = enqueue(host, 'split')
-        hit()
+        isolated = hit()
         # 真实成功历史和长期校验依据都应先于第一个破坏性系统调用。
         assert fixture.query("SELECT phase FROM install_history WHERE job_id=?", (job,)) == ('complete',)
         assert fixture.game(job)['settled'] and durable_plan(fixture, job)
         host.crash()
-    return job, captured[0]
+    return job, isolated
 
 
 def scenario(fixture):
@@ -65,7 +63,7 @@ def scenario(fixture):
 
 if __name__ == '__main__':
     with TemporaryDirectory(prefix='game-retirement-') as tmp:
-        # seccomp 屏障只附在隔离宿主，不能触碰实际安装或日常下载。
+        # 系统调用入口屏障只附在隔离宿主，不能触碰实际安装或日常下载。
         base = Path(tmp)
         http = base / 'http'
         http.mkdir(mode=0o700)

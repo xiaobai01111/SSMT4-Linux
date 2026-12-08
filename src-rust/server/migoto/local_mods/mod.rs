@@ -1,14 +1,17 @@
 //! 每款游戏独立管理启用目录和禁用目录。动作用安装任务与游戏租约确定写入边界。
 
+pub(super) mod assets;
 pub(super) mod folder;
+mod registration;
 
-use super::{importers, invalid, mod_files};
+use super::{MigotoMode, invalid, mod_files};
 use crate::server::{
-    database,
     filesystem::{UserDirs, clear_directory, descriptor, open_existing, remove_held_dir},
-    game_install::{archive, guard, imports, layout, manifest::ArchiveFormat, registry},
+    game_install::{archive, guard, manifest::ArchiveFormat},
     task_cache,
 };
+use registration::{registered_workspace, registered_workspace_with, workspace};
+use rusqlite::Connection;
 use rustix::fs::{FileType, RenameFlags, renameat_with};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::os::unix::fs::MetadataExt;
@@ -23,6 +26,10 @@ use std::{
 pub(super) const ACTIVE: &str = "Mod";
 pub(super) const INACTIVE: &str = ".Mod";
 const LEGACY: &str = "Mods";
+const SHADERS: &str = "ShaderFixes";
+const DX12: &str = "ModDX12";
+const LOCAL_ROOTS: &[&str] = &[ACTIVE, LEGACY, INACTIVE];
+pub(crate) const BODY_CONFLICT: &str = "MOD_WORKSPACE_BODY_CONFLICT";
 const RECEIPT: &str = ".ssmt4-mod.json";
 
 // 缺失目录可以安全视为空；链接、挂载和权限问题不能视作未安装。
@@ -69,20 +76,20 @@ impl Roots {
     }
 
     fn required(&self, index: usize) -> io::Result<&File> {
+        // 写操作已准备工作区；缺目录说明不能借旧根或现有正文继续操作。
         self.ordered()[index].1.ok_or_else(|| invalid("Mod 工作区尚未准备。"))
     }
 }
 
-pub(super) fn prepare_workspace(task_id: &str) -> io::Result<()> {
-    // 仅由持有游戏租约的部署或启动路径调用；预览不触碰磁盘。
-    let task = task_cache::local_child(&layout::game_root()?, task_id.as_ref())?;
-    Roots::resolve(&task, true).map(drop)
+/// 启动和显式部署只借现有连接，预览与验收不创建或迁移资源目录。
+pub(crate) fn mode_workspace(db: &Connection, target: (&str, &str), mode: MigotoMode) -> io::Result<File> {
+    registered_workspace_with(db, (&UserDirs::current()?.data_dir(), target), registration::mode_leaves(mode))?
+        .ok_or_else(|| invalid("游戏任务已变化，请刷新 Mod 页面。"))
 }
 
-pub(crate) fn prepare_launch(snapshot: Option<&serde_json::Value>) -> io::Result<()> {
-    // 普通启动不会碰 Mod 树；预览不经过工作区准备入口。
-    let task = snapshot.and_then(|value| value["taskId"].as_str());
-    task.map_or(Ok(()), prepare_workspace)
+pub(crate) fn prepare_workspace(task: &File) -> io::Result<()> {
+    // 仅由持有游戏租约的 DX11 部署或启动路径以已验明归属的任务句柄调用。
+    Roots::resolve(task, true).map(drop)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -274,8 +281,7 @@ fn apply(roots: &Roots, mut found: BTreeMap<String, Package>, (ids, action): (Ve
 
 fn import_folder(roots: &Roots, source: &Path, enabled: bool) -> io::Result<()> {
     let name = source.file_name().and_then(OsStr::to_str).ok_or_else(|| invalid("Mod 文件夹名称无效。"))?;
-    let source = open_existing(source)?;
-    let target = roots.required(usize::from(!enabled))?;
+    let (source, target) = (open_existing(source)?, roots.required(usize::from(!enabled))?);
     // 不能把暂存目标放在导入源里面，否则复制会遍历自己的输出。
     if fs::read_link(descriptor(target))?.starts_with(fs::read_link(descriptor(&source))?) {
         return Err(invalid("请选择单个 Mod 文件夹，而不是其存储目录。"));
@@ -284,6 +290,11 @@ fn import_folder(roots: &Roots, source: &Path, enabled: bool) -> io::Result<()> 
 }
 
 fn import_archive(roots: &Roots, path: &Path) -> io::Result<()> {
+    let (media, format) = local_archive(path)?;
+    ArchivePackage { receipt: Receipt::local(&media.name), media: (media, format) }.publish(roots, || Ok(()))
+}
+
+fn local_archive(path: &Path) -> io::Result<(archive::Volume, ArchiveFormat)> {
     // 归档的网络来源与本地导入不同；这里的读权限来自选择器。
     // 文件由宿主选择器提供。对话框返回后重新打开，不信任扩展名以外的任何声明。
     let name = path.file_name().and_then(OsStr::to_str).ok_or_else(|| invalid("Mod 压缩包名称无效。"))?;
@@ -292,8 +303,7 @@ fn import_archive(roots: &Roots, path: &Path) -> io::Result<()> {
     let source = open_existing(parent)?;
     let file = task_cache::open_record(&source, name.as_ref())?.ok_or_else(|| invalid("Mod 压缩包已移动。"))?;
     let length = file.metadata()?.len();
-    let media = archive::Volume { file, length, name: name.to_owned() };
-    ArchivePackage { receipt: Receipt::local(name), media: (media, format) }.publish(roots, || Ok(()))
+    Ok((archive::Volume { file, length, name: name.to_owned() }, format))
 }
 
 pub(super) fn install_archive(
@@ -302,6 +312,7 @@ pub(super) fn install_archive(
     begin_install: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     // 下载完成后才拿运行租约；复核安装代次与发布都在同一租约下。
+    UserDirs::current()?.open_config_root()?;
     let _lease = guard::game(target.0)?;
     let roots = Roots::resolve(&workspace(target)?, true)?;
     package.publish(&roots, begin_install)
@@ -309,7 +320,7 @@ pub(super) fn install_archive(
 
 pub(super) fn archive_published(target: (&str, &str), id: &str, job_id: i64) -> io::Result<bool> {
     // 恢复只核对原任务和本地收据，不重新查询站点或读取凭据。
-    let Some(workspace) = registered_workspace(target)? else {
+    let Some(workspace) = registered_workspace(target, &UserDirs::current()?.data_dir())? else {
         return Ok(false);
     };
     has_archive_receipt(&Roots::resolve(&workspace, false)?, id, job_id)
@@ -393,6 +404,10 @@ pub(super) fn run(input: impl Read, out: impl Write) -> io::Result<()> {
     let Request { game, task, operation } = read_request(input)?;
     // 查询只读，写命令持有租约直到序列化同一次扫描的最新状态。
     let writes = !matches!(operation, Operation::List);
+    let _layout = writes.then(crate::server::filesystem::locations::writer_session).transpose()?;
+    if writes {
+        UserDirs::current()?.open_config_root()?;
+    }
     let _lease = writes.then(|| guard::game(&game)).transpose()?;
     let directory = workspace((&game, &task))?;
     let roots = Roots::resolve(&directory, writes)?;
@@ -409,26 +424,6 @@ fn read_request<T: DeserializeOwned>(input: impl Read) -> io::Result<T> {
         return Err(invalid("Mod 请求过长。"));
     }
     serde_json::from_slice(&bytes).map_err(io::Error::from)
-}
-
-fn workspace(target: (&str, &str)) -> io::Result<File> {
-    // 页面只传游戏与任务编号；Mod 树从宿主登记重开，与外部正文在线状态无关。
-    let data = UserDirs::current()?.data_dir();
-    if !importers(&data)?.iter().any(|entry| entry.game_id == target.0) {
-        return Err(invalid("游戏没有已登记的 3DMigoto 导入器。"));
-    }
-    registered_workspace(target)?.ok_or_else(|| invalid("游戏任务已变化，请刷新 Mod 页面。"))
-}
-
-fn registered_workspace((game, task): (&str, &str)) -> io::Result<Option<File>> {
-    let mut db = database::for_user()?;
-    let connection = db.connection().map_err(io::Error::other)?;
-    if registry::lookup(connection, game)?.is_some_and(|job| job.job_id.to_string() == task) {
-        return optional(task_cache::local_child(&layout::game_root()?, task.as_ref()));
-    }
-    // 只打开拥有令牌的任务根；即使正文映射已断开，也绝不改从外盘取 Mod 目录。
-    let binding = imports::lookup(connection, game)?.filter(|binding| !binding.associated() && binding.job_id.to_string() == task);
-    binding.map(|binding| binding.workspace()).transpose()
 }
 
 #[cfg(test)]

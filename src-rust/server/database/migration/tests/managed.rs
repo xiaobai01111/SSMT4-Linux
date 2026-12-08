@@ -9,7 +9,7 @@ use super::*;
 #[test]
 fn registered_versions_keep_large_integers_and_accept_patch_versions() -> DatabaseResult<()> {
     let mut db = Connection::open_in_memory()?;
-    apply(&mut db, None)?;
+    apply_memory(&mut db)?;
     db.execute_batch(
         "INSERT INTO game_resources VALUES
         ('demo','Demo','示例',9007199254740993,'index','icon','','[]','','','摘要')",
@@ -25,7 +25,7 @@ fn registered_versions_keep_large_integers_and_accept_patch_versions() -> Databa
 #[test]
 fn history_and_imports_do_not_grant_uninstall_rights() -> DatabaseResult<()> {
     let mut db = Connection::open_in_memory()?;
-    apply(&mut db, None)?;
+    apply_memory(&mut db)?;
     db.execute_batch(
         "INSERT INTO install_history(job_id,kind,release_id,phase,display_name)
          VALUES (1,'dxvk','old','complete','Old');
@@ -81,7 +81,7 @@ fn verify_registry_keys(db: &Connection) -> DatabaseResult<()> {
 #[test]
 fn fresh_history_settles_once_and_replay_does_not_restore_visibility() -> DatabaseResult<()> {
     let mut db = Connection::open_in_memory()?;
-    apply(&mut db, None)?;
+    apply_memory(&mut db)?;
     let insert = "INSERT INTO install_history(job_id,kind,release_id,phase,display_name)
         VALUES (?1,?2,'旧任务',?3,'旧记录') ON CONFLICT(job_id) DO NOTHING";
     let staged = db.execute("INSERT INTO sophon_candidates VALUES (3,'plan',zeroblob(16))", [])?;
@@ -97,7 +97,7 @@ fn fresh_history_settles_once_and_replay_does_not_restore_visibility() -> Databa
     assert_eq!(candidates, 0);
     // 一次业务结算只增加一条阶段记录，重启和重复终态不能重新显示已清除的记录。
     db.execute_batch("DELETE FROM visible_install_history; UPDATE download_history_state SET revision=1")?;
-    apply(&mut db, None)?;
+    apply_memory(&mut db)?;
     let replayed = db.execute(insert, (3, "game", "complete"))?;
     assert_eq!(replayed, 0, "重复结算不应插入旧号");
     assert_eq!(db.query_row(listed, [], |r| r.get::<_, Option<String>>(0))?, None);
@@ -114,7 +114,7 @@ fn fresh_history_settles_once_and_replay_does_not_restore_visibility() -> Databa
 #[test]
 fn shared_launcher_history_preserves_partial_progress() -> DatabaseResult<()> {
     let mut db = Connection::open_in_memory()?;
-    apply(&mut db, None)?;
+    apply_memory(&mut db)?;
     // 公共终态从已有阶段继续结算，失败字节不能被整包长度覆盖。
     db.execute_batch(
         "INSERT INTO task_stages(job_id,phase,stage,started_ms,updated_ms,received,total) VALUES (7,'downloading','',1,2,31,123);

@@ -1,10 +1,7 @@
 //! GitLab 发布记录提供链接，二进制包的长度和 SHA-256 来自仓库文件 API。
 //! GPLAsync 将已构建的归档保存在项目 releases 目录。
 
-use super::{
-    release::{Asset, Published},
-    remote::metadata,
-};
+use super::release::{Asset, Published};
 use crate::server::proton::{
     checksum::Checksum,
     model::{Release, Version},
@@ -36,10 +33,6 @@ struct Link {
     url: String,
 }
 
-pub(super) fn matches(url: &Url) -> bool {
-    url.host_str() == Some("gitlab.com") && url.path().starts_with("/api/v4/projects/")
-}
-
 pub(super) fn parse_releases(bytes: &[u8]) -> io::Result<Vec<Published>> {
     let releases: Vec<GitlabRelease> = serde_json::from_slice(bytes)?;
     Ok(releases.into_iter().map(GitlabRelease::normalized).collect())
@@ -69,32 +62,37 @@ impl Link {
     }
 }
 
-pub(super) fn resolve(endpoint: Url, name: &str, mut info: Version) -> io::Result<Release> {
-    let mut file = file_api(endpoint, name)?;
-    file.query_pairs_mut().append_pair("ref", "HEAD");
+pub(super) fn resolve(
+    mut project: Url,
+    asset: (&str, Version),
+    metadata: impl FnOnce(&Url) -> io::Result<HeaderMap>,
+) -> io::Result<Release> {
+    let (name, mut info) = asset;
+    file_api(&mut project, name)?;
+    project.query_pairs_mut().append_pair("ref", "HEAD");
     // 上游文件可能已下架，HEAD 失败时直接把错误交给安装流程。
-    let headers = metadata(&file)?;
+    let headers = metadata(&project)?;
     let digest = field(&headers, "x-gitlab-content-sha256")?;
     let size = field(&headers, "x-gitlab-size")?;
     info.size = size.parse().map_err(io::Error::other)?;
     let commit = field(&headers, "x-gitlab-commit-id")?;
     // 固定下载引用，避免在查询摘要与下载之间默认分支更新。
-    file.path_segments_mut().map_err(|()| invalid())?.push("raw");
-    file.set_query(None);
-    file.query_pairs_mut().append_pair("ref", commit);
+    project.path_segments_mut().map_err(|()| invalid())?.push("raw");
+    project.set_query(None);
+    project.query_pairs_mut().append_pair("ref", commit);
     // 仓库文件摘要是 SHA-256，下载服务在发布包体前会核对它。
     let checksum = Checksum::try_from(digest.to_owned()).map_err(io::Error::other)?;
-    Ok(Release { info, url: file.into(), checksum })
+    Ok(Release { info, url: project.into(), checksum })
 }
 
-fn file_api(mut endpoint: Url, name: &str) -> io::Result<Url> {
+fn file_api(project: &mut Url, name: &str) -> io::Result<()> {
     // 只读取同一个项目 releases 目录里的文件，附件名必须是单个分量。
     if name.is_empty() || name.contains(['/', '\\']) || matches!(name, "." | "..") {
         return Err(invalid());
     }
     let path = format!("releases/{name}");
-    endpoint.path_segments_mut().map_err(|()| invalid())?.pop().extend(["repository", "files", &path]);
-    Ok(endpoint)
+    project.path_segments_mut().map_err(|()| invalid())?.extend(["repository", "files", &path]);
+    Ok(())
 }
 
 // GitLab 把文件属性放进 HTTP 头，缺失或非文本均不能继续安装。

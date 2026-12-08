@@ -140,3 +140,33 @@ test('文件夹、压缩包导入与路径打开由宿主管理；打开失败�
   await localReady(root)
   expect(localRow(panel, 'Fox Skin').textContent).toContain('.Mod/Fox')
 })
+
+test('游戏本体冲突不是空列表；拒绝打开和导入时保留本次诊断', async () => {
+  const host = workspaceHost()
+  // 宿主给每种操作分配自己的诊断号，不能用扫描失败代替打开或导入失败。
+  const conflict = { error: '原生拒绝', errorCode: 'MOD_WORKSPACE_BODY_CONFLICT', operationId: diagnosticId }
+  host.migoto.mods.mockResolvedValue(conflict)
+  host.migoto.openModFolder.mockResolvedValue({ ...conflict, operationId: 'cafe-1-3' })
+  const { root } = await mountMods(host)
+  const panel = await localReady(root)
+  const explanation = t('migoto.workspace.bodyConflict')
+  // 扫描无权读取时统计是未知，不得将未读取伪装为两个目录均为空。
+  await vi.waitFor(() => expect(panel.textContent).toContain(t('mods.local.unavailable')))
+  expect(panel.textContent).not.toContain(t('mods.local.emptyTitle'))
+  expect(panel.textContent).not.toContain(t('mods.local.emptyHint'))
+  expect(root.querySelector('.overview-stats [data-tone="loaded"] dd')?.textContent).toBe(t('migoto.check.status.unknown'))
+  expect(root.querySelector('.overview-stats [data-tone="disabled"] dd')?.textContent).toBe(t('migoto.check.status.unknown'))
+  expect(root.querySelector('.sidebar-path')).toBeNull()
+  expect(panel.querySelector('.panel-title .badge')).toBeNull()
+  expect(notifications(`${explanation} [诊断 ${diagnosticId}]`)).not.toHaveLength(0)
+
+  button(panel, 'mods.local.openModsFolder').click()
+  await vi.waitFor(() => expect(notifications(`${explanation} [诊断 cafe-1-3]`)).toHaveLength(1))
+  expect(host.migoto.openModFolder).toHaveBeenCalledExactlyOnceWith(game.id, taskId, undefined)
+  host.migoto.mods.mockClear().mockResolvedValueOnce({ ...conflict, operationId: 'cafe-1-4' })
+  button(panel, 'mods.local.importArchive').click()
+  await vi.waitFor(() => expect(notifications(`${explanation} [诊断 cafe-1-4]`)).toHaveLength(1))
+  await localReady(root)
+  expect(host.migoto.mods).toHaveBeenCalledExactlyOnceWith(game.id, taskId, { kind: 'import-archive' })
+  expect(localRows(panel)).toEqual([])
+})

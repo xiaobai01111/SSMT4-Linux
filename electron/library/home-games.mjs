@@ -1,7 +1,7 @@
 import { executeNative as execute } from '../shared/helper-error.mjs'
 import { helperPath } from '../shared/helper.mjs'
-import { authorizedFrame, validGameId } from '../shared/ipc.mjs'
-import { operation } from '../shared/operation.mjs'
+import { validGameId } from '../shared/ipc.mjs'
+import { bindOperation } from '../shared/business-ipc.mjs'
 
 // 空参数读取快照，修改只传一个资源标识，列表顺序和当前项由 Rust 一起保存。
 function validRequest(args, registered) {
@@ -34,42 +34,39 @@ async function artwork(root, { id, role }, operationId) {
 }
 
 export function bindHomeGames(contents, page, { root, log }) {
-  let pending = Promise.resolve()
   let registered = new Set()
   // 图像读取独立于偏好写入，慢背景不能阻塞用户切换或离开页面。
-  contents.ipc.handle('ssmt4:game-resources', async (event, ...args) => {
-    if (!authorizedFrame(contents, page, event)) return null
+  bindOperation(contents, { page, channel: 'ssmt4:game-resources' }, (_event, ...args) => {
     const [id, role] = args
     if (args.length && !(args.length === 2 && validGameId(id) && ['icon', 'background'].includes(role))) return null
-    const trace = operation(contents, { module: 'game_library', event: role ?? 'catalog', code: 'GAME_LIBRARY', gameId: id }, true)
-    try {
-      if (!args.length) {
-        const games = await catalog(root, trace.id)
+    return {
+      module: 'game_library', event: role ?? 'catalog', code: 'GAME_LIBRARY', gameId: id, polling: true,
+      failure: args.length ? '读取游戏图像失败。' : '读取游戏库失败。',
+      run: async operationId => {
+        if (args.length) return artwork(root, { id, role }, operationId)
+        const games = await catalog(root, operationId)
         // 新添加或切换的目标须来自本窗口最近成功读取的登记表。
         registered = new Set(games.map(game => game.id))
         void log('DEBUG', 'catalog_loaded', `游戏库登记项：${games.length}`)
-        return trace.success(games)
-      }
-      return trace.success(await artwork(root, { id, role }, trace.id))
-    } catch (error) {
-      return trace.failure(error, { native: error.native, message: args.length ? '读取游戏图像失败。' : '读取游戏库失败。' })
+        return games
+      },
     }
   })
-  contents.ipc.handle('ssmt4:home-games', (event, ...args) => {
-    if (!authorizedFrame(contents, page, event) || !validRequest(args, registered)) return null
+  // 快速切页时，新页面的读取也须排在上一页已发出的写入之后。
+  bindOperation(contents, { page, channel: 'ssmt4:home-games', serial: true }, (_event, ...args) => {
+    if (!validRequest(args, registered)) return null
     const [action = 'dock_read', gameId] = args
-    const trace = operation(contents, { module: 'game_library', event: action, code: 'GAME_LIBRARY', gameId }, !args.length)
-    // 快速切页时，新页面的读取也须排在上一页已发出的写入之后。
-    pending = pending.then(async () => {
-      const { stdout } = await execute(helperPath(root), ['ui-preferences', 'home-games', ...args], { cwd: root }, trace.id)
-      const saved = JSON.parse(stdout)
-      if (!Array.isArray(saved?.ids)) throw new Error('首页游戏助手回执缺少游戏列表')
-      // 只在偏好写盘成功后记一次；读取快照和读取图标不产生日常运维日志。
-      if (args.length) void log('INFO', `dock_${args[0]}`, `Dock 配置已保存，现有 ${saved.ids.length} 项`)
-      return trace.success(saved, true)
-    }).catch(error => trace.failure(error, {
-      native: error.native, message: args.length ? '保存首页游戏失败。' : '读取首页游戏失败。',
-    }))
-    return pending
+    return {
+      module: 'game_library', event: action, code: 'GAME_LIBRARY', gameId, polling: !args.length, quiet: true,
+      failure: args.length ? '保存首页游戏失败。' : '读取首页游戏失败。',
+      run: async operationId => {
+        const { stdout } = await execute(helperPath(root), ['ui-preferences', 'home-games', ...args], { cwd: root }, operationId)
+        const saved = JSON.parse(stdout)
+        if (!Array.isArray(saved?.ids)) throw new Error('首页游戏助手回执缺少游戏列表')
+        // 只在偏好写盘成功后记录实际条目数；读取快照不产生日常运维日志。
+        if (args.length) void log('INFO', `dock_${action}`, `Dock 配置已保存，现有 ${saved.ids.length} 项`)
+        return saved
+      },
+    }
   })
 }

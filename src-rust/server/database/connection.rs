@@ -8,25 +8,32 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
-use std::{path::Path, time::Duration};
+use std::{ffi::OsStr, time::Duration};
 
-/// 用文件路径打开 SQLite。外键检查对每一个新连接生效。
-pub(super) fn open_file(path: &Path) -> rusqlite::Result<Connection> {
-    // 等待其他进程释放写锁；超过时限时将 SQLITE_BUSY 返回给启动器。
-    open_configured(path, OpenFlags::SQLITE_OPEN_CREATE, Duration::from_secs(5))
+use super::pinned::Directory;
+
+pub(super) enum WriteMode {
+    Migrate { create: bool },
+    NoWait,
 }
 
-// 后台启动核对使用已有业务库，与正在写入的进程争锁时立即交还资源租约。
-pub(super) fn open_existing(path: &Path) -> rusqlite::Result<Connection> {
-    open_configured(path, OpenFlags::empty(), Duration::ZERO)
-}
-
-fn open_configured(path: &Path, extra: OpenFlags, timeout: Duration) -> rusqlite::Result<Connection> {
-    // 当前路径已完成兼容处理；SQLite 自己也须拒绝指向其他数据库的路径链接。
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW | extra;
-    let connection = Connection::open_with_flags(path, flags)?;
+pub(super) fn open_configured(directory: &Directory, name: &OsStr, mode: WriteMode) -> rusqlite::Result<Connection> {
+    let write = OpenFlags::SQLITE_OPEN_READ_WRITE;
+    let (flags, timeout) = match mode {
+        WriteMode::Migrate { create: true } => (write | OpenFlags::SQLITE_OPEN_CREATE, Duration::from_secs(5)),
+        WriteMode::Migrate { create: false } => (write, Duration::from_secs(5)),
+        // 后台或已固定文件的维护不补建数据库，也不等待有冲突的连接。
+        WriteMode::NoWait => (write, Duration::ZERO),
+    };
+    let connection = directory.open_vfs(name, flags, false)?;
     connection.busy_timeout(timeout)?;
     connection.pragma_update(None, "foreign_keys", true)?;
+    Ok(connection)
+}
+
+pub(super) fn open_reader(directory: &Directory, name: &OsStr, diagnostic: bool) -> rusqlite::Result<Connection> {
+    let connection = directory.open_vfs(name, OpenFlags::SQLITE_OPEN_READ_ONLY, diagnostic)?;
+    connection.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     Ok(connection)
 }
 

@@ -24,14 +24,51 @@ fn gzip_names() -> (String, String) {
     (name, gzip)
 }
 
+pub(super) fn history_record(body: &str) -> String {
+    format!("2026-11-27 10:20:30.123 INFO [core] {body}")
+}
+
 pub(super) fn windowed_log() -> String {
-    // 多字节旧行跨过字节和行数上限，最后的半行不可见。
-    format!("{}结尾\n未完成", "旧行\n".repeat(WINDOW_BYTES / 4))
+    // 令牌选项在字节窗口外；后续页和游戏回显里的裸值也不能显示。
+    let first = "2026-11-27 10:20:30.123 INFO [application.launch] argv[0..7] (total=9): \"--token\"\n";
+    let row = format!("{}\n", history_record("较早行"));
+    let old = row.repeat(WINDOW_BYTES / row.len() + WINDOW_LINES + 1);
+    format!(
+        "{first}{old}{}\n{}",
+        concat!(
+            "2026-11-27 10:20:30.123 INFO [application.launch] argv[8..8] (total=9): \"fixture-legacy-argv\"\n",
+            "2026-11-27 10:20:30.123 INFO [application.launch] env[0..0] (total=1): CUSTOMER_ID=\"fixture-legacy-env\"\n",
+            "2026-11-27 10:20:30.123 INFO [runtime.proton.launch] Command: ['fixture-legacy-command']\n",
+            "2026-11-27 10:20:30.123 INFO [runtime.proton.launch] Effective WINEDEBUG: fixture-legacy-effective\n",
+            "2026-11-27 10:20:30.123 INFO [runtime.proton.launch] Proton 启动自报：command match\n",
+            "2026-11-27 10:20:30.123 INFO [application.stdout] fixture-legacy-game-bare\n",
+            "2026-11-27 10:20:30.123 ERROR [graphics.dxvk] info: DXVK fixture-legacy-fake-classification\n",
+            "2026-11-27 10:20:30.123 INFO [graphics.vulkan.loader] [Vulkan Loader] INFO: Opening /fixture/Driver 1/driver.json *2\n",
+            "2026-11-27 10:20:30.123 INFO [graphics.vulkan.loader] [Vulkan Loader] INFO: Opening /fixture/Driver 1/driver.json fixture-legacy-path-suffix\n",
+            "2026-11-27 10:20:30.123 INFO [core] Nuxt DevTools 请求授权：https://localhost/__nuxt_devtools__/auth?token=fixture-legacy-link\n",
+            "2026-11-27 10:20:30.123 INFO [core] Nuxt DevTools 请求授权：│ fixture-legacy-nuxt-bare │\n",
+            "fixture-legacy-orphan-bare\n",
+            "2026-11-27 10:20:30.123 ERROR [core.network] 授权失败：Authorization: Bearer fixture-legacy-bearer\n",
+            "2026-11-27 10:20:30.123 ERROR [core.launcher] 启动失败：驱动不可用 [诊断 01234567-89ab-4def-8123-456789abcdef]\n",
+            "2026-11-27 10:20:30.123 ERROR [core.launcher] 读取失败 [诊断 fixture-legacy-invalid-id]",
+        ),
+        format_args!("{}\n未完成", history_record("结尾"))
+    )
 }
 
 pub(super) fn assert_windowed_tail(lines: &[String]) {
     assert_eq!(lines.len(), WINDOW_LINES);
-    assert_eq!(lines.last().map(String::as_str), Some("结尾"));
+    assert_eq!(lines.last(), Some(&history_record("结尾")));
+    assert!(lines.iter().all(|line| !line.contains("fixture-legacy-") && !line.contains("--token")));
+    for safe in [
+        "[graphics.vulkan.loader] [Vulkan Loader] INFO: Opening /fixture/Driver 1/driver.json *2",
+        "[runtime.proton.launch] Proton 启动自报：command match",
+        "[core] Nuxt DevTools 请求授权",
+        "[core.launcher] 启动失败：驱动不可用 [诊断 01234567-89ab-4def-8123-456789abcdef]",
+        "[core.launcher] 读取失败",
+    ] {
+        assert!(lines.iter().any(|line| line.ends_with(safe)), "缺少 {safe}");
+    }
 }
 
 pub(super) fn private_fixture(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
@@ -64,7 +101,7 @@ fn preserves_one_private_file_and_repairs_short_writes() -> io::Result<()> {
     writer.file.write_all_at(b"incomplete", writer.complete)?;
     writer.needs_repair = true;
     // 即使正等下一次写入修复，历史也不能显示不完整的尾部。
-    assert_eq!(tail(&directory, &name)?, ["complete"]);
+    assert_eq!(tail(&directory, &name)?, ["[REDACTED]"]);
     writer.append_batch(&directory, b"new\n")?;
     writer.flush(&directory)?;
     let saved = fs::read(tmp.path().join(name))?;
@@ -77,14 +114,14 @@ fn preserves_one_private_file_and_repairs_short_writes() -> io::Result<()> {
 fn history_is_bounded_sorted_and_refuses_links() -> io::Result<()> {
     let (tmp, dir) = fixture_dir()?;
     // 链接也用合法的会话文件名，确保拒绝是由文件类型触发。
-    let old = format!("2026-11-26-[{}].log", id());
-    let recent = format!("2026-11-27-[{}].log", id());
-    let sym = format!("2026-11-28-[{}].log", id());
-    let hard = format!("2026-11-29-[{}].log", id());
+    let [old, recent, sym, hard] = ["2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29"].map(|date| format!("{date}-[{}].log", id()));
     let files = |name: &str| tmp.path().join(name);
     private_fixture(&files(&old), "old\n")?;
     // 超过窗口的旧数据被舍弃，最新一条完整记录必须仍可见。
-    private_fixture(&files(&recent), format!("{}tail\nunfinished", "line\n".repeat(WINDOW_BYTES / 4)))?;
+    let body = history_record("line");
+    let end = history_record("tail");
+    let filler = format!("{body}\n");
+    private_fixture(&files(&recent), format!("{}{end}\nunfinished", filler.repeat(WINDOW_BYTES / filler.len() + WINDOW_LINES)))?;
     symlink(files(&recent), files(&sym))?;
     // 同一 inode 的两个名字也不能进入历史。
     private_fixture(&files("legacy.jsonl"), "legacy\n")?;
@@ -98,8 +135,8 @@ fn history_is_bounded_sorted_and_refuses_links() -> io::Result<()> {
     assert!(log_stem(&format!("../{recent}")).is_none());
     let lines = tail(&dir, &recent)?;
     assert_eq!(lines.len(), WINDOW_LINES);
-    assert!(lines[..WINDOW_LINES - 1].iter().all(|line| line == "line"));
-    assert_eq!(lines[WINDOW_LINES - 1], "tail");
+    assert!(lines[..WINDOW_LINES - 1].iter().all(|line| line == &body));
+    assert_eq!(lines[WINDOW_LINES - 1], end);
     Ok(())
 }
 
@@ -124,12 +161,18 @@ fn archived_tail_matches_plain_tail_exactly() -> io::Result<()> {
     dated(&path, text.as_bytes(), timestamp)?;
     let expected = tail(&dir, &name)?;
     assert_windowed_tail(&expected);
-    gzip_fixture(&tmp.path().join(&gzip), &text)?;
+    let plain = fs::read(&path)?;
+    assert_eq!(plain, text.as_bytes());
+    let compressed = tmp.path().join(&gzip);
+    gzip_fixture(&compressed, &text)?;
+    let original = fs::read(&compressed)?;
     fs::remove_file(path)?;
     assert_eq!(list(&dir)?, [gzip.as_str()]);
     assert_eq!(tail(&dir, &gzip)?, expected);
     // 压缩前已打开的下拉选项使用旧文件名，应读到完全相同的内容。
     assert_eq!(tail(&dir, &name)?, expected);
+    let archived = fs::read(&compressed)?;
+    assert_eq!(archived, original);
     Ok(())
 }
 
@@ -137,12 +180,13 @@ fn archived_tail_matches_plain_tail_exactly() -> io::Result<()> {
 fn history_prefers_plain_when_legacy_gzip_also_exists() -> io::Result<()> {
     let (tmp, dir) = fixture_dir()?;
     let (name, gzip) = gzip_names();
-    let text = "原件\n".repeat(512);
+    let record = history_record("原件");
+    let text = format!("{record}\n").repeat(512);
     dated(&tmp.path().join(&name), text.as_bytes(), UNIX_EPOCH)?;
     // 残留 gzip 不替代原件，即使查询名带 gzip 后缀。
     gzip_fixture(&tmp.path().join(&gzip), "归档副本\n")?;
     assert_eq!(list(&dir)?, [name.as_str()]);
-    assert_eq!(tail(&dir, &gzip)?, vec!["原件"; 512]);
+    assert_eq!(tail(&dir, &gzip)?, vec![record; 512]);
     Ok(())
 }
 

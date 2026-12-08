@@ -45,7 +45,9 @@ test('系统探测回执损坏时记录原因，重复刷新与恢复各有对�
   assert.equal(logs.length, 1)
   assert.equal(broken.probeErrors.native.operationId, logs[0].operationId)
   assert.equal(broken.probeErrors.gl, undefined)
-  assert.match(logs[0].cause, /private_probe_input/)
+  assert.match(logs[0].cause, /无效 JSON/)
+  const nativeEvidence = JSON.stringify(logs)
+  assert.doesNotMatch(nativeEvidence, /private_probe_input/, '显卡探测日志不得包含无效的原生回执正文')
   assert.doesNotMatch(broken.probeErrors.native.error, /private_probe_input/)
   // 同样是有效 JSON，错误形状说明协议不兼容，须与语法故障分开记录。
   await reply('{}')
@@ -60,7 +62,7 @@ test('系统探测回执损坏时记录原因，重复刷新与恢复各有对�
 })
 
 test('依赖探测只接受主帧无参数请求，故障不会把未知标成缺失', async t => {
-  const { listeners, page, frame: event, script } = await probeFixture(t)
+  const { listeners, page, frame: event, script, logs } = await probeFixture(t)
   // 工具与库都通过原生检查，无需读取测试机的软件包库；会话状态不从包名推断。
   const fixture = {
     libarchive: 'available', vulkan: 'available', bsdtar: 'available', getent: 'available', umu: 'available',
@@ -79,8 +81,21 @@ test('依赖探测只接受主帧无参数请求，故障不会把未知标成�
   // 无法解释的状态码与进程故障一样，不能留下上一次的可用标记。
   await snapshot({ ...fixture, cp: 'ready' })
   assert.deepEqual(await inspect(event), unknown)
+  assert.deepEqual(await inspect(event), unknown)
+  assert.equal(logs.length, 1)
+  // 同一探测入口的语法错误只记录类别，不能回显 stdout 摘录。
+  await reply('console.log("private_dependency_input")')
+  assert.deepEqual(await inspect(event), unknown)
+  assert.match(logs[1].cause, /无效 JSON/)
+  const dependencyEvidence = JSON.stringify(logs)
+  assert.doesNotMatch(dependencyEvidence, /private_dependency_input/, '依赖探测日志不得包含无效的标准输出')
   await reply('process.exit(3)')
   assert.deepEqual(await inspect(event), unknown)
+  // 仍返回可用的“未验证”快照；不同故障不共用编号，恢复后只报告一次。
+  assert.notEqual(logs[1].operationId, logs[2].operationId)
+  await snapshot(fixture)
+  assert.deepEqual(await inspect(event), { ...fixture, electron: 'available' })
+  assert.deepEqual(logs.map(event => event.level), ['ERROR', 'ERROR', 'ERROR', 'INFO'])
 })
 
 test('页面可在短暂断线后首次投递，满额及未接收的游戏事件有可读统计', async () => {
@@ -132,5 +147,6 @@ test('长时间无写者和退出均结束页面等待，不能把未发送事�
   await expired
   const closing = send()
   // 退出和到期是独立路径。退出须放行等待者，不能等到下一次重连才拒绝。
-  await Promise.all([closing, writer.close()])
+  const drained = writer.close()
+  await assert.doesNotReject(Promise.all([closing, drained]), '写者关闭必须结束在途等待')
 })

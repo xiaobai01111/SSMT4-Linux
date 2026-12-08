@@ -1,12 +1,12 @@
 // 使用真实打包页面、Electron 沙盒和 Rust 写者。X11 Cookie、临时 HOME 与调试管道仅属于本次用例。
 import assert from 'node:assert/strict'
-import { capture, connectDesktop, pageDriver, until } from './desktop-probe-cdp.mjs'
+import { capture, pageDriver, until } from './desktop-probe-cdp.mjs'
+import { probeWindow } from './desktop-probe-window.mjs'
 import { displayServer, privateDisplay, probeEnvironment, stopProcess } from './desktop-probe-display.mjs'
-import { seedGame } from './game-log-probe.mjs'
+import { seedGame, verifyGameNamespaces, verifyRawLogs } from './game-log-probe.mjs'
 import { exerciseLiveLogPerformance } from './live-log-performance.mjs'
 import { exerciseInterruption } from './live-log-interruption.mjs'
 import { enterSettings, exerciseStorageSettings } from './live-log-settings.mjs'
-import { spawn } from 'node:child_process'
 import { access, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -51,6 +51,7 @@ async function inspect(view, expected, absent = []) {
 
 const logName = /^\d{4}-\d{2}-\d{2}-\[[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\]\.log$/
 const canonicalLine = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} (DEBUG|INFO|WARNING|ERROR) \[[^\]]+\] .+$/u
+const privateValues = /gui-test-private-value|gui-private-env-value/
 
 async function diskLog(logs, marker) {
   // 写者可以按需创建目录；只有目录尚未出现才允许下一轮探测。
@@ -111,21 +112,11 @@ async function inspectHistory(view, saved, ...expected) {
     })`)
     return history.name === saved.name && expected.every(line => history.lines.includes(line)) && history.lines
   }, '规范文件名与历史日志')
+  assert.doesNotMatch(lines.join('\n'), privateValues, '受管历史不能显示合成凭据')
+  assert.match(await view.run(`document.querySelector('#live-log-policy').innerText`), /旧日志文件未被修改/)
   for (const marker of ['gui_before_watch', 'probe_while_closed', 'probe_second_window']) {
     assert.ok(lines.some(value => value.includes(marker)), `同一历史文件应保留 ${marker}`)
   }
-}
-
-async function verifyRawLogs(logs) {
-  const directory = join(logs, 'game-raw')
-  const [stderr, stdout, excess] = (await readdir(directory)).sort()
-  assert.equal(excess, undefined, '关闭捕获后不能为第二次启动增加文件')
-  assert.match(stdout, /\.stdout\.log$/)
-  assert.equal(stderr, stdout.replace(/\.stdout\.log$/, '.stderr.log'))
-  // 两路按原字节保存，不能去重、格式化或混用文件。
-  const [output, errors] = await Promise.all([readFile(join(directory, stdout), 'utf8'), readFile(join(directory, stderr), 'utf8')])
-  assert.equal(output, 'warning: gui_before_watch\nwarning: gui_watch_ready\nwarning: gui_watch_ready\nwarning: fixture_sync\n')
-  assert.equal(errors, 'error: --token=gui-test-private-value\nerror: gui_after_watch\n    at probe_frame (fixture:1:1)\n')
 }
 
 async function disableRawCapture(page) {
@@ -173,6 +164,7 @@ async function exercise(cdp, page, { logs }, terminal) {
 
   await emit(page, 'probe_while_closed')
   await startGame(page)
+  await verifyGameNamespaces(home, electron.pid)
   await disableRawCapture(page)
   await until(() => diskLog(logs, 'gui_before_watch'), '开窗前的游戏输出也使用全局文件')
   const second = await openViewer(cdp, page)
@@ -182,14 +174,14 @@ async function exercise(cdp, page, { logs }, terminal) {
   await inspect(second.view, 'probe_second_window', absent)
   await signalGame('watch-ready')
   const repeated = await inspect(second.view, 'gui_watch_ready', absent)
-  assert.match(repeated, /WARNING \[application\.stdout\] warning: gui_watch_ready \*2$/)
+  assert.match(repeated, /INFO \[graphics\.vulkan\.loader\] .*gui_watch_ready\.json \*2$/)
   await signalGame('release')
-  const credential = await inspect(second.view, 'error: --token=gui-test-private-value', absent)
+  const credential = await inspect(second.view, 'ERROR [application.stderr]', absent)
   const game = await inspect(second.view, 'gui_after_watch', absent)
-  assert.match(game, / \| at probe_frame \(fixture:1:1\)$/)
+  assert.match(game, /INFO \[graphics\.vulkan\.loader\] .*gui_after_watch\.json$/)
   assert.match(game, canonicalLine)
-  // 错误等级来自游戏探针的 stderr 正文，不由验收脚本另行提交。
-  assert.match(game, / ERROR \[/)
+  // 不能靠丢弃整条错误通过隐私断言：真实 stderr 的错误等级仍须可见。
+  assert.doesNotMatch(await second.view.run(`document.querySelector('#live-log-events').textContent`), privateValues)
   // 游戏在设置页退出时也要收到一条公共错误通知；诊断号不依赖首页状态。
   const diagnosis = await gameFailure(page)
   // 游戏命令非零退出时仍须独立显示具体的采集异常，不能在业务错误里吞掉。
@@ -203,17 +195,20 @@ async function exercise(cdp, page, { logs }, terminal) {
   assert.ok(saved.lines.includes(frontend))
   assert.ok(saved.lines.includes(game))
   const args = saved.lines.find(line => line.includes('INFO [application.launch] argv[')
-    && line.includes('"-windowed" "--token=gui-test-private-value"'))
-  const environment = saved.lines.find(line => line.includes('INFO [application.launch] env[') && line.includes('PROBE_MODE="1"'))
-  assert.ok(args, '会话文件应显示实际启动参数')
-  assert.ok(environment, '会话文件应显示实际生效的环境')
+    && line.includes('"-windowed"'))
+  const environment = saved.lines.find(line => line.includes('INFO [application.launch] env[') && line.includes('PROBE_MODE'))
+  assert.ok(args, '会话文件应保留安全启动参数')
+  assert.ok(environment, '会话文件应保留环境诊断')
+  assert.doesNotMatch(saved.lines.join('\n'), privateValues, '会话文件不能保存合成凭据')
   assert.ok(saved.lines.includes(repeated))
   await until(() => {
     const lines = terminal().split('\n')
     return [frontend, game, repeated, credential, args, environment].every(line => lines.includes(line))
   }, '终端中的同一批规范日志行')
+  assert.doesNotMatch(terminal(), privateValues, '终端不能显示合成凭据')
 
-  await inspectHistory(second.view, saved, game, credential, args, environment)
+  // 历史缺少本次启动上下文，旧命令页可比实时更保守；普通诊断和驱动路径仍可排查。
+  await inspectHistory(second.view, saved, frontend, game, repeated)
   // 返回 Dock 后不得再渲染同一次失败，通知消失也不影响按诊断号查日志。
   await page.click('.titlebar__nav a:first-child')
   await until(() => page.run(`Boolean(document.querySelector('.home .launch-bar'))`), '返回游戏首页')
@@ -223,7 +218,8 @@ async function exercise(cdp, page, { logs }, terminal) {
   await page.click(launchButton)
   await gameFailure(page, diagnosis)
   const burst = await until(() => diskLog(logs, 'gui_after_capture_disabled'), '关闭原始捕获后仍交付统一日志')
-  const numbers = burst.lines.flatMap(line => line.match(/WARNING \[application\.stdout\] warning: gui_game_burst_(\d+)$/)?.slice(1).map(Number) ?? [])
+  assert.doesNotMatch(burst.lines.join('\n'), privateValues, '关闭原始捕获不能放宽普通日志的保护')
+  const numbers = burst.lines.flatMap(line => line.match(/INFO \[graphics\.vulkan\.loader\] .*\/gui_game_burst_(\d+)\.json$/)?.slice(1).map(Number) ?? [])
   assert.deepEqual(numbers, Array.from({ length: 96 }, (_, i) => i + 1), '实际游戏突发输出逐条落盘，不缺号、不重号且同级有序')
   await verifyRawLogs(logs)
   // 从游戏编辑器打开同一个窗口，不重置正在浏览的历史或关闭编辑器。
@@ -262,12 +258,12 @@ try {
   // 先配置临时工作区再打开窗口，避免依赖首屏已缓存的游戏名称。
   const fixture = settingsOnly ? undefined : await seedGame(env)
   if (fixture) await exerciseInterruption(probeEnvironment(await mkdtemp(join(home, 'writer-')), root), diskLog)
-  electron = spawn(process.env.SSMT4_TEST_ELECTRON || 'electron',['--ozone-platform=x11','--disable-background-networking','--remote-debugging-pipe',root],{env:desktopEnv,stdio:['ignore','ignore','pipe','pipe','pipe']})
+  const { child, cdp } = await probeWindow(root, desktopEnv, 'pipe')
+  electron = child
   // 失败时只附有限的宿主诊断，不把日志正文持续复制到测试终端。
   let tail = ''
   electron.stderr.setEncoding('utf8').on('data', chunk => { tail = (tail + chunk).slice(-64 * 1024) })
   electron.once('exit', code => { if (code) console.error(tail.slice(-4096)) })
-  const cdp = connectDesktop(electron)
   // 窗口可能先创建 about:blank；只附着加载了打包页面的目标，以免观察早期空文档。
   const target = await until(async ()=>(await cdp('Target.getTargets')).targetInfos.find(i=>i.type==='page' && i.url.startsWith('file:')),'Electron 静态页面')
   const { sessionId } = await cdp('Target.attachToTarget',{targetId:target.targetId,flatten:true})
@@ -283,7 +279,7 @@ try {
   await capture(page, process.argv[3])
   if (fixture) {
     await exercise(cdp, page, fixture, () => tail)
-    console.log('通过：在设置中开启可保存两路原始游戏输出，关闭后再次启动未新增文件；统一日志的实时和历史行为不变。')
+    console.log('通过：实际游戏收到原参数和环境；终端、实时、会话文件和受管历史不含夹具凭据，私有原始输出逐字一致。')
   } else {
     console.log('通过：真实日志设置页显示默认值，自定义设置可保存并重读。')
   }

@@ -6,6 +6,7 @@ use super::{
 };
 use crate::server::{
     download::Integrity,
+    filesystem::storage_volume,
     game_install::{ExternalUpdateMedia, transfer::Disposition},
     migoto::downloads::Frozen as Migoto,
 };
@@ -41,31 +42,27 @@ impl Kind {
     }
 }
 
-// 同一缓存根混有不同父日志，不能用另一业务的解析器替代原计划。
-pub(super) enum RecoveredPlan {
-    Game(Frozen),
-    Migoto(Migoto),
-    Update(Box<ExternalUpdateMedia>),
-}
+// 同一缓存根混有不同父日志。恢复后只访问共用的成员计划接口。
+pub(super) struct RecoveredPlan(Box<dyn MemberPlan>);
 
 impl RecoveredPlan {
     fn load(root: &std::path::Path, parent: i64, owner: &Owner) -> io::Result<Self> {
         let loaded = match (owner.migoto, owner.external_update) {
-            (false, false) => Frozen::load(root, parent).map(Self::Game),
-            (true, false) => Migoto::load(root, parent).map(Self::Migoto),
-            (false, true) => ExternalUpdateMedia::recover(root, parent).map(|media| Self::Update(Box::new(media))),
+            (false, false) => Frozen::load(root, parent).map(Self::from_plan),
+            (true, false) => Migoto::load(root, parent).map(Self::from_plan),
+            (false, true) => ExternalUpdateMedia::recover(root, parent).map(Self::from_plan),
             (true, true) => Err(invalid("子传输归属类别冲突")),
         };
         // 父凭据不能恢复时由对账层隔离该成员。
         loaded.map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
+    fn from_plan(plan: impl MemberPlan + 'static) -> Self {
+        Self(Box::new(plan))
+    }
+
     fn plan(&self) -> &dyn MemberPlan {
-        match self {
-            Self::Game(plan) => plan,
-            Self::Migoto(plan) => plan,
-            Self::Update(plan) => plan.as_ref(),
-        }
+        self.0.as_ref()
     }
 }
 
@@ -75,7 +72,7 @@ impl TransferJournal {
         self.update(key, |record| {
             let old = record.retired.as_ref().ok_or_else(|| invalid("旧暂存凭据缺失"))?;
             let target = Target::anchor(&record.path)?;
-            if target.location()? != record.location || record.game.is_none() {
+            if !target.matches_location(&record.location)? || record.game.is_none() {
                 return Err(invalid("旧暂存父目录已被替换"));
             }
             // 删除失败时仍保留回执供恢复重试，不遗忘旧文件身份。
@@ -181,7 +178,7 @@ impl TransferJournal {
         let frozen = plans.as_ref().expect("已固定父计划").plan();
         Self::check_member((frozen, slot), record, spec)?;
         let parent = frozen.destination(slot.member, false).map_err(|_| invalid("子传输原始父目录不可用"))?;
-        if identity(&parent)? != record.location.0 {
+        if !storage_volume::matches(&parent, record.location.0)? {
             return Err(invalid("子传输父目录已被替换"));
         }
         // 发布已过屏障时只能对账文件，后到的取消不回滚 rename。
@@ -255,6 +252,7 @@ pub(super) fn check_request(actual: &DownloadSpec, expected: &DownloadSpec, lega
         || actual.expected_length != expected.expected_length
         || actual.sha256 != expected.sha256
         || actual.md5 != expected.md5
+        || actual.source_range != expected.source_range
         || actual.chunks.is_some()
         || actual.bytes_per_second.is_some()
     {
@@ -286,7 +284,7 @@ pub(super) fn check_publication((record, spec): (&Record, &DownloadSpec), file: 
     let matches_request =
         Some(p.length) == spec.expected_length && p.integrity == integrity && spec.sha256.is_none_or(|hash| hash == p.digest);
     // 同长度的替代物不能冒领已有发布记录，即使内容和原件完全相同。
-    if record.stage.as_ref().map(|s| s.data) != Some(identity(file)?) || !matches_request {
+    if !record.stage_matches(file)? || !matches_request {
         return Err(invalid("私有成员不是本次发布的对象"));
     }
     Ok(p)

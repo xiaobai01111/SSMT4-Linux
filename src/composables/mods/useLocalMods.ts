@@ -1,5 +1,6 @@
 import { handledFailure } from '@/diagnostics/operations'
 import { showNotification } from '@/features/feedback/notifications'
+import { gameErrorKey } from '@/features/games/error'
 import type { MigotoBridge, ModOperation } from '@/features/mods/migoto'
 import type { GameModSummary, LocalModEntry } from '@/features/mods/model'
 import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
@@ -20,15 +21,26 @@ export function useLocalMods(bridge: MigotoBridge | undefined, selected: Compute
     const target = selected.value?.importer
     return target?.taskId ? `${target.gameId}:${target.taskId}` : ''
   })
+  const blockedTarget = ref('')
+  const localModBlocked = computed(() => !!targetKey.value && blockedTarget.value === targetKey.value)
   let revision = 0
   let readRevision = 0
   let refreshAfterChange = false
 
-  /** 向宿主分派单次本地 Mod 操作，并验证响应回来时目标任务未切换。 */
+  // 两类操作共用故障翻译；只有列表轮询会合并重复的诊断。
+  function reportFailure(cause: unknown, { gameId, taskId, polling, issue, fallback }: {
+    gameId: string, taskId: string, polling?: boolean, issue?: string, fallback: string
+  }) {
+    const notice = issue ? t(issue) : cause instanceof Error && cause.cause ? cause.message : t(fallback)
+    const message = handledFailure('migoto_read', cause, { gameId, taskId, polling, notice })
+    showNotification('error', t('mods.local.title'), message)
+  }
+
+  /** 向宿主分派操作；仅在可能部分写入的失败后要求重新扫描。 */
   async function run(operation: ModOperation) {
     const target = selected.value?.importer
     const task = target?.taskId
-    if (!bridge || !target || !task) return true
+    if (!bridge || !task) return false
     const { gameId } = target
     const request = ++revision
     const key = targetKey.value
@@ -37,19 +49,19 @@ export function useLocalMods(bridge: MigotoBridge | undefined, selected: Compute
     const polling = operation.kind === 'list'
     try {
       const reply = await bridge.mods(gameId, task, operation)
-      if (!current() || reply === null) return true
+      if (!current() || reply === null) return false
       if (!Array.isArray(reply)) throw new Error(reply.error, { cause: reply })
       entries.value[task] = reply
+      blockedTarget.value = ''
     } catch (cause) {
-      if (!current()) return true
-      const message = handledFailure('migoto_read', cause, {
-        gameId, taskId: task, polling,
-        notice: cause instanceof Error && cause.cause ? cause.message : t('mods.local.failed'),
-      })
-      showNotification('error', t('mods.local.title'), message)
-      return false
+      if (!current()) return false
+      const issue = gameErrorKey(cause)
+      const blocked = issue === 'migoto.workspace.bodyConflict'
+      if (blocked) blockedTarget.value = key
+      reportFailure(cause, { gameId, taskId: task, polling, issue, fallback: 'mods.local.failed' })
+      return !blocked
     }
-    return true
+    return false
   }
 
   /** 重新扫描受管本地 Mod 目录，并保留最后一次并发读盘的忙碌状态。 */
@@ -75,7 +87,7 @@ export function useLocalMods(bridge: MigotoBridge | undefined, selected: Compute
     changing.value = true
     try {
       // 批量操作失败也可能已经改变磁盘，补读一次真实目录。
-      if (!await run(operation)) refreshAfterChange = true
+      if (await run(operation)) refreshAfterChange = true
     } finally {
       changing.value = false
       if (refreshAfterChange) await refreshLocalMods()
@@ -86,17 +98,16 @@ export function useLocalMods(bridge: MigotoBridge | undefined, selected: Compute
   async function openModFolder(entry?: LocalModEntry): Promise<string> {
     const target = selected.value?.importer
     const task = target?.taskId
-    if (!bridge || !target || !task) return ''
+    if (!bridge || !task) return ''
+    const key = targetKey.value
     try {
       const reply = await bridge.openModFolder(target.gameId, task, entry?.id)
       if ('error' in reply) throw new Error(reply.error, { cause: reply })
       return reply.path
     } catch (cause) {
-      const message = handledFailure('migoto_read', cause, {
-        gameId: target.gameId, taskId: task,
-        notice: cause instanceof Error && cause.cause ? cause.message : t('mods.local.openFolderFailed'),
-      })
-      showNotification('error', t('mods.local.title'), message)
+      const issue = gameErrorKey(cause)
+      if (issue === 'migoto.workspace.bodyConflict' && key === targetKey.value) blockedTarget.value = key
+      reportFailure(cause, { gameId: target.gameId, taskId: task, issue, fallback: 'mods.local.openFolderFailed' })
       return ''
     }
   }
@@ -110,5 +121,5 @@ export function useLocalMods(bridge: MigotoBridge | undefined, selected: Compute
     revision++
     refreshAfterChange = false
   })
-  return { localModBusy, refreshLocalMods, changeLocalMods, openModFolder }
+  return { localModBusy, localModBlocked, refreshLocalMods, changeLocalMods, openModFolder }
 }

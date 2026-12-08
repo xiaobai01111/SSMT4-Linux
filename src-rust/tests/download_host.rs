@@ -30,6 +30,7 @@ fn launch(fx: &Fixture, mode: &str) -> io::Result<Host> {
     let child = Command::new(executable)
         .args(["--exact", "public_host_entry", "--nocapture"])
         .env("HOME", fx.path("home"))
+        .env_remove("SSMT4_WORKTREE_RESOURCES")
         .env("XDG_CONFIG_HOME", fx.path("legacy"))
         .env("SSMT4_TEST_DOWNLOAD_PHASE", mode)
         .env("SSMT4_TEST_DOWNLOAD_SOURCE", fx.url(0, "/crash"))
@@ -49,6 +50,16 @@ fn public_host_entry() -> TestResult {
     if mode == "contended" {
         let opened = DownloadManager::new();
         assert!(matches!(opened,Err(DownloadError::Io(e)) if e.kind()==io::ErrorKind::WouldBlock));
+        return Ok(());
+    }
+    if mode == "attest" {
+        return Ok(DownloadManager::new()?.shutdown()?);
+    }
+    if mode == "wrong-root" {
+        let Err(DownloadError::Io(error)) = DownloadManager::new() else {
+            panic!("同名替代根未被识别");
+        };
+        assert_eq!(ssmt4_linux::UiIssue::from_io(&error).map(|issue| issue.code), Some("STORAGE_VOLUME_CHANGED"));
         return Ok(());
     }
     // 后来启动的 Rust 宿主可通过常驻服务入口读取持久终态。
@@ -211,6 +222,70 @@ fn paused_host_preserves_intent_after_sigkill_and_reacquires_service_lock() -> T
 #[test]
 fn ordered_shutdown_preserves_running_intent_and_releases_the_store() -> TestResult {
     crash_at_checkpoint("shutdown")
+}
+
+#[test]
+fn replaced_download_roots_leave_no_locks_cache_or_settings_migration() -> TestResult {
+    for role in ["data", "config"] {
+        let fx = Fixture::new("{}")?;
+        let home = fx.path("home");
+        fs::create_dir(&home)?;
+        let command = || {
+            let mut command = Command::new(env!("CARGO_BIN_EXE_ssmt4-linux"));
+            command
+                .env("HOME", &home)
+                .env("XDG_CONFIG_HOME", fx.path("legacy"))
+                .env_remove("SSMT4_WORKTREE_RESOURCES")
+                .env_remove("SSMT4_DESKTOP_PORT")
+                .current_dir(fx.path(""));
+            command
+        };
+        let storage = |args: &[&str]| -> TestResult {
+            let output = command().args(args).output()?;
+            assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+            Ok(())
+        };
+        let selected = fx.path("selected");
+        fs::create_dir(&selected)?;
+        storage(&["ui-storage", "set", role, selected.to_str().unwrap()])?;
+        storage(&["storage-bootstrap"])?;
+        assert!(launch(&fx, "attest")?.0.wait()?.success());
+        let parked = fx.path("original");
+        let moved = fs::rename(&selected, &parked);
+        moved?;
+        fs::create_dir(&selected)?;
+        let old_settings = b"version=1\nlocale=fr\n";
+        let config = if role == "data" { selected.join("config") } else { selected.clone() };
+        fs::create_dir_all(&config)?;
+        // 替换卷中的旧设置是负对照，拒绝时不能顺手做配置迁移。
+        let written = fs::write(config.join("global.conf"), old_settings);
+        written?;
+        assert!(launch(&fx, "wrong-root")?.0.wait()?.success());
+        let denied = command()
+            .arg("download-center-host")
+            .env("SSMT4_NATIVE_LOG_PIPE", fx.path("unused-log-pipe"))
+            .env("SSMT4_OPERATION_ID", "00000000-0000-0000-0000-000000000007")
+            .output()?;
+        assert!(!denied.status.success() && denied.stdout.is_empty());
+        let errors = String::from_utf8_lossy(&denied.stderr);
+        assert!(
+            errors
+                .lines()
+                .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+                .any(|event| event["kind"] == "businessError" && event["errorCode"] == "STORAGE_VOLUME_CHANGED"),
+            "{errors}"
+        );
+        assert!(!selected.join("download.lock").exists());
+        assert!(!selected.join("cache").exists());
+        let retained = fs::read(config.join("global.conf"))?;
+        assert_eq!(retained, old_settings);
+        assert_eq!(fs::read_dir(config)?.count(), 1);
+        fs::remove_dir_all(&selected)?;
+        let restored = fs::rename(parked, selected);
+        restored?;
+        assert!(launch(&fx, "attest")?.0.wait()?.success());
+    }
+    Ok(())
 }
 
 // 三类真实组件安装分别停在解包和发布边界验证盘点，最后复验自动回收。

@@ -1,33 +1,51 @@
 import { execFile } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { promisify } from 'node:util'
+import { severeLogLevel } from './log-wire.mjs'
 
 const execute = promisify(execFile)
+
+// V8 的 JSON 语法错误可能引用回执正文；调用方仍单独校验业务回执的形状。
+export function parseNativeReply(raw) {
+  try { return JSON.parse(raw) } catch { throw new Error('原生助手返回了无效 JSON') }
+}
 
 export function helperEnv(id, overrides) {
   return { ...process.env, ...overrides, SSMT4_NATIVE_LOG_PIPE: '1', SSMT4_OPERATION_ID: id }
 }
 
+function parseHelperLine(line) {
+  try { return JSON.parse(line) } catch { /* 跳过非协议输出，不把原文交给页面。 */ }
+}
+
+function nativeFailure(item) {
+  // 警告也可能带原因，但不能用它覆盖本次操作的真实故障。
+  if (severeLogLevel(item.level) && typeof item.cause === 'string') return item
+}
+
 function helperDetails(stderr, id) {
   let native, issue
+  if (typeof id !== 'string') return { native }
   // 只接受本次操作最后一条原生错误；其后的普通 stderr 不能抹掉已收到的诊断。
   for (const line of String(stderr).slice(-65536).trimEnd().split('\n').reverse()) {
-    try {
-      const item = JSON.parse(line)
-      if (item?.operationId !== id) continue
-      if (!native && item.level === 'ERROR' && typeof item.cause === 'string') native = item
-      if (!issue && item.kind === 'businessError') issue = businessFailure(item)
-      if (native && issue) break
-    } catch { /* 跳过非协议输出，不把原文交给页面。 */ }
+    const item = parseHelperLine(line)
+    if (item?.operationId !== id) continue
+    native ??= nativeFailure(item)
+    issue ??= businessFailure(item)
+    if (native && issue) break
   }
   return { native, ...issue }
 }
 
+function validParams(params) {
+  return params !== null && typeof params === 'object' && !Array.isArray(params)
+    && Object.values(params).every(value => typeof value === 'string')
+}
+
 // 错误码和参数会跨 IPC 用于界面翻译，不把非协议标识或任意对象交给页面。
-function businessFailure({ errorCode, errorParams }) {
-  if (typeof errorCode !== 'string' || !/^[A-Z][A-Z0-9_]*$/.test(errorCode)) return
-  if (errorParams !== undefined && (!errorParams || typeof errorParams !== 'object'
-    || Array.isArray(errorParams) || Object.values(errorParams).some(value => typeof value !== 'string'))) return
+function businessFailure({ kind, errorCode, errorParams }) {
+  if (kind !== 'businessError' || typeof errorCode !== 'string' || !/^[A-Z][A-Z0-9_]*$/.test(errorCode)) return
+  if (errorParams !== undefined && !validParams(errorParams)) return
   return { errorCode, errorParams }
 }
 

@@ -10,10 +10,15 @@ process.stdout.write('[error] HTTP request rejected\n  Authorization: Bearer syn
 if (process.env.SSMT4_TEST_PROCESS_OUTPUT === 'auth') {
   // 覆盖 consola 的两种输出。授权码延后到达，跨过宿主合并多行日志的等待时间。
   for (const [left, right, token] of [[' > ', '', 'FakeConsoleA1234'], [' │  ', '  │', 'FakeConsoleU5678']]) {
+    // 授权盒紧随上一条故障，浏览器描述不能误归到该故障的续行。
+    process.stdout.write(left + 'A browser is requesting permissions of writing files and running commands from the DevTools UI.' + right + '\n')
+    process.stdout.write(left + 'private-browser-description' + right + '\n')
     process.stdout.write(left + 'http://127.0.0.1:3000/__nuxt_devtools__/auth?token=' + token + right + '\n')
     process.stdout.write(left + 'Or manually copy and paste the following token:' + right + '\n')
+    process.stdout.write(left + right + '\n')
     await delay(120)
-    process.stdout.write(left + token + right + '\n')
+    process.stdout.write(left + token.slice(0, 4))
+    process.stdout.write(token.slice(4) + right + '\n')
   }
   process.stdout.write('[error] after permission requests\n')
 }

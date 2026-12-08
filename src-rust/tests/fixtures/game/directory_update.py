@@ -24,14 +24,14 @@ def body(fx, entry):
     return root
 
 
-def status(host):
-    return host.value('gameStatus', gameId=GAME)['externalUpdate']
+def status(host, game=GAME):
+    return host.value('gameStatus', gameId=game)['externalUpdate']
 
 
-def phase(host, *phases):
+def phase(host, *phases, game=GAME):
     # 异步失败立即报出宿主诊断，不把超时当成预期的失败结果。
     terminal = {*phases, 'failed', 'interrupted'}
-    row = until(lambda: status(host), lambda r: r and r['phase'] in terminal)
+    row = until(lambda: status(host, game), lambda r: r and r['phase'] in terminal)
     assert row['phase'] in phases, row
     assert 'progress' not in row, row  # 终态和重开后的中断不能重放旧工人的活动样本。
     return row
@@ -39,7 +39,7 @@ def phase(host, *phases):
 
 def check(host, key, quality='tree'):
     host.value(CHECK, **key, quality=quality)
-    return phase(host, 'ready', 'complete')
+    return phase(host, 'ready', 'complete', game=key['gameId'])
 
 
 def selection(host, root):
@@ -47,10 +47,11 @@ def selection(host, root):
     return {'gameId': GAME, 'jobId': imported['jobId']}
 
 
-def preview(host, key, quality):
+def preview(host, key, expected_release):
+    quality, version = expected_release
     # 从公开分页 API 取得确认清单，不直接读宿主保留的本地预像。
     row = check(host, key, quality)
-    assert row['quality'] == quality and row['version'] == '1.0', row
+    assert row['quality'] == quality and row['version'] == version, row
     attempt = {**key, 'token': row['token']}
     files = host.value(PAGE, **attempt, offset=0)
     changes = {item['path']: item['kind'] for item in files['items']}
@@ -60,11 +61,11 @@ def preview(host, key, quality):
 
 def assert_updated(host, subject, files):
     key, root = subject
-    phase(host, 'complete')
+    phase(host, 'complete', game=key['gameId'])
     for name, expected in files.items():
         assert (root / name).read_bytes() == expected, name
     assert (root / 'save.dat').read_bytes() == b'not in target'
-    state = host.value('gameStatus', gameId=GAME)
+    state = host.value('gameStatus', gameId=key['gameId'])
     assert state['installed'] is None and state['imported']['jobId'] == key['jobId']
     assert Path(state['imported']['prefix']).is_dir()
     assert state['imported']['root'] == str(root)
@@ -80,7 +81,7 @@ def file_update(fx):
     original = (root / keep).stat().st_ino
     with fx.host() as host:
         key = selection(host, root)
-        attempt, changes, size = preview(host, key, 'tree')
+        attempt, changes, size = preview(host, key, ('tree', '1.0'))
         assert changes == {ENTRY: 'replace', '媒体/CursorHi@1.25x.png': 'add', '空 文件.txt': 'add'}
         assert size == sum(len(TREE[name]) for name in changes)
         # 预览不读下载服务，也不写新文件；所有正文写入必须有这次确认。
@@ -102,7 +103,7 @@ def sophon_update(fx):
     with fx.host() as host:
         expected = {'Data/a.bin': data, 'Voice/b.bin': data}
         key = selection(host, root)
-        attempt, changes, size = preview(host, key, 'blocks')
+        attempt, changes, size = preview(host, key, ('blocks', '1.0'))
         assert changes == dict.fromkeys(expected, 'add')
         # 索引覆盖正文与选定语音；相同压缩块只计一次流量。
         assert size == len(frame(data))
@@ -128,14 +129,14 @@ def conflicts(fx):
     with fx.host() as host:
         key = selection(host, root)
         first = check(host, key)
-        attempt, _, _ = preview(host, key, 'tree')
+        attempt, _, _ = preview(host, key, ('tree', '1.0'))
         # 同一任务的第二次检查也必须换代，不能用旧令牌写入新选择。
         refuse(host, APPLY, {**key, 'token': first['token']})
         # 两个都是真实的普通文件，不通过符号链接触发更简单的拒绝路径。
         (root / ENTRY).write_bytes(b'edit after preview')
         conflict(host, attempt)
         assert (root / ENTRY).read_bytes() == b'edit after preview'
-        attempt, _, _ = preview(host, key, 'tree')
+        attempt, _, _ = preview(host, key, ('tree', '1.0'))
         detached = root.rename(root.with_name('原盘脱离'))
         # 在同路径放一份空替身，确保宿主依据目录身份而不是字符串发布。
         root.mkdir(mode=0o700)
@@ -171,7 +172,7 @@ def restart_update(fx):
     root = body(fx, TREE[ENTRY])
     with fx.host() as host:
         key = selection(host, root)
-        attempt, _, transfer_size = preview(host, key, 'tree')
+        attempt, _, transfer_size = preview(host, key, ('tree', '1.0'))
         host.value(APPLY, **attempt)
         until((fx.http / 'body.reached').exists)
         # 测试源把响应停在中途；套接字必须暴露真实字节，而不是等到整个资产完成。
@@ -200,7 +201,7 @@ def integrity(fx):
     root = body(fx, original)
     with fx.host() as host:
         key = selection(host, root)
-        attempt, _, _ = preview(host, key, 'digest')
+        attempt, _, _ = preview(host, key, ('digest', '1.0'))
         host.value(APPLY, **attempt)
         error = phase(host, 'failed', 'interrupted')
         assert error['error'] and (root / ENTRY).read_bytes() == original
@@ -214,7 +215,7 @@ def corrected_entry(fx):
     with fx.host() as host:
         original = bind(host, root, moved.name)
         key = {'gameId': GAME, 'jobId': original['jobId']}
-        attempt, changes, _ = preview(host, key, 'tree')
+        attempt, changes, _ = preview(host, key, ('tree', '1.0'))
         # 更新的是发布正文，而非用官方入口替换先前手动选定的主程序。
         assert changes[ENTRY] == 'add' and moved.name not in changes
         host.value(APPLY, **attempt)

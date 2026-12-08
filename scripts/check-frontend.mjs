@@ -21,8 +21,8 @@ function check(name, command, args, options = {}) {
 
 function quality() {
   const filename = join(reports, 'quality.json')
-  // 使用 shell 重定向原始 JSON，分析器和报告文件打开失败都保留非零退出状态。
-  const args = ['-c', 'exec fuck-u-code analyze . --format json > "$1"', 'quality', filename]
+  // 前后端共用锁定的分析器；安装输出留在 stderr，不能混入原始报告。
+  const args = ['-c', 'exec sh scripts/checks/quality-tool.sh analyze . --format json > "$1"', 'quality', filename]
   if (!check('代码质量分析', 'sh', args)) return
   check('代码质量门禁', 'jq', ['-ers', '-f', 'scripts/checks/quality-gate.jq', filename])
 }
@@ -53,10 +53,12 @@ function integrationTests() {
   // 探针固定读取 .output/public 和 target/debug，使用相同的构建路径。
   if (!check('Nuxt 静态构建', pnpm, ['generate'])) return null
   if (!check('桌面测试宿主构建', 'cargo', ['build', '--locked', '--bin', 'ssmt4-linux', '--target-dir', 'target'])) return null
-  const passed = check('桌面集成与渲染性能', node, ['scripts/checks/desktop/test-live-logs.mjs'], {
+  const startup = check('桌面启动不超过 3 秒', node, ['scripts/checks/desktop/test-metadata-recovery.mjs', '--startup'])
+  const logs = check('桌面集成与渲染性能', node, ['scripts/checks/desktop/test-live-logs.mjs'], {
     env: { ...process.env, SSMT4_TEST_LOG_SETTINGS_ONLY: '0' },
   })
-  return { passed: Number(passed), failed: Number(!passed), skipped: 0 }
+  const passed = Number(startup) + Number(logs)
+  return { passed, failed: 2 - passed, skipped: 0 }
 }
 
 function testReport(file) {

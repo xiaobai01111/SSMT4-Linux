@@ -1,8 +1,28 @@
 """安装错误应保留能定位的现场，不能把下载完毕、半个卷或替换的 inode 当作成功。"""
 
+from contextlib import contextmanager
+from stat import S_IMODE
+
 from support.diagnostics import diagnostic_host, diagnostics
 from support.host import until
 from game.seed import ENTRY, GAME, TREE, release, seed
+
+
+@contextmanager
+def denied(node):
+    mode = S_IMODE(node.stat().st_mode)
+    node.chmod(0)
+    try:
+        # 断言内核真的拒绝了读取；仅写 chmod 不能证明宿主看到了 EACCES。
+        try:
+            stream = node.open('rb')
+        except PermissionError:
+            yield
+        else:
+            with stream:
+                raise AssertionError('权限故障未生效，请使用无 DAC 绕过能力的账户运行')
+    finally:
+        node.chmod(mode)
 
 
 def damaged(media, case):

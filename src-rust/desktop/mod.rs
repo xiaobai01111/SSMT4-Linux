@@ -1,10 +1,13 @@
 //! 桌面会话拥有 Electron、开发服务器和原生下载服务。网页开发模式直接交给 Nuxt CLI。
 
+pub(crate) mod business;
 pub(crate) mod metadata;
 use metadata::Round;
 mod output;
 mod process;
 mod shutdown;
+pub(crate) mod startup;
+pub(crate) mod window_signal;
 
 use output::ChildOutput;
 use process::Process;
@@ -14,6 +17,7 @@ use std::ffi::OsString;
 use std::io::{self, BufReader};
 use std::net::Shutdown as SocketShutdown;
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
@@ -98,18 +102,22 @@ fn reported_port(file: &Path) -> io::Result<Option<u16>> {
     Ok(Some(u16::from(port)))
 }
 
-fn electron_command((round, proton): (&Round, Option<&Path>)) -> io::Result<Command> {
-    // Chromium 在主脚本执行前就会定位档案，必须在派生进程前传入路径。
-    let mut profile_arg = OsString::from("--user-data-dir=");
-    profile_arg.push(&round.hello.profile);
-    let electron = match std::env::var_os("SSMT4_ELECTRON") {
+fn window_runtime() -> io::Result<OsString> {
+    Ok(match std::env::var_os("SSMT4_ELECTRON") {
         Some(path) if Path::new(&path).is_absolute() => path,
-        None if std::env::var_os("SSMT4_INSTALLED_LAUNCHER").is_none() => OsString::from("electron"),
+        None if std::env::var_os("SSMT4_INSTALLED_LAUNCHER").is_none() => ssmt4_linux::system_electron(Path::new(".")),
         _ => {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "SSMT4_ELECTRON 必须指定绝对路径"));
         }
-    };
-    let mut command = Command::new(electron);
+    })
+}
+
+fn electron_command((round, proton): (&Round, Option<&Path>), runtime: &std::ffi::OsStr) -> io::Result<(Command, UnixStream)> {
+    let mut profile_arg = OsString::from("--user-data-dir=");
+    profile_arg.push(&round.hello.profile);
+    let mut command = round.window_command(runtime)?;
+    let control = window_signal::arrange(&mut command)?;
+    // 派生进程只能使用本轮交付的档案、回执和资源，不能继承旧会话的标识。
     command
         .arg(profile_arg)
         .arg(".")
@@ -126,7 +134,7 @@ fn electron_command((round, proton): (&Round, Option<&Path>)) -> io::Result<Comm
     if let Some(socket) = proton {
         command.env(ssmt4_linux::proton::SOCKET, socket);
     }
-    Ok(command)
+    Ok((command, control))
 }
 
 /// 开发模式只交给 Electron 已确认的端口，静态模式使用应用内的文件入口。
@@ -136,30 +144,32 @@ fn desktop_session(
     context: (&Round, Option<&Path>),
 ) -> io::Result<()> {
     let (stop, logger) = session;
-    let mut command = electron_command(context)?;
-    // 终端可能在加载恢复记录或等待监听期间中断，此时无需再创建窗口。
-    if !window_ready(server.as_deref_mut(), stop, &mut command)? {
+    let runtime = window_runtime()?;
+    let (mut command, control) = electron_command(context, &runtime)?;
+    let development_port = if let Some(dev) = server.as_deref_mut() {
+        // 开发服务提前关闭时不创建窗口，监督者仍负责回收原有进程。
+        let Some(port) = dev.port(stop)? else { return Ok(()) };
+        command.env("SSMT4_DESKTOP_PORT", port.to_string());
+        if let Some(root) = ssmt4_linux::development_resources() {
+            command.env(ssmt4_linux::RESOURCE_ENV, root);
+        }
+        Some(port)
+    } else {
+        None
+    };
+    if stop.requested() {
         return Ok(());
     }
     // 每次启动独享一个请求路径，普通关窗和其他窗口无法沿用前次重启请求。
     let session = tempfile::tempdir()?;
     let restart = session.path().join("restart");
     command.env("SSMT4_RESTART_FILE", &restart);
-    let host = window_log_channel(&mut command, context.0.recovery())?;
-    ChildOutput::new("electron", logger).capture(command, |command| {
-        // start 消费命令并关闭父进程中的继承端，关窗后两条日志通道均可排空。
-        let mut window = Process::start(command, logger)?;
-        // 监督回调拥有窗口；即使展开栈也会先回收它，日志线程才会等待 EOF。
-        let watch = move || {
-            let result = watch_window(&mut window, server, stop);
-            // Electron 的退出钩子需要日志回执，必须在关闭宿主套接字前等待主进程。
-            window.finish(result)?;
-            Ok(stop.requested())
-        };
-        match host {
-            Some(stream) => receive_while(stream, logger, watch),
-            None => watch().map(drop),
-        }
+    let (host, peer) = UnixStream::pair()?;
+    // 日志读写套接字与关闭通知分开；日志 EOF 不能被解读为关窗请求。
+    command.stdin(Stdio::from(OwnedFd::from(peer))).env("SSMT4_LOG_SOCKET", "stdin");
+    business::with_service(&runtime, (development_port, context.0.hello.database_ready), |endpoint| {
+        command.env("SSMT4_DESKTOP_BUSINESS", endpoint);
+        run_window((command, control, host), server, (stop, logger))
     })?;
     if restart.try_exists()? {
         stop.request_restart();
@@ -167,28 +177,26 @@ fn desktop_session(
     Ok(())
 }
 
-fn window_ready(server: Option<&mut DevServer<'_>>, stop: &Shutdown, command: &mut Command) -> io::Result<bool> {
-    if let Some(dev) = server {
-        let Some(port) = dev.port(stop)? else {
-            return Ok(false);
+// 三者同属一个窗口：命令继承子端，监督者分别持有控制端和日志端。
+fn run_window(
+    (command, control, host): (Command, UnixStream, UnixStream),
+    server: Option<&mut DevServer<'_>>,
+    (stop, logger): (&Shutdown, &Logger),
+) -> io::Result<()> {
+    ChildOutput::new("electron", logger).capture(command, |command| {
+        // start 消费命令并关闭父进程中的继承端，关窗后两条日志通道均可排空。
+        let mut window = Process::start(command, logger)?;
+        window.attach_window(control);
+        // 监督回调拥有窗口；即使展开栈也会先回收它，日志线程才会等待 EOF。
+        let watch = move || {
+            let result = watch_window(&mut window, server, stop);
+            // Electron 的退出钩子需要日志回执，必须在关闭宿主套接字前等待主进程。
+            window.finish(result)?;
+            Ok(stop.requested())
         };
-        command.env("SSMT4_DESKTOP_PORT", port.to_string());
-        if let Some(root) = ssmt4_linux::development_resources() {
-            command.env(ssmt4_linux::RESOURCE_ENV, root);
-        }
-    }
-    Ok(!stop.requested())
-}
-
-// 受限窗口不启动日志客户端；向无人读取的套接字发送握手会把正常重启误判为断管。
-fn window_log_channel(command: &mut Command, recovery: bool) -> io::Result<Option<UnixStream>> {
-    if recovery {
-        command.stdin(Stdio::null()).env_remove("SSMT4_LOG_SOCKET");
-        return Ok(None);
-    }
-    let (host, peer) = UnixStream::pair()?;
-    command.stdin(Stdio::from(OwnedFd::from(peer))).env("SSMT4_LOG_SOCKET", "stdin");
-    Ok(Some(host))
+        // 捕获回调完成后才回收 stderr 线程，既不会截断关窗日志，也不会提前放锁。
+        receive_while(host, logger, watch)
+    })
 }
 
 // 独立管道用于有回执的页面事件，Chromium 原生诊断可以同时从 stderr 到达。
@@ -241,6 +249,44 @@ fn window_result(status: ExitStatus) -> io::Result<()> {
     if status.success() { Ok(()) } else { Err(io::Error::other(format!("Electron 已退出（{status}）"))) }
 }
 
+pub(super) fn run_rescue(stop: &Shutdown, logger: &Logger, failures: Option<u32>) -> io::Result<()> {
+    if stop.requested() {
+        return Ok(());
+    }
+    process::adopt_descendants()?;
+    let directory =
+        tempfile::Builder::new().prefix("ssmt4-rescue-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in("/tmp")?;
+    let profile = directory.path().join("profile");
+    std::fs::create_dir(&profile)?;
+    let receipt = directory.path().join("retry");
+    let token = uuid::Uuid::new_v4().to_string();
+    let mut profile_arg = OsString::from("--user-data-dir=");
+    profile_arg.push(&profile);
+    let mut command = Command::new(window_runtime()?);
+    let control = window_signal::arrange(&mut command)?;
+    // 救援入口不派生 Nuxt、业务服务、下载或原生磁盘日志，也不交付任何原布局路径。
+    command
+        .args([profile_arg.as_os_str(), std::ffi::OsStr::new("electron/desktop/startup-rescue/main.mjs")])
+        .stdin(Stdio::null())
+        .env("SSMT4_HOST_BINARY", std::env::current_exe()?)
+        .env("SSMT4_STARTUP_RESCUE", serde_json::to_string(&(failures, ssmt4_linux::BUILD_ID, &receipt, &token))?)
+        .env_remove(ssmt4_linux::proton::SOCKET)
+        .env_remove(ssmt4_linux::RESOURCE_ENV)
+        .env_remove("SSMT4_DESKTOP_BUSINESS")
+        .env_remove("SSMT4_DESKTOP_PORT")
+        .env_remove("ELECTRON_RUN_AS_NODE");
+    ChildOutput::new("electron", logger).capture(command, |command| {
+        let mut window = Process::start(command, logger)?;
+        window.attach_window(control);
+        let watched = watch_window(&mut window, None, stop);
+        window.finish(watched)
+    })?;
+    if std::fs::read(&receipt).is_ok_and(|bytes| bytes == token.as_bytes()) {
+        stop.request_restart();
+    }
+    Ok(())
+}
+
 /// 关窗和终端中断都先回收子进程，再让下载服务持久化并归还数据库锁。
 pub(super) fn run(develop: bool, session: (&Shutdown, &Logger), round: &Round) -> io::Result<()> {
     let (stop, logger) = session;
@@ -252,17 +298,48 @@ pub(super) fn run(develop: bool, session: (&Shutdown, &Logger), round: &Round) -
     let launch = |socket: Option<&Path>| {
         if develop { DevServer::run(stop, logger, (round, socket)) } else { desktop_session(None, session, (round, socket)) }
     };
-    if round.recovery() {
-        // 受限窗口不启动下载服务、安装套接字或业务初始化。
+    if !round.hello.database_ready {
         return launch(None);
     }
-    ssmt4_linux::with_download_service(|manager| {
+    launch_with_downloads(logger, launch)
+}
+
+fn launch_with_downloads(logger: &Logger, launch: impl Fn(Option<&Path>) -> io::Result<()>) -> io::Result<()> {
+    match ssmt4_linux::download::DownloadManager::new()
+        .map_err(io::Error::other)
+        .and_then(|manager| launch_served(&manager, logger, &launch))
+    {
+        Ok(result) => result,
+        Err(error) => {
+            let event = Event::new(Level::Warning, ("download", "service_unavailable"), "原生下载服务不可用")
+                .with_error("DOWNLOAD_SERVICE_UNAVAILABLE", &error);
+            let _ = logger.rust(event);
+            launch(None)
+        }
+    }
+}
+
+// 仅在套接字启动失败且窗口还没派生时回退；真正的窗口错误始终原样传给监督者。
+fn launch_served(
+    manager: &ssmt4_linux::download::DownloadManager,
+    logger: &Logger,
+    launch: impl FnOnce(Option<&Path>) -> io::Result<()>,
+) -> io::Result<io::Result<()>> {
+    let mut served = false;
+    let result = ssmt4_linux::proton::with_install_socket(manager, |socket| {
+        served = true;
         let event = Event::new(Level::Info, ("download", "service_ready"), "原生下载服务已就绪");
         let _delivered = logger.rust(event);
-        // 静态桌面只需捕获 Electron。开发会话还要等 Nuxt 的退出诊断全部交付。
-        ssmt4_linux::proton::with_install_socket(manager, |socket| launch(Some(socket)))
-    })
-    .map_err(io::Error::other)?
+        launch(Some(socket))
+    });
+    let closed = manager.shutdown().map_err(io::Error::other);
+    if served {
+        return Ok(result.and(closed));
+    }
+    if let Err(error) = closed {
+        let _ = logger.rust(Event::new(Level::Warning, ("download", "service_shutdown"), &error.to_string()));
+    }
+    result.map(Ok)
 }
 
 #[cfg(test)]

@@ -71,7 +71,7 @@ async function agrees(file, before, scratch) {
 
 function newLines(source, fresh) {
   source.fresh = fresh
-  source.lines = lineCapture(source.target, source.sink, fresh && source.kind === 'proton' ? protonHeader(source.plan) : undefined)
+  source.lines = lineCapture(source.target, source.sink, fresh && source.kind === 'proton' ? protonHeader(source.plan, source.sink.isPrivate) : undefined)
 }
 
 // 独立持有 O_PATH 的时间只覆盖身份检查与打开读端，之后只保留读句柄。

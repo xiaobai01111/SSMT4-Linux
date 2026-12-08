@@ -14,6 +14,7 @@
   --focus: light-dark(#604098, #cdb9fc);
   --hover: light-dark(#2526360c, #ffffff12);
   --selected: light-dark(#584a8617, #cdb9fc18);
+  --ease-enter: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 :root, :root[data-theme="dark"] {
@@ -130,4 +131,56 @@ a svg {
 
 .app-popover--menu a:hover {
   background: var(--hover);
+}
+
+/* 统一克制的桌面端入场与显影微动效；动画结束后 transform 归位为 none，避免干扰原生弹窗与固定定位层。 */
+@keyframes view-enter {
+  from {
+    opacity: 0.01;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes header-enter {
+  from {
+    opacity: 0;
+    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes content-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes delayed-hint-reveal {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* 首屏自动读取的文字/横幅提示与骨架屏共用 150ms 防闪阈值，保留无障碍节点但避免本地快读闪屏。 */
+.initial-loading-hint {
+  animation: delayed-hint-reveal 160ms ease-out 150ms both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .initial-loading-hint {
+    animation-duration: 0.01ms;
+  }
 }

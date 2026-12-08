@@ -1,6 +1,8 @@
 //! 只检查调用者明确指定的目标。程序参数逐项传给操作系统，库的构造和析构都在子进程内完成。
 
+mod electron;
 mod snapshot;
+pub use electron::system_electron;
 pub use snapshot::ui_system_dependencies;
 
 use super::{Dependency, Detection};

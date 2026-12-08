@@ -1,6 +1,7 @@
 //! 版本化管理协议区分实时游标、历史文件、存储配置和输出屏障。
 
 use super::{Logger, output, storage_policy::StoragePolicy};
+use crate::server::config::storage::{PUBLISHED_UNSYNCED, READ_ONLY};
 use serde::Deserialize;
 use serde_json::{Value, json, value::RawValue};
 use std::{
@@ -95,17 +96,30 @@ struct LogFile {
 pub(super) fn reply(result: io::Result<Value>, writer: &mut impl Write) -> io::Result<()> {
     let response = match result {
         Ok(value) => json!({"ok":true,"value":value}),
-        Err(error) => {
-            let kind = Failure::from(error.kind());
-            json!({"ok":false,"code":kind,"error":kind.to_string()})
-        }
+        Err(error) => error_response(&error),
     };
     let bytes = serde_json::to_vec(&response)?;
+    // 限制的是完整序列化正文；超限时只发送一个独立且可解析的应答帧。
     if bytes.len() >= REPLY_LIMIT {
         return writer.write_all(b"{\"ok\":false,\"error\":\"response too large\"}\n");
     }
     writer.write_all(&bytes)?;
     writer.write_all(b"\n")
+}
+
+fn error_response(error: &io::Error) -> Value {
+    if let Some(issue) = crate::UiIssue::from_io(error) {
+        // 两类已审查的错误可保留原提示，其他错误只交付稳定的业务原因键。
+        if matches!(issue.code, PUBLISHED_UNSYNCED | READ_ONLY) {
+            return json!({"ok":false,"code":issue.code,"error":error.to_string()});
+        }
+        if let Some(reason) = issue.volume_reason().or_else(|| crate::server::game_install::import_recovery::reason_key(error)) {
+            return json!({"ok":false,"code":issue.code,"error":reason});
+        }
+    }
+    // 未识别的 I/O 错误不应将底层路径带到控制平面。
+    let kind = Failure::from(error.kind());
+    json!({"ok":false,"code":kind,"error":kind.to_string()})
 }
 
 impl Logger {
@@ -152,4 +166,28 @@ fn strings(values: Vec<String>) -> Value {
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::{Mode, OFlags, open};
+    use std::fs::{self, File};
+
+    #[test]
+    fn policy_reply_preserves_published_but_unsynced_state() -> io::Result<()> {
+        let temp = tempfile::tempdir()?;
+        // O_PATH 可发布子项但不能同步目录；日志控制协议不能把此错误降成“未保存”。
+        let dir = File::from(open(temp.path(), OFlags::PATH | OFlags::DIRECTORY, Mode::empty())?);
+        let name = "log-storage.json";
+        let text = r#"{"enabled":false}"#;
+        let saved = crate::server::config::storage::replace((&dir, name.as_ref()), text);
+        let mut wire = Vec::new();
+        reply(saved.map(|()| Value::Null), &mut wire)?;
+        let report: Value = serde_json::from_slice(&wire)?;
+        assert_eq!(report["ok"], false);
+        assert_eq!(report["code"], PUBLISHED_UNSYNCED);
+        assert_eq!(fs::read_to_string(temp.path().join(name))?, text);
+        Ok(())
+    }
 }

@@ -1,8 +1,12 @@
 //! 正文摘要独立于下载媒介；Sophon 块的摘要不能替代重组后的整文件验证。
 
-use super::{super::invalid, Location, Preimage, Stamp, evidence::digest_at};
+use super::{
+    super::{invalid, sources::Sources},
+    Location, Preimage, Stamp,
+    evidence::digest_at,
+};
 use crate::server::game_install::{
-    manifest::{Asset, ChunkFile, Hash, Install, Plan},
+    manifest::{ChunkFile, Hash, Install, Plan},
     verification::matches_hex,
 };
 use sha2::{Sha256, digest::Output};
@@ -10,7 +14,7 @@ use std::{fs::File, io};
 
 // 借用计划，不再为每个目标复制镜像、路径或摘要。
 pub(in crate::server::game_install::external_update) enum Table<'a> {
-    Files(&'a [Asset]),
+    Files(Sources<'a>),
     Blocks(&'a [ChunkFile]),
 }
 
@@ -29,21 +33,25 @@ pub(in crate::server::game_install::external_update) struct Target<'a> {
 impl<'a> Table<'a> {
     pub fn new(plan: &'a Plan) -> io::Result<Self> {
         match &plan.install {
-            Install::Files {} => Ok(Self::Files(&plan.assets)),
+            Install::Files {} | Install::PatcherPak { .. } => Ok(Self::Files(Sources::new(plan))),
             Install::Blocks { files, .. } => Ok(Self::Blocks(files)),
-            _ => Err(invalid("外部更新只支持直接文件和冻结的 Sophon 正文")),
+            _ => Err(invalid("外部更新只支持直接文件、Sophon 和 PatcherPak 正文")),
         }
     }
 
     pub fn len(&self) -> usize {
         match self {
-            Self::Files(files) => files.len(),
+            Self::Files(files) => files.files(),
             Self::Blocks(files) => files.len(),
         }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (usize, Target<'a>)> + '_ {
-        (0..self.len()).filter_map(|index| self.member(index).map(|target| (index, target)))
+        let slots = match self {
+            Self::Files(files) => files.slots(),
+            Self::Blocks(files) => files.len(),
+        };
+        (0..slots).filter_map(|index| self.member(index).map(|target| (index, target)))
     }
 
     // 索引的命名域是最终文件表，不把 Sophon 传输块混进扫描范围。
@@ -51,11 +59,11 @@ impl<'a> Table<'a> {
         Some(match self {
             Self::Files(files) => {
                 let member = files.get(index)?;
-                let hash = match &member.hash {
+                let hash = match member.hash {
                     Hash::Md5(hash) => Sum::Md5(hash),
                     Hash::Sha256(hash) => Sum::Sha256(hash),
                 };
-                Target { path: &member.path, size: member.size, hash }
+                Target { path: member.path, size: member.size, hash }
             }
             Self::Blocks(files) => {
                 let member = files.get(index)?;

@@ -1,21 +1,12 @@
 <script setup lang="ts">
+import { markRaw, type Component } from 'vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import GeneralSettings from '@/components/settings/general/GeneralSettings.vue'
-import DependencyCheckSettings from '@/components/settings/general/DependencyCheckSettings.vue'
-import DownloadConfigSettings from '@/components/downloads/DownloadConfigSettings.vue'
 import AppearanceSettings from '@/components/settings/appearance/AppearanceSettings.vue'
-import ProtonSettings from '@/components/settings/proton/ProtonSettings.vue'
-import MigotoSettings from '@/components/settings/migoto/MigotoSettings.vue'
-import ResourceCheckSettings from '@/components/settings/maintenance/ResourceCheckSettings.vue'
-import CacheManagementSettings from '@/components/settings/maintenance/cache/CacheManagementSettings.vue'
-import VersionCheckSettings from '@/components/settings/maintenance/VersionCheckSettings.vue'
-import DataRecoverySettings from '@/components/settings/maintenance/DataRecoverySettings.vue'
+import GeneralSettings from '@/components/settings/general/GeneralSettings.vue'
+import SettingsPageSkeleton from '@/components/settings/shared/SettingsPageSkeleton.vue'
 import { usePreferencesStore } from '@/stores/preferences'
-import SystemInfoSettings from '@/components/settings/system/SystemInfoSettings.vue'
-import LogConfig from '@/components/settings/diagnostics/LogConfig.vue'
 
 const recoveryPage = { id: 'data-recovery', label: 'settings.navigation.dataRecovery' } as const
-const recovery = useState<boolean>('metadata-recovery', () => false)
 
 // 子项标识用于设置页的深链接，调整显示名称或分组时仍可沿用原地址。
 const groups = [
@@ -53,12 +44,43 @@ const groups = [
   },
 ] as const
 
+type PageId = (typeof groups)[number]['children'][number]['id']
+type ComponentKey = Exclude<PageId, 'dxvk' | 'vkd3d'>
+
+const syncComponents: Partial<Record<ComponentKey, Component>> = {
+  appearance: AppearanceSettings,
+  general: GeneralSettings,
+}
+
+const asyncLoaders: Record<Exclude<ComponentKey, 'appearance' | 'general'>, () => Promise<{ default: Component }>> = {
+  'download-config': () => import('@/components/downloads/DownloadConfigSettings.vue'),
+  'dependency-check': () => import('@/components/settings/general/DependencyCheckSettings.vue'),
+  proton: () => import('@/components/settings/proton/ProtonSettings.vue'),
+  '3dmigoto': () => import('@/components/settings/migoto/MigotoSettings.vue'),
+  'resource-check': () => import('@/components/settings/maintenance/ResourceCheckSettings.vue'),
+  'cache-management': () => import('@/components/settings/maintenance/cache/CacheManagementSettings.vue'),
+  'version-check': () => import('@/components/settings/maintenance/VersionCheckSettings.vue'),
+  'log-config': () => import('@/components/settings/diagnostics/LogConfig.vue'),
+  'data-recovery': () => import('@/components/settings/maintenance/DataRecoverySettings.vue'),
+  'system-info': () => import('@/components/settings/system/SystemInfoSettings.vue'),
+}
+
+const SKELETON_FALLBACK_DELAY_MS = 180
+
+function componentKeyFor(pageId: PageId): ComponentKey {
+  return pageId === 'dxvk' || pageId === 'vkd3d' ? 'proton' : pageId
+}
+
 const route = useRoute()
 const preferences = usePreferencesStore()
 const t = useUiText()
+const { begin } = useNavigationProgress()
+const resolvedPages = useState<Map<ComponentKey, Component>>('ssmt4-settings-pages', () =>
+  markRaw(new Map(Object.entries(syncComponents) as [ComponentKey, Component][])))
+
+const content = useTemplateRef<HTMLElement>('content')
 const defaultPage = groups[0].children[0]
 const current = computed(() => {
-  if (recovery.value) return { group: groups[2], page: recoveryPage }
   const section = route.query.section === 'theme-language' ? 'general' : route.query.section
   for (const group of groups) {
     const page = group.children.find(child => child.id === section)
@@ -68,20 +90,87 @@ const current = computed(() => {
   return { group: groups[0], page: defaultPage }
 })
 
+const initialId = current.value.page.id
+const initialComponent = resolvedPages.value.get(componentKeyFor(initialId)) ?? null
+const displayedPageId = ref<PageId | null>(initialComponent ? initialId : null)
+const displayedComponent = shallowRef<Component | null>(initialComponent)
+const loadingFallback = ref(false)
+const pageProps = computed(() =>
+  displayedPageId.value === 'dxvk' || displayedPageId.value === 'vkd3d' ? { kind: displayedPageId.value } : {})
+
+let switchRevision = 0
+let fallbackTimer: ReturnType<typeof setTimeout> | undefined
+let releaseLoad: (() => void) | undefined
+
+function clearPendingLoad() {
+  if (fallbackTimer !== undefined) {
+    clearTimeout(fallbackTimer)
+    fallbackTimer = undefined
+  }
+  if (releaseLoad) {
+    const done = releaseLoad
+    releaseLoad = undefined
+    done()
+  }
+}
+
+async function activatePage(pageId: PageId) {
+  const key = componentKeyFor(pageId)
+  const cached = resolvedPages.value.get(key)
+  const revision = ++switchRevision
+  clearPendingLoad()
+
+  if (cached) {
+    loadingFallback.value = false
+    displayedPageId.value = pageId
+    displayedComponent.value = cached
+    if (content.value) content.value.scrollTop = 0
+    return
+  }
+
+  // 分块尚未就绪时保留上一页内容，避免出现空白闪屏；仅在耗时偏长时切换到整页骨架。
+  const loader = asyncLoaders[key as keyof typeof asyncLoaders]
+  releaseLoad = begin()
+  fallbackTimer = setTimeout(() => {
+    if (revision === switchRevision) loadingFallback.value = true
+  }, SKELETON_FALLBACK_DELAY_MS)
+
+  try {
+    const mod = await loader()
+    resolvedPages.value.set(key, mod.default)
+    if (revision !== switchRevision) return
+    loadingFallback.value = false
+    displayedPageId.value = pageId
+    displayedComponent.value = mod.default
+    if (content.value) content.value.scrollTop = 0
+  } catch {
+    if (revision === switchRevision) loadingFallback.value = false
+  } finally {
+    if (revision === switchRevision) clearPendingLoad()
+  }
+}
+
 useFeedbackNotice(() => preferences.readError && (current.value.page.id === 'appearance' || current.value.page.id === 'general') ? {
   type: 'error', title: t('settings.title'), text: t(preferences.readError),
   action: { label: t('settings.retry'), run: () => preferences.update(), disabled: () => preferences.busy },
 } : undefined)
 
 const expanded = reactive<Record<string, boolean>>(Object.fromEntries(groups.map(group => [group.id, true])))
-// 通过历史记录进入另一子页时，展开其父菜单，保留其他分组的折叠状态。
-watch(current, ({ group }) => { expanded[group.id] = true })
+// 通过历史记录进入另一子页时，立即展开父菜单并原子切换已就绪的目标子页。
+watch(() => current.value, ({ group, page }) => {
+  expanded[group.id] = true
+  void activatePage(page.id)
+}, { immediate: true })
+onScopeDispose(() => {
+  switchRevision++
+  clearPendingLoad()
+})
 useHead(() => ({ title: t('settings.pageTitle', { page: t(current.value.page.label) }) }))
 </script>
 
 <template>
-  <div class="settings" :class="{ 'settings--recovery': recovery }">
-    <nav v-if="!recovery" class="settings__sidebar" aria-labelledby="settings-heading">
+  <div class="settings">
+    <nav class="settings__sidebar" aria-labelledby="settings-heading">
       <h1 id="settings-heading">{{ t('settings.title') }}</h1>
       <ul class="settings__groups">
         <li v-for="group in groups" :key="group.id">
@@ -110,21 +199,16 @@ useHead(() => ({ title: t('settings.pageTitle', { page: t(current.value.page.lab
       </ul>
     </nav>
 
-    <section :key="current.page.id" class="settings__content" aria-labelledby="settings-page-heading">
-      <AppearanceSettings v-if="current.page.id === 'appearance'" />
-      <GeneralSettings v-else-if="current.page.id === 'general'" />
-      <DownloadConfigSettings v-else-if="current.page.id === 'download-config'" />
-      <DependencyCheckSettings v-else-if="current.page.id === 'dependency-check'" />
-      <ProtonSettings v-else-if="current.page.id === 'proton'" />
-      <ProtonSettings v-else-if="current.page.id === 'dxvk'" kind="dxvk" />
-      <ProtonSettings v-else-if="current.page.id === 'vkd3d'" kind="vkd3d" />
-      <MigotoSettings v-else-if="current.page.id === '3dmigoto'" />
-      <ResourceCheckSettings v-else-if="current.page.id === 'resource-check'" />
-      <CacheManagementSettings v-else-if="current.page.id === 'cache-management'" />
-      <VersionCheckSettings v-else-if="current.page.id === 'version-check'" />
-      <LogConfig v-else-if="current.page.id === 'log-config'" />
-      <DataRecoverySettings v-else-if="current.page.id === 'data-recovery'" />
-      <SystemInfoSettings v-else-if="current.page.id === 'system-info'" />
+    <section ref="content" class="settings__content" aria-labelledby="settings-page-heading">
+      <div class="settings__page">
+        <SettingsPageSkeleton v-if="loadingFallback" />
+        <component
+          :is="displayedComponent"
+          v-else-if="displayedComponent && displayedPageId"
+          :key="displayedPageId"
+          v-bind="pageProps"
+        />
+      </div>
     </section>
   </div>
 </template>
@@ -141,6 +225,7 @@ useHead(() => ({ title: t('settings.pageTitle', { page: t(current.value.page.lab
 .settings__sidebar,
 .settings__content {
   overflow: auto;
+  scrollbar-gutter: stable;
 }
 
 .settings__sidebar {
@@ -228,6 +313,17 @@ ul {
   scrollbar-width: thin;
 }
 
+/* 弹性列容器保证子级 SettingsForm 与骨架屏始终撑满整个右侧视口高度，不随内容短时缩涨。 */
+.settings__page {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 100%;
+}
+
+.settings__page > :deep(*) {
+  flex: 1 0 auto;
+}
+
 @media (max-width: 36rem) {
   .settings {
     grid-template-columns: 8rem minmax(0, 1fr);
@@ -250,9 +346,5 @@ ul {
   .settings__children a {
     padding: 0.625rem 0.5rem;
   }
-}
-
-.settings--recovery {
-  grid-template-columns: minmax(0, 1fr);
 }
 </style>

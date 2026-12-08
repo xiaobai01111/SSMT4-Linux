@@ -36,6 +36,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Test build source configuration offline
+        run: bash scripts/linux/test-build-sources.sh
+
       # 后端门禁包含 release 构建，与正式发布使用同一个资源快照。
       - uses: ./.github/actions/checkout-release-resource
 
@@ -54,12 +57,24 @@ jobs:
           fi
           "$@" bash -e -o pipefail <<'BASH'
           export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
+          source scripts/linux/build-sources.sh
+          RUSTUP_DIST_SERVER=$(build_source '.rustup.dist_server | https_url')
+          export RUSTUP_DIST_SERVER
           if ! command -v rustup >/dev/null; then
-            curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+            release=$(build_source '.rustup | [(.installer_url | https_url), (.sha256 | sha256)] | @tsv')
+            IFS=$'\t' read -r url digest <<< "$release"
+            installer_dir=$(mktemp -d)
+            trap 'rm -rf -- "$installer_dir"' EXIT
+            installer=$installer_dir/rustup-init
+            curl --proto '=https' --proto-redir '=https' -fsSL -o "$installer" -- "$url"
+            printf '%s  %s\n' "$digest" "$installer" | sha256sum --check
+            chmod u+x "$installer"
+            "$installer" -y --no-modify-path --default-toolchain none
+            rm -rf -- "$installer_dir"
+            trap - EXIT
           fi
           rustup toolchain install stable --profile minimal --no-self-update --component rustfmt --component clippy
           rustup default stable
-          npm install --global --prefix "$HOME/.local" eff-u-code@2.2.2
           node scripts/check-backend.mjs
           BASH
 

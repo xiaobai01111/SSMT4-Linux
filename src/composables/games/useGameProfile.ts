@@ -1,5 +1,6 @@
 import { BrowserSaveUnprotected, writeDraftStorage } from '@/features/storage/browser'
-import { handledFailure } from '@/diagnostics/operations'
+import { configPublicationNotice, configReadOnlyNotice, handledFailure } from '@/diagnostics/operations'
+import { gameErrorKey } from '@/features/games/error'
 import type { GameResource } from '@/desktop/bridge'
 import { showNotification } from '@/features/feedback/notifications'
 import { parseProfile, profileDefaults, profileFilename, profileKey, readDesktopProfile, readProfile, type GameProfile } from '@/features/games/profile'
@@ -14,14 +15,60 @@ export function useGameProfile(game: GameResource | undefined, showReceipt: (tex
   // 已保存基线以文本固定，不随异步请求期间的编辑一同更新。
   const saved = ref<string | null>(null)
   const { publish } = useSavedGameInfo()
-  // 比较规范化后的内容而不是对象引用：手动改回原值也应恢复「已同步」。
   const readNotice = ref<{ tone: 'error' | 'info', text: string }>()
   function notifyFailure(action: 'profile_save' | 'profile_import' | 'profile_copy', cause: unknown, notice: string) {
     showNotification('error', game?.name || t('game.settings.title'), t(handledFailure(action, cause, { notice, gameId: id })))
   }
   const loading = ref(false), saving = ref(false), loadFailed = ref(false)
   const serialized = computed(() => JSON.stringify(draft.value))
+  // 比较规范化后的内容而不是对象引用：手动改回原值也应恢复「已同步」。
   const synchronized = computed(() => serialized.value === saved.value)
+  const cleanup = ref<{ key: string, text: string }>()
+  const cleanupStatus = ref('')
+  const cleanupReadFailure = ref('')
+  const refreshing = ref(false)
+  // 清理可能部分写入；未重新核实磁盘上的开关前不能再保存。
+  const saveBlocked = computed(() => refreshing.value || !!cleanupReadFailure.value)
+
+  useFeedbackNotice(() => {
+    const issue = cleanup.value
+    if (!issue) return
+    const readError = cleanupReadFailure.value
+    const status = readError || cleanupStatus.value
+    return {
+      type: 'warning', title: game?.name || t('game.settings.title'), persistent: true,
+      text: status ? `${t(issue.text)} ${t(status)}` : t(issue.text),
+      action: readError ? {
+        label: t('migoto.cleanup.refresh'), run: refreshCleanupStatus, disabled: () => refreshing.value,
+      } : undefined,
+    }
+  })
+
+  async function refreshCleanupStatus() {
+    if (!id || !game || cleanup.value?.key !== 'migoto.cleanup.partial' || refreshing.value) return
+    refreshing.value = true
+    try {
+      // 只更新已保存基线，不能用磁盘读回的值替换用户草稿。
+      const profile = await readDesktopProfile(id, defaults()) ?? defaults()
+      saved.value = JSON.stringify(profile)
+      publish(game, profile.info)
+      cleanupStatus.value = profile.launch.migotoEnabled ? 'migoto.cleanup.profileEnabled' : 'migoto.cleanup.profileDisabled'
+      cleanupReadFailure.value = ''
+    } catch (cause) {
+      saved.value = null
+      cleanupReadFailure.value = handledFailure('profile_read', cause, { notice: 'migoto.cleanup.statusUnavailable', gameId: id })
+    } finally {
+      refreshing.value = false
+    }
+  }
+
+  async function handleSaveFailure(cause: unknown, fallback: string) {
+    const key = gameErrorKey(cause)
+    if (key !== 'migoto.cleanup.kept' && key !== 'migoto.cleanup.partial')
+      return notifyFailure('profile_save', cause, configReadOnlyNotice(cause) ?? fallback)
+    cleanup.value = { key, text: handledFailure('profile_save', cause, { notice: key, gameId: id }) }
+    if (key === 'migoto.cleanup.partial') await refreshCleanupStatus()
+  }
 
   function readLocal(asDraft = false) {
     // 旧配置可能含从未执行过的脚本。重新保存后才可作为启动输入。
@@ -33,6 +80,7 @@ export function useGameProfile(game: GameResource | undefined, showReceipt: (tex
         readNotice.value = undefined
       }
     } catch (cause) {
+      // 浏览器草稿读取失败只提示错误，不把当前草稿记成已保存。
       readNotice.value = { tone: 'error', text: handledFailure('profile_read', cause, { notice: 'game.profile.localReadFailed', gameId: id }) }
     }
   }
@@ -75,26 +123,33 @@ export function useGameProfile(game: GameResource | undefined, showReceipt: (tex
     }
   }
 
-  function acceptSaved(payload: string, info: GameProfile['info'], protectedSave: boolean) {
+  function acceptSaved(payload: string, info: GameProfile['info'], warning?: string) {
     saved.value = payload
     if (game) publish(game, info)
     readNotice.value = undefined
-    if (protectedSave) showReceipt('game.profile.saved')
-    else showNotification('warning', game?.name || t('game.settings.title'), t('dataRecovery.browserSaveUnprotected'))
+    if (warning) showNotification('warning', game?.name || t('game.settings.title'), t(warning))
+    else showReceipt('game.profile.saved')
   }
 
   async function save() {
-    if (saving.value || loading.value || loadFailed.value) return
+    if (saving.value || loading.value || loadFailed.value || saveBlocked.value) return
+    cleanup.value = undefined
+    cleanupStatus.value = ''
     // 在请求前同时冻结提交值与展示信息，不能提前发布正在编辑的新草稿。
     const payload = serialized.value
     const info = { ...draft.value.info }
     saving.value = true
     try {
       const reply = await store(payload)
-      if (typeof reply !== 'string') return notifyFailure('profile_save', reply, reply.error)
-      acceptSaved(payload, info, reply !== 'unprotected')
+      if (typeof reply !== 'string') {
+        // 已发布的回执代表内容已替换，仍需保留持久化警告。
+        const notice = configPublicationNotice(reply)
+        if (!notice) return await handleSaveFailure(reply, reply.error)
+        return acceptSaved(payload, info, handledFailure('profile_save', reply, { notice, gameId: id }))
+      }
+      acceptSaved(payload, info, reply === 'unprotected' ? 'dataRecovery.browserSaveUnprotected' : undefined)
     } catch (cause) {
-      notifyFailure('profile_save', cause, bridge ? 'game.profile.desktopSaveFailed' : 'game.profile.localSaveFailed')
+      await handleSaveFailure(cause, bridge ? 'game.profile.desktopSaveFailed' : 'game.profile.localSaveFailed')
     } finally { saving.value = false }
   }
 
@@ -121,6 +176,7 @@ export function useGameProfile(game: GameResource | undefined, showReceipt: (tex
   const json = computed(() => JSON.stringify(draft.value, null, 2))
   async function copy() {
     try {
+      // 只有剪贴板确认写入，才显示已复制。
       await navigator.clipboard.writeText(json.value)
       showReceipt('game.profile.copied')
     } catch (cause) {
@@ -138,5 +194,5 @@ export function useGameProfile(game: GameResource | undefined, showReceipt: (tex
     setTimeout(() => URL.revokeObjectURL(url), 1000)
   }
   void load()
-  return { draft, synchronized, readNotice, loading, saving, loadFailed, load, save, reset, importFile, copy, download }
+  return { draft, synchronized, readNotice, loading, saving, saveBlocked, loadFailed, load, save, reset, importFile, copy, download }
 }

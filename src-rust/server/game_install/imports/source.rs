@@ -4,7 +4,7 @@ use super::{ImportState, invalid};
 use crate::server::filesystem::{descriptor, open_existing};
 use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
 use std::{
-    fs::{self, File},
+    fs::{self, File, Metadata},
     io,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -25,18 +25,18 @@ impl Source {
         if !path.is_absolute() {
             return Err(invalid("外部游戏根必须是绝对目录"));
         }
-        let path = path.canonicalize()?;
+        let path = path.canonicalize().map_err(|e| root_lookup_error(&e).error())?;
         // 别名只在用户选择时解析；后续打开不允许路径的祖先变成链接。
         if path.to_str().is_none_or(|name| name.chars().any(char::is_control)) {
             return Err(invalid("外部游戏根不是可显示的 UTF-8 路径"));
         }
-        let directory = open_existing(&path)?;
-        Ok(Self { path, id: identity(&directory)?, directory })
+        let directory = open_root(&path).map_err(ImportState::error)?;
+        let id = directory.metadata().and_then(|meta| identity(&meta)).map_err(|e| probe_error(&e).error())?;
+        Ok(Self { path, id, directory })
     }
 }
 
-fn identity(dir: &File) -> io::Result<Identity> {
-    let meta = dir.metadata()?;
+fn identity(meta: &Metadata) -> io::Result<Identity> {
     // inode 可能被回收，ctime 又会随正常更新变化；出生时间才区分目录代次。
     let birth = meta.created()?.duration_since(UNIX_EPOCH).map_err(io::Error::other)?;
     // 保留 dev_t 与 ino_t 的全宽，不把 inode 经过 JSON 数字传给界面。
@@ -52,49 +52,87 @@ fn identity(dir: &File) -> io::Result<Identity> {
 pub(super) fn check_child(dir: &File, path: &Path, expected: &Identity) -> io::Result<()> {
     let flags = OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC;
     let policy = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
-    let found = File::from(openat2(dir, path, flags, Mode::empty(), policy)?);
-    if &identity(&found)? != expected {
-        return Err(invalid("C: 游戏正文与所选的目录身份不符"));
+    let found = File::from(openat2(dir, path, flags, Mode::empty(), policy).map_err(|e| directory_error(&e.into()).error())?);
+    verify_identity(&found, expected).map_err(ImportState::error)
+}
+
+// 只有安全路径查找才能证明目录脱离；读取已打开的句柄失败不等于掉盘。
+pub(super) fn attached(path: &Path, id: &Identity) -> Result<File, ImportState> {
+    let dir = open_root(path)?;
+    verify_identity(&dir, id)?;
+    Ok(dir)
+}
+
+fn open_root(path: &Path) -> Result<File, ImportState> {
+    // 选择时已规范化的路径和保存后的原路径用同一套安全查找分类。
+    open_existing(path).map_err(|e| root_lookup_error(&e))
+}
+
+fn verify_identity(dir: &File, expected: &Identity) -> Result<(), ImportState> {
+    let meta = dir.metadata().map_err(|e| probe_error(&e))?;
+    // 设备或 inode 不符时，不让替代文件系统缺少出生时间掩盖已证实的变化。
+    if expected[..8] != meta.dev().to_le_bytes() || expected[8..16] != meta.ino().to_le_bytes() {
+        return Err(ImportState::Changed);
+    }
+    if &identity(&meta).map_err(|e| probe_error(&e))? != expected {
+        return Err(ImportState::Changed);
     }
     Ok(())
 }
 
-// ENOENT 保留离线登记；还能看到目录但其身份不符时要求用户重新确认。
-pub(super) fn attached(path: &Path, id: &Identity) -> io::Result<Result<File, ImportState>> {
-    let dir = match open_existing(path) {
-        Ok(dir) => dir,
-        Err(e) if disconnected(&e) => return Ok(Err(ImportState::Offline)),
-        Err(e) if changed(&e) => return Ok(Err(ImportState::Changed)),
-        Err(e) => return Err(e),
-    };
-    if &identity(&dir)? != id {
-        return Ok(Err(ImportState::Changed));
-    }
-    Ok(Ok(dir))
+fn root_lookup_error(error: &io::Error) -> ImportState {
+    if disconnected(error) { ImportState::Offline } else { mapping_error(error) }
 }
 
-// 入口仅从已固定的源根打开，不跟随链接或第二个挂载去找同名程序。
-pub(super) fn entry_present(root: &File, entry: &str) -> io::Result<bool> {
+// O_RDONLY 能读取目录项，但不保证可搜索目录；空入口和私有 Prefix 也要核对搜索权限。
+pub(super) fn searchable(dir: &File) -> Result<(), ImportState> {
     let policy = ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS;
-    let file = openat2(root, entry, OFlags::PATH | OFlags::CLOEXEC, Mode::empty(), policy);
-    match file.map(File::from).map_err(io::Error::from).and_then(readable) {
-        Err(e) if changed(&e) || matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied) => Ok(false),
-        result => result,
-    }
+    openat2(dir, ".", OFlags::PATH | OFlags::CLOEXEC, Mode::empty(), policy).map(drop).map_err(|e| probe_error(&e.into()))
 }
 
-fn readable(file: File) -> io::Result<bool> {
+// 入口只在已验证的根内查找；只有这里的 ENOENT 能证明路径缺失。
+pub(super) fn entry_state(root: &File, entry: &str) -> ImportState {
+    if entry.is_empty() {
+        return searchable(root).err().unwrap_or(ImportState::Ready);
+    }
+    let policy = ResolveFlags::BENEATH | ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS;
+    let pinned = match openat2(root, entry, OFlags::PATH | OFlags::CLOEXEC, Mode::empty(), policy) {
+        Ok(fd) => File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return ImportState::MissingEntry,
+        Err(e) => return probe_error(&e.into()),
+    };
+    pinned_entry_state(&pinned)
+}
+
+fn pinned_entry_state(pinned: &File) -> ImportState {
     // O_PATH 先排除 FIFO、目录和设备，再对同一 inode 验证读权限。
-    let regular = file.metadata()?.is_file();
-    if regular {
-        let opened = File::open(descriptor(&file))?;
-        drop(opened);
+    match pinned.metadata() {
+        Ok(meta) if meta.is_file() => match File::open(descriptor(pinned)) {
+            Ok(_) => ImportState::Ready,
+            Err(e) => probe_error(&e),
+        },
+        Ok(_) => ImportState::Unknown,
+        Err(e) => probe_error(&e),
     }
-    Ok(regular)
 }
 
-// 路径形状不符和普通 I/O 失败不同，权限错误仍交给调用者报告。
-pub(super) fn changed(error: &io::Error) -> bool {
+pub(super) fn probe_error(error: &io::Error) -> ImportState {
+    if error.kind() == io::ErrorKind::PermissionDenied { ImportState::AccessDenied } else { ImportState::Unknown }
+}
+
+pub(super) fn mapping_error(error: &io::Error) -> ImportState {
+    if let Some(state) = crate::UiIssue::from_io(error).and_then(|issue| ImportState::from_code(issue.code)) {
+        return state;
+    }
+    if changed(error) { ImportState::Changed } else { probe_error(error) }
+}
+
+pub(super) fn directory_error(error: &io::Error) -> ImportState {
+    if error.raw_os_error() == Some(libc::ENOENT) { ImportState::Changed } else { mapping_error(error) }
+}
+
+// 只有目录或映射的已知变化才归为 changed；入口的错误形状不代表入口已消失。
+fn changed(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::InvalidData || matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP | libc::EXDEV))
 }
 

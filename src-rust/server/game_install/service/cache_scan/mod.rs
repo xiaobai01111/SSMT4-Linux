@@ -17,6 +17,7 @@ use super::{
 use crate::server::{
     cache_management::{Claim, Inventory, Observation, Owner, Reason, Source, Stamp, Usage},
     download::{self, CacheTransfer, Phase, object_identity},
+    filesystem::storage_volume,
     game_install::task_record,
     task_cache,
 };
@@ -195,7 +196,7 @@ fn check_binding(directory: &File, record: &Record, id: i64) -> io::Result<()> {
     // 发布快照可由恢复器带入已有头，不能假定它刚从当前目录重新打开。
     record.validate(id)?;
     // 复制的目录不能继承清理权限。
-    if object_identity(directory)? != record.directory {
+    if !storage_volume::matches_packed(directory, record.directory)? {
         return Err(invalid());
     }
     Ok(())

@@ -147,6 +147,7 @@ fn through_http(sources: &[String], retry: &RetryBudget) -> Result<u64, Transfer
         retry,
         chunks: None,
         expected_length: None,
+        source_range: None,
         observer: None,
         limiter: None,
     };

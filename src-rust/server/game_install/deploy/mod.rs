@@ -19,7 +19,6 @@ use super::{
     task_record,
 };
 use crate::server::{
-    download::object_identity,
     filesystem::{UserDirs, descriptor},
     task_cache,
 };
@@ -72,9 +71,13 @@ pub(crate) struct Deployment<'a> {
 impl Deployment<'_> {
     pub(crate) fn open<'a>(id: i64, plan: &'a Plan, sha: &'a str) -> io::Result<Deployment<'a>> {
         layout::check_folder(&plan.folder)?;
-        let cache = task_cache::root()?;
-        let (_, task) = task_cache::open_task(&cache, id)?;
-        let games = layout::game_root()?;
+        let dirs = UserDirs::current()?;
+        let data = dirs.open_data_dir()?;
+        dirs.open_config_dir(&data)?;
+        let records = task_cache::local_child(&data, "cache".as_ref())?;
+        let task = task_cache::local_child(&records, id.to_string().as_ref())?;
+        let games = task_cache::child(&data, "Game".as_ref())?;
+        let cache = dirs.data_dir().join("cache");
         // 尽早识别不能原子改名的布局，不尝试跨卷逐文件覆盖。
         if task.metadata()?.dev() != games.metadata()?.dev() {
             return Err(io::Error::from_raw_os_error(libc::EXDEV));
@@ -89,9 +92,8 @@ impl Deployment<'_> {
     fn attached(&self) -> io::Result<()> {
         let data = UserDirs::current()?.open_data_dir()?;
         let cache = task_cache::local_child(&data, "cache".as_ref())?;
-        let task = object_identity(&self.task)?;
-        disk::checked((&cache, &self.name), task)?;
-        disk::checked((&data, "Game"), object_identity(&self.games)?)?;
+        disk::checked_live((&cache, &self.name), &self.task)?;
+        disk::checked_live((&data, "Game"), &self.games)?;
         self.check_header()
     }
 
@@ -180,7 +182,7 @@ impl Deployment<'_> {
         let (game, prefix) = self.pair(root, j)?;
         disk::empty(&prefix)?;
         self.entry(&game)?;
-        j.seal_matches(&game)
+        j.seal_matches((&game, j.game))
     }
 
     // 独立监督进程只获得最终根，不可借此进入创建或覆盖分支。
@@ -201,7 +203,7 @@ impl Deployment<'_> {
         }
         let media = j.media_root(self)?;
         // 重开确认页时不能只核 setup 而允许相邻的数据包被改写。
-        j.seal_matches(&media)?;
+        j.seal_matches((&media, j.media_identity()))?;
         Ok(media)
     }
 }

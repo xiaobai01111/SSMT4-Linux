@@ -201,7 +201,7 @@ pub(super) fn observe(socket: &Path, (kind, id): (Kind, &str), out: &mut impl Wr
 
 /// 独立 Electron 在整个应用生命周期持有标准输入。就绪回执后不再写标准输出。
 pub fn download_center_host() -> io::Result<()> {
-    crate::server::with_download_service(|manager| with_install_socket(manager, host_session)).map_err(io::Error::other)?
+    crate::server::with_download_service(|manager| with_install_socket(manager, host_session))?
 }
 
 fn host_session(socket: &Path) -> io::Result<()> {

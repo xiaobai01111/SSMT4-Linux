@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics/operations'
+import { configPublicationNotice, configReadOnlyNotice, handledFailure } from '@/diagnostics/operations'
 import { showMessage, showNotification } from '@/features/feedback/notifications'
 import 'daisyui/components/button.css'
 import 'daisyui/components/input.css'
 import AppearanceGroup from '@/components/settings/shared/AppearanceGroup.vue'
 import AppearanceRow from '@/components/settings/shared/AppearanceRow.vue'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
+import SettingsPageSkeleton from '@/components/settings/shared/SettingsPageSkeleton.vue'
+import { useInitialPageLoad } from '@/composables/useNavigationProgress'
 import type { DownloadLimits } from '@/desktop/bridge'
 import { downloadDraft, downloadLimitBounds, parseDownloadDraft, type DownloadDraft } from '@/features/downloads/limits-form'
 
@@ -43,24 +45,38 @@ useFeedbackNotice(() => validation.value ? {
   type: 'error', title: title(), text: validation.value, id: 'download-error', persistent: true,
 } : undefined)
 
+function showSnapshot(reply: DownloadLimits) {
+  draft.value = downloadDraft(reply)
+  readError.value = ''
+  edited.value = false
+  stage.value = 'ready'
+}
+
 async function exchange(limits?: DownloadLimits) {
   if (!bridge || busy.value) return
   stage.value = limits ? 'saving' : 'reading'
-  const notice = limits ? 'download.config.saveFailed' : 'download.config.readFailed'
+  const fallback = limits ? 'download.config.saveFailed' : 'download.config.readFailed'
   try {
     // 两个操作都以原生端返回的快照为准。读取前不造默认值，写入失败也不覆盖草稿。
     const reply = limits ? await bridge.save(limits) : await bridge.read()
     if (!reply || 'error' in reply) throw reply
-    draft.value = downloadDraft(reply)
-    readError.value = ''
-    edited.value = false
-    stage.value = 'ready'
+    showSnapshot(reply)
     if (limits) showMessage('success', t('download.config.saved'))
   } catch (cause) {
-    const message = cause === null ? notice : handledFailure(limits ? 'downloads_config_save' : 'downloads_config_read', cause, notice)
+    const published = limits && configPublicationNotice(cause)
+    const problem = published || (limits && configReadOnlyNotice(cause)) || fallback
+    const message = cause === null ? problem : handledFailure(limits ? 'downloads_config_save' : 'downloads_config_read', cause, problem)
     if (limits) {
-      stage.value = 'ready'
-      showNotification('error', title(), t(message))
+      if (published) {
+        const actual = await bridge.read().catch(() => null)
+        if (actual && !('error' in actual)) showSnapshot(actual)
+        else {
+          draft.value = null
+          readError.value = 'configSave.unconfirmed'
+          stage.value = 'read-error'
+        }
+      } else stage.value = 'ready'
+      showNotification(published ? 'warning' : 'error', title(), t(message))
     } else {
       readError.value = message
       stage.value = 'read-error'
@@ -79,12 +95,14 @@ function save() {
   // 用表单提交处理回车；与按钮共用同一个校验结果，不能绕过客户端校验。
   if (parsed.value?.limits) void exchange(parsed.value.limits)
 }
+useInitialPageLoad(() => stage.value === 'reading')
 onMounted(() => exchange())
 </script>
 
 <template>
   <SettingsForm class="maintenance-settings" :title="title()" :subtitle="t('download.config.restartHint')">
-    <p v-if="stage === 'reading'" role="status">{{ t('download.action.loading') }}</p>
+    <p v-if="stage === 'reading'" :class="{ 'initial-loading-hint': !draft }" role="status">{{ t('download.action.loading') }}</p>
+    <SettingsPageSkeleton v-if="!draft && stage === 'reading'" inline :rows="2" />
     <form v-if="draft" novalidate :aria-busy="busy" @submit.prevent="save">
       <AppearanceGroup :title="t('download.config.limits')">
         <AppearanceRow v-for="field in fields" :key="field.key" :control="`download-${field.key}`" :label="t(field.label)" :description="t(field.hint, downloadLimitBounds[field.key])">

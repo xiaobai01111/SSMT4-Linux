@@ -1,5 +1,5 @@
 import { helperEnv, helperFailure } from '../shared/helper-error.mjs'
-import { operation } from '../shared/operation.mjs'
+import { bindOperation } from '../shared/business-ipc.mjs'
 import { spawn } from 'node:child_process'
 import { authorizedFrame, validGameId } from '../shared/ipc.mjs'
 import { helperPath } from '../shared/helper.mjs'
@@ -8,11 +8,12 @@ import { drainGameLog } from '../shared/native-log.mjs'
 import { externalBatch } from '../shared/log-wire.mjs'
 
 const failure = '无法访问桌面游戏配置服务。'
+const unavailable = { error: failure }
 // 旧版资料可包含内嵌图像，保存限额须覆盖 Chromium 原有的本地存储容量。
 const profileLimit = 8 * 1024 * 1024
 const prefixActions = new Set(['open-prefix', 'backup-prefix', 'rebuild-prefix'])
-// 两种查询只看草稿，不需要等待无关的配置写入。
-const inspectionActions = new Set(['preview', 'paths'])
+// 草稿查询不写入游戏配置，也不需要等待其他配置写入。
+const inspectionActions = new Set(['preview', 'paths', 'migoto-check'])
 // 跨窗口保留已经发出的写入，后来的读取或启动必须等同一游戏的保存完成。
 const writes = new Map()
 const sessionPhases = new Set(['starting', 'running', 'stopping', 'finishing'])
@@ -70,12 +71,19 @@ function finishHelper(output, stderr, { code, signal, operationId, desktopWarnin
   return reply
 }
 
-function runHelper(root, [action, id, payload], operationId, writer) {
+function runHelper(root, [action, id, payload], operationId, { writer, screen }) {
   return new Promise((resolve, reject) => {
     const launch = action === 'launch'
     const env = { ...(operationId ? helperEnv(operationId) : process.env), SSMT4_RUNTIME_NODE: process.execPath }
     // 保留标志只属于这次桌面启动的私有连接，不能继承自桌面环境。
     delete env.SSMT4_GAME_LOG_FD
+    // 使用本次桌面的主屏像素，不继承旧会话的值，也不将分辨率持久化到启动资料。
+    delete env.SSMT4_GAME_DISPLAY_SIZE
+    const display = launch && screen?.getPrimaryDisplay()
+    if (display?.detected) {
+      const { size, scaleFactor } = display
+      env.SSMT4_GAME_DISPLAY_SIZE = `${Math.round(size.width * scaleFactor)}x${Math.round(size.height * scaleFactor)}`
+    }
     const stdio = [action === 'session' ? 'ignore' : 'pipe', 'pipe', 'pipe']
     if (launch && writer) {
       env.SSMT4_GAME_LOG_FD = '3'
@@ -113,35 +121,40 @@ function ordered(action, id, execute) {
   return result.finally(() => { if (writes.get(id) === result) writes.delete(id) })
 }
 
-export function bindGameProfiles(contents, page, { root, openPath, writer, run = runHelper }) {
-  contents.ipc.handle('ssmt4:game-profile', async (event, ...args) => {
+export function bindGameProfiles(contents, page, { root, openPath, run = runHelper, ...host }) {
+  bindOperation(contents, { page, channel: 'ssmt4:game-profile', denied: unavailable }, (event, ...args) => {
+    if (!validRequest(args, args.length)) return unavailable
     const [action, id, payload] = args
-    if (!authorizedFrame(contents, page, event) || !validRequest(args, args.length)) return { error: failure }
     // 会话查询和终止只依赖 Rust 维护的运行状态，不必等待配置写入。
     const checkingSession = action === 'session'
     const inspecting = inspectionActions.has(action) || checkingSession
-    const trace = operation(contents, { module: 'game_profile', event: action, code: 'GAME_PROFILE_IPC', gameId: id },
-      action === 'read' || inspecting)
-    try {
-      const execute = () => run(root, [action, id, payload], trace.id, writer)
-      const value = await (inspecting || action === 'stop' ? execute() : ordered(action, id, execute))
-      if (checkingSession) {
-        const valid = value?.phase === 'idle' ? value.token === undefined
-          : sessionPhases.has(value?.phase) && validToken(value.token)
-        if (!valid) throw new Error('游戏运行状态回执无效。')
-      }
-      if (action !== 'open-prefix') return trace.success({ value })
-      // shell 只接收 Rust 核实过的目录，导航后的旧请求不会打开目录。
-      if (!authorizedFrame(contents, page, event)) return { error: failure }
-      const error = await openPath(value.path)
-      if (error) return trace.failure(new Error(error), { message: '无法打开前缀目录。' })
-      return trace.success({ value })
-    } catch (cause) {
-      const reply = await trace.failure(cause, {
-        native: cause?.native, message: cause instanceof Error ? cause.message : failure,
-        errorCode: cause?.errorCode, errorParams: cause?.errorParams,
-      })
-      return action === 'launch' && cause?.captureWarnings ? { ...reply, captureWarnings: cause.captureWarnings } : reply
+    let message
+    return {
+      module: 'game_profile', event: action, code: 'GAME_PROFILE_IPC', gameId: id,
+      polling: action === 'read' || inspecting,
+      skip: reply => reply === unavailable,
+      failure: cause => ({ message: message ?? (cause instanceof Error ? cause.message : failure) }),
+      onFailure: (reply, cause) => action === 'launch' && cause?.captureWarnings
+        ? { ...reply, captureWarnings: cause.captureWarnings } : reply,
+      run: async operationId => {
+        const execute = () => run(root, [action, id, payload], operationId, host)
+        const value = await (inspecting || action === 'stop' ? execute() : ordered(action, id, execute))
+        if (checkingSession) {
+          const valid = value?.phase === 'idle' ? value.token === undefined
+            : sessionPhases.has(value?.phase) && validToken(value.token)
+          if (!valid) throw new Error('游戏运行状态回执无效。')
+        }
+        if (action === 'open-prefix') {
+          // shell 只接收 Rust 核实过的目录，导航后的旧请求不会打开目录。
+          if (!authorizedFrame(contents, page, event)) return unavailable
+          const reason = await openPath(value.path)
+          if (reason) {
+            message = '无法打开前缀目录。'
+            throw new Error(reason)
+          }
+        }
+        return { value }
+      },
     }
   })
 }

@@ -3,7 +3,7 @@
 
 use super::{Installed, conflict, journal::Intent};
 use crate::server::{
-    filesystem::{open_existing, remove_held_dir},
+    filesystem::remove_held_dir,
     game_install::{layout, registry},
     task_cache,
 };
@@ -45,26 +45,30 @@ pub(super) fn vacant(parent: &File, name: &str) -> io::Result<()> {
 }
 
 pub(super) struct Site<'a> {
-    pub data: &'a Path,
+    pub data: File,
     job: String,
     pub root: File,
     pub row: &'a Installed,
 }
 
 impl<'a> Site<'a> {
-    // 每次沿当前活动路径逐级重开，不创建离线的根，也不允许编号目录成为挂载别名。
-    fn current(data: &Path, job: &str) -> io::Result<File> {
-        let games = task_cache::local_child(&open_existing(data)?, "Game".as_ref())?;
+    // 每次从已固定的数据根逐级打开，不允许编号目录成为挂载别名。
+    fn current(data: &File, job: &str) -> io::Result<File> {
+        let games = task_cache::local_child(data, "Game".as_ref())?;
         task_cache::local_child(&games, job.as_ref())
     }
 
-    pub fn locate(data: &'a Path, row: &'a Installed) -> io::Result<Self> {
+    pub fn locate(data: &Path, row: &'a Installed) -> io::Result<Self> {
+        Self::locate_in(task_cache::open_business_path(data)?, row)
+    }
+
+    pub(super) fn locate_in(data: File, row: &'a Installed) -> io::Result<Self> {
         layout::check_folder(&row.folder)?;
         if row.job_id <= 0 {
             return Err(conflict());
         }
         let job = row.job_id.to_string();
-        let root = Self::current(data, &job)?;
+        let root = Self::current(&data, &job)?;
         Ok(Self { data, job, root, row })
     }
 
@@ -76,7 +80,7 @@ impl<'a> Site<'a> {
 
     // 固定 FD 防止路径重定向，重开则证明原 FD 仍位于这次授权的公开位置。
     pub fn attached(&self, i: &Intent) -> io::Result<()> {
-        let current = Self::current(self.data, &self.job)?;
+        let current = Self::current(&self.data, &self.job)?;
         if identity(&current)? != i.parent || identity(&self.root)? != i.parent || identity(&self.receipt()?)? != i.receipt {
             return Err(conflict());
         }

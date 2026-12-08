@@ -344,6 +344,8 @@ fn temporary_network(error: &NetworkError) -> bool {
     // NSS 无法区分域名不存在和临时解析失败，因此没地址时也只作有限重试。
     match error {
         NetworkError::Timeout(_) | NetworkError::Dns(DnsFailure::NoAddress) => true,
+        // getent 的用法错误（1、3）重试无效；意外退出和信号终止沿用任务的有限预算。
+        NetworkError::Dns(DnsFailure::HelperExit(status)) => !matches!(status.code(), Some(1 | 3)),
         NetworkError::Io(_, reason) => crate::server::http::temporary_socket(*reason),
         _ => false,
     }

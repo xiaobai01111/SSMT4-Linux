@@ -19,8 +19,8 @@ test('当前主帧按操作顺序存取偏好，失败后仍可重试', async ()
   }
   const event = { sender: contents, senderFrame: contents.mainFrame }
   const calls = []
-  const failures = []
-  attachDiagnostics(contents, { electron: entry => failures.push(entry) })
+  const logs = []
+  attachDiagnostics(contents, { electron: entry => logs.push(entry) })
   // 第一次合法操作模拟磁盘写入失败。随后发起的读取仍应收到自己的回执。
   const access = async args => {
     calls.push(args)
@@ -56,10 +56,11 @@ test('当前主帧按操作顺序存取偏好，失败后仍可重试', async ()
   // 同一轮提交的读操作必须排在修改和重置之后，才能观察到最后一次成功写入。
   const results = await Promise.all(writes)
   assert.deepEqual(calls, [['theme', 'light'], ['contentOpacity', 75], ['appearance', 'default'], []])
-  assert.equal(failures.length, 1)
-  assert.equal(failures[0].cause, '只读配置目录')
-  assert.equal(results[0].operationId, failures[0].operationId)
-  assert.equal(results[0].error, `保存界面偏好失败。 [诊断 ${failures[0].operationId}]`)
+  assert.deepEqual(logs.map(entry => entry.level), ['ERROR', 'INFO', 'INFO'])
+  const [failure] = logs
+  assert.equal(failure.cause, '只读配置目录')
+  assert.equal(results[0].operationId, failure.operationId)
+  assert.equal(results[0].error, `保存界面偏好失败。 [诊断 ${failure.operationId}]`)
   assert.deepEqual(results[3], { theme: 'dark', language: 'en' })
 })
 

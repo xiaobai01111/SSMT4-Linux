@@ -84,6 +84,7 @@ pub(crate) fn bind(db: &mut Connection, cache: &Path, spec: Spec<'_>) -> io::Res
 
 /// 传入旧任务号不会解除以后同一游戏的另一代绑定。
 pub(crate) fn forget(db: &mut Connection, game: &str, job_id: i64) -> io::Result<()> {
+    UserDirs::current()?.open_data_dir()?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(io::Error::other)?;
     let Some(binding) = stored(&tx, game)? else { return Ok(()) };
     if job_id != binding.job_id {
@@ -149,19 +150,17 @@ struct Selected<'a> {
 
 impl Selected<'_> {
     fn check_entry(&self, directory: &std::fs::File) -> io::Result<()> {
-        // 关联只确认目录时可省略 EXE；保留的旧入口允许处于等待更正状态。
-        if !self.spec.entry.is_empty() && !source::entry_present(directory, self.spec.entry)? {
-            let issue = crate::UiIssue::new("GAME_IMPORT_ENTRY_REQUIRED", "在所选根下找不到可读取的普通游戏入口");
-            return Err(io::Error::new(io::ErrorKind::NotFound, issue));
-        }
-        Ok(())
+        source::entry_state(directory, self.spec.entry).require_ready()
     }
 
     fn stage(&self, db: &Connection) -> io::Result<Option<String>> {
-        self.check_entry(&self.source.directory)?;
         let game = self.spec.game;
-        let protect = metadata::initialized()?;
         let old = lookup(db, game)?;
+        if let Some(binding) = &old {
+            self.check_existing(binding)?;
+        }
+        self.check_entry(&self.source.directory)?;
+        let protect = metadata::initialized()?;
         let before = old.as_ref().filter(|_| protect).map(|b| recovery::value(game, b)).transpose()?;
         let current = self.apply(db, old.as_ref())?;
         let directory = recovery::verify_binding(&self.data, game, &current)?;
@@ -192,7 +191,6 @@ impl Selected<'_> {
     }
 
     fn refresh(&self, db: &Connection, old: &Binding) -> io::Result<()> {
-        self.check_existing(old)?;
         let spec = &self.spec;
         if spec.entry.is_empty() || old.entry == spec.entry {
             // 关联省略可选入口时保留原值；重复提交也不刷新冻结的启动器。
@@ -206,13 +204,12 @@ impl Selected<'_> {
     fn check_existing(&self, old: &Binding) -> io::Result<()> {
         // 更正只能改入口，不重新授权原根、渠道、任务或冻结的启动器。
         let association = old.associated().then_some(old.job_id);
-        let confirmed = (self.source.path.as_path(), self.source.id, self.spec.channel, self.spec.folder, self.spec.associated);
         let root = old.root_at(&self.data);
+        old.inspect(&self.data, &root).0.allow_missing_entry()?;
+        let confirmed = (self.source.path.as_path(), self.source.id, self.spec.channel, self.spec.folder, self.spec.associated);
         if (root.as_ref(), old.root_id, old.channel.as_str(), old.folder.as_str(), association) != confirmed {
             return Err(invalid("此游戏已有不同绑定，不能覆盖目录身份、渠道或任务"));
         }
-        let mapped = old.mapping(&self.data, &self.source.path)?;
-        drop(mapped);
         Ok(())
     }
 
@@ -231,16 +228,17 @@ impl Selected<'_> {
 
     fn new_binding(&self, db: &Connection) -> io::Result<Binding> {
         let spec = &self.spec;
+        // 关联收据只提供定位；正文依然须逐项核对目录身份和重叠。
         let receipt = self.association(db)?;
         let root = (self.source.path.as_path(), &self.source.id);
-        let drive_relative = receipt.as_ref().map(|row| windows::body_location(&self.data, row, root)).transpose()?.flatten();
-        check_location(&self.data, root.0, drive_relative)?;
+        let drive_relative = receipt
+            .as_ref()
+            .map(|row| windows::body_location(&self.data, row, root).map_err(|e| source::mapping_error(&e).error()))
+            .transpose()?
+            .flatten();
+        check_location(&self.data, root.0, drive_relative).map_err(|e| source::mapping_error(&e).error())?;
         check_overlap(db, (&self.data, spec.game), root)?;
-        // 关联沿用收据代次；独立模式在共享编号空间中另取任务。
-        let (job_id, workspace_token) = match &receipt {
-            Some(row) => (row.job_id, None),
-            None => (layout::allocate(self.cache, db)?, Some(uuid::Uuid::new_v4().simple().to_string())),
-        };
+        let (job_id, workspace_token) = self.task_slot(db, receipt.as_ref())?;
         let launcher = if receipt.is_none() { spec.launcher } else { None };
         Ok(Binding {
             job_id,
@@ -254,6 +252,16 @@ impl Selected<'_> {
             receipt,
             drive_relative: drive_relative.map(str::to_owned),
         })
+    }
+
+    // 关联沿用原任务；只有独立任务分配共享编号并签发工作区令牌。
+    fn task_slot(&self, db: &Connection, receipt: Option<&registry::Installed>) -> io::Result<(i64, Option<String>)> {
+        if let Some(row) = receipt {
+            return Ok((row.job_id, None));
+        }
+        let job = layout::allocate(self.cache, db)
+            .map_err(|e| if e.kind() == io::ErrorKind::PermissionDenied { source::probe_error(&e).error() } else { e })?;
+        Ok((job, Some(uuid::Uuid::new_v4().simple().to_string())))
     }
 }
 
@@ -275,9 +283,10 @@ pub(super) fn check_overlap(db: &Connection, (data, game): (&Path, &str), (root,
     let mut query = db.prepare(sql).map_err(io::Error::other)?;
     let rows = query.query_map([game], |r| r.try_into()).map_err(io::Error::other)?;
     for row in rows {
+        // 必须先重新定位旧根，即使行中的固定身份稍后已足以证明重叠。
         let (stored, id, job, relative): (String, source::Identity, i64, Option<String>) = row.map_err(io::Error::other)?;
         let other = recorded_root(data, job, (stored, relative))?;
-        if *identity == id || source::overlaps(root, &other)? {
+        if *identity == id || source::overlaps(root, &other).map_err(|e| source::probe_error(&e).error())? {
             return Err(invalid("外部游戏根与已有绑定相同或重叠"));
         }
     }
@@ -307,7 +316,9 @@ impl Binding {
             return Err(invalid("外部目录登记回读不匹配"));
         }
         if let Some(token) = self.workspace_token.as_deref() {
-            return workspace::publish(&layout::game_root()?, self, token);
+            return layout::game_root()
+                .and_then(|root| workspace::publish(&root, self, token))
+                .map_err(|e| source::mapping_error(&e).error());
         }
         Ok(())
     }

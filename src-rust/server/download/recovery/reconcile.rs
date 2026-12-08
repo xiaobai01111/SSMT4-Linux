@@ -9,13 +9,14 @@ use super::{
     Change, DownloadSpec, Generation, Index, Intent, Phase, Publication, RangeResume, ResumeFile, RetryState, Stage, Target,
     TransferJournal, request, version_jobs,
 };
+use crate::server::game_install::task_record::PARENT_BINDING_ERROR;
 use std::{io, path::PathBuf};
 
 /// 活动任务可能持有可复用文件，终态只保留快照与发布凭据。
 pub(in super::super) struct Recovered {
     pub(in super::super) key: Generation,
     pub(in super::super) path: PathBuf,
-    /// 父目录在两次重开之间被替换时，调度器也要沿用原始占用身份。
+    /// 冲突沿用占用键；可运行的任务则保留已核准的实时父目录身份。
     pub(in super::super) location: super::super::task::Destination,
     // 终态和无法证明原请求的条目只发布快照，不参与网络派发。
     pub(in super::super) spec: Option<DownloadSpec>,
@@ -34,19 +35,19 @@ pub(in super::super) struct Recovered {
 impl TransferJournal {
     /// 恢复阶段无网络工人；先排除矛盾的占用记录，再分项对账。
     pub(in super::super) fn recover(&self) -> io::Result<Vec<Recovered>> {
-        let (index, records) = Index::scan(&self.journal.root, self.journal.game_database.as_deref())?;
+        let (index, records) = Index::scan(&self.journal.root, self.journal.game_database.as_ref())?;
         *super::super::task::locked(&self.journal.index) = index;
         let mut plans = None;
         records.into_iter().map(|record| self.recover_task(record, &mut plans)).collect()
     }
 
-    // 既成终态不因用户移动文件重开网络；冲突也不尝试再次写入。
+    // 既成终态不重开网络；仅修复已经证实是旧设备号误判的游戏子任务。
     fn recover_task(&self, mut record: Record, plans: &mut Option<RecoveredPlan>) -> io::Result<Recovered> {
         // 先还原调用方约束，再决定磁盘上的数据是否可以继续使用。
         let mut recovered = Recovered {
             key: record.key,
             path: record.path.clone(),
-            location: record.location.clone(),
+            location: super::super::task::locked(&self.journal.index).location(&record),
             spec: None,
             retries: RetryState::default(),
             phase: record.phase,
@@ -57,22 +58,54 @@ impl TransferJournal {
             publication: record.publication,
             error: record.error.clone(),
         };
-        if !self.restore_retries(&mut recovered)? || record.phase.archived() {
+        if !self.restore_retries(&mut recovered)? {
             return Ok(recovered);
         }
-        recovered.spec = match self.restore_request(&mut record, &recovered.retries, plans) {
-            Ok(spec) => Some(spec),
-            Err(error) if damaged_request(&error) => {
-                self.conflict(&mut recovered, error)?;
-                return Ok(recovered);
-            }
-            Err(error) => return Err(error),
-        };
+        let Some(spec) = self.recover_spec(&mut record, &mut recovered, plans)? else { return Ok(recovered) };
+        self.reconcile_request(&record, &mut recovered, spec)?;
+        Ok(recovered)
+    }
+
+    fn recover_spec(
+        &self,
+        record: &mut Record,
+        recovered: &mut Recovered,
+        plans: &mut Option<RecoveredPlan>,
+    ) -> io::Result<Option<DownloadSpec>> {
+        record.phase = recovered_phase(record, recovered.location.0.0)?;
+        if record.phase.archived() {
+            return Ok(None);
+        }
+        match self.restore_request(record, &recovered.retries, plans) {
+            Ok(spec) => Ok(Some(spec)),
+            Err(error) if damaged_request(&error) => self.conflict(recovered, error).map(|()| None),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn reconcile_request(&self, record: &Record, recovered: &mut Recovered, spec: DownloadSpec) -> io::Result<()> {
+        if record.phase != recovered.phase {
+            self.reopen_conflict(record)?;
+            recovered.phase = record.phase;
+            recovered.error = None;
+        }
+        recovered.spec = Some(spec);
         if record.retired.is_some() {
             self.clear_retired(record.key)?;
         }
-        self.reconcile_active(&record, &mut recovered)?;
-        Ok(recovered)
+        self.reconcile_active(record, recovered)
+    }
+
+    fn reopen_conflict(&self, record: &Record) -> io::Result<()> {
+        // 冲突阶段在索引中仍占用原目标；核验冻结请求后只恢复原阶段和意图。
+        self.update(record.key, |saved| {
+            if saved.phase != Phase::RecoveryConflict || saved.error.as_deref() != Some(PARENT_BINDING_ERROR) {
+                return Err(invalid("等待重新对账的子任务状态已变"));
+            }
+            saved.phase = record.phase;
+            saved.error = None;
+            Ok(())
+        })
     }
 
     /// 重试记录的结构损坏只隔离这一项；
@@ -130,6 +163,14 @@ impl TransferJournal {
             Ok(target) => target,
             Err(error) => return self.conflict(result, error),
         };
+        let current = target.parent_identity()?;
+        if result.location.0 != current {
+            // 目标父路径可能在索引扫描后重新出现，占用须与核准的实时身份一致。
+            result.location.0 = current;
+            let mut index = super::super::task::locked(&self.journal.index);
+            index.release(record);
+            index.hold(record, result.location.clone())?;
+        }
         // 发布意图优先于通常的恢复分支。此时可能已经改名。
         if record.phase == Phase::Publishing {
             return self.replay_publication(record, &target, result);
@@ -284,10 +325,27 @@ impl TransferJournal {
     }
 }
 
-// 重启后路径解析只产生候选，实际 dev/ino 与原占用键相同才用。
+fn recovered_phase(record: &Record, occupied_device: u64) -> io::Result<Phase> {
+    if record.phase != Phase::RecoveryConflict
+        || record.error.as_deref() != Some(PARENT_BINDING_ERROR)
+        || record.location.0.0 == occupied_device
+        || record.game.as_ref().is_none_or(|owner| owner.kind() != Default::default())
+    {
+        return Ok(record.phase);
+    }
+    // 卷见证还不能替代 inode；正常恢复仍须校验冻结计划和目标。
+    let target = Target::anchor(&record.path)?;
+    if !target.matches_location(&record.location)? {
+        return Ok(record.phase);
+    }
+    // 旧宿主覆盖了阶段，但没有覆盖发布屏障或用户意图。
+    Ok(if record.publication.is_some() { Phase::Publishing } else { Phase::Paused })
+}
+
+// 重启后路径解析只产生候选，仍须核对原目录 inode 以及设备归属。
 pub(super) fn anchor(record: &Record) -> io::Result<Target> {
     let target = Target::anchor(&record.path)?;
-    if target.location()? != record.location {
+    if !target.matches_location(&record.location)? {
         return Err(invalid("目标父目录身份已变化"));
     }
     Ok(target)

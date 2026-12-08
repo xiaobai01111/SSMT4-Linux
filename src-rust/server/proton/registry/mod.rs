@@ -194,8 +194,10 @@ fn overlay(rows: &mut Vec<Row>, pending: Row) -> io::Result<()> {
 
 /// 一个类别最多叠加一条日志；保持 ID 排序，使无锁的列表查询与恢复方看到同一种视图。
 pub(super) fn rows(kind: Kind) -> io::Result<Vec<Row>> {
-    let mut db = database()?;
-    let conn = db.connection().map_err(io::Error::other)?;
+    use crate::server::filesystem::locations;
+    let config = locations::read_config_root()?.ok_or_else(|| io::Error::other("业务数据库缺失，禁止自动重建"))?;
+    let db = crate::server::database::Database::open_read_only_in(&config).map_err(io::Error::other)?;
+    let conn = db.read_connection().map_err(io::Error::other)?;
     // 合并挂起操作之前须按发行号排序，供下方的二分查找使用。
     let sql = projection!("SELECT ", " FROM managed_installations WHERE kind=?1 ORDER BY release_id");
     let mut query = conn.prepare(sql).map_err(io::Error::other)?;

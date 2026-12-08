@@ -2,7 +2,7 @@ import { boundLogFields } from '../../src/shared/log-fields.ts'
 import { spawn } from 'node:child_process'
 import { Socket } from 'node:net'
 import { helperPath } from './helper.mjs'
-import { batchLimit, controlEnvelope, externalBatch, externalReceipt, frameBytes, handshake, readReply, severeLogLevel, unwrap } from './log-wire.mjs'
+import { batchLimit, controlEnvelope, externalBatch, externalReceipt, frameBytes, handshake, parseReply, readReply, severeLogLevel, unwrap } from './log-wire.mjs'
 
 const maxPending = 256
 // 宿主已做完日志初始化。其套接字等待须短于 Rust 监督进程的退出上限。
@@ -83,7 +83,7 @@ function channel(transport, link, timeouts) {
   }
 
   async function exchange(line, limit) {
-    await new Promise((resolve, reject) => output.write(line, error => error ? reject(error) : resolve()))
+    await new Promise((resolve, reject) => output.write(line, error => error ? reject(new Error('原生日志管道写入失败')) : resolve()))
     return readReply(chunks, limit)
   }
 
@@ -91,13 +91,16 @@ function channel(transport, link, timeouts) {
     ensureConnected()
     const reply = withDeadline(exchange(line, control && !batchCount ? 1024 * 1024 : 512),
       timeouts.ack, '等待原生日志回执超时')
-    const response = await (batchCount ? reply.then(text => externalReceipt(text, batchCount)) : reply)
+    const response = await reply.then(text => {
+      if (batchCount) return externalReceipt(text, batchCount)
+      return control ? parseReply(text) : text
+    })
       .catch(error => {
         abort()
         // 报错、超时或回执无法校验，都不能证明对端未接收已发出的记录。
         throw Object.assign(error, { captureKind: error.captureKind ?? 'writerUnavailable', delivery: 'unconfirmed' })
       })
-    if (control && !batchCount) return unwrap(JSON.parse(response))
+    if (control && !batchCount) return unwrap(response)
     if (batchCount && typeof response === 'object') return response
     if (response === 'ok') return
     // 有效的失败回执仍保持帧同步，可以继续尝试队列中的下一条记录。
@@ -179,7 +182,11 @@ export async function connectLogChannel(transport, options = {}) {
   // 写管可能在等待另一端回执时失败。销毁两端会同时唤醒等待中的读写。
   input.on('error', abort)
   if (input !== output) output.on('error', abort)
-  const chunks = input[Symbol.asyncIterator]()
+  const inputChunks = input[Symbol.asyncIterator]()
+  const chunks = { async next() {
+    // 套接字错误可能附带地址和系统路径，交付状态不依赖这些原文。
+    try { return await inputChunks.next() } catch { throw new Error('原生日志管道读取失败') }
+  } }
   // 页面尚未创建时也允许退出，取消握手同时回收自启动的日志子进程。
   signal?.addEventListener('abort', abort, { once: true })
   if (signal?.aborted) abort()
@@ -198,6 +205,7 @@ export async function connectLogChannel(transport, options = {}) {
 }
 
 export async function openLogChannel(root, options) {
+  if (options?.reconnect && Object.hasOwn(process.env, 'SSMT4_DESKTOP_BUSINESS')) throw new Error('原生日志连接已关闭')
   const transport = !options?.reconnect && process.env.SSMT4_LOG_SOCKET === 'stdin' ? inheritedSocket() : childWriter(root)
   return connectLogChannel(transport, options)
 }

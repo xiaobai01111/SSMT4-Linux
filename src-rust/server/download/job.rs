@@ -213,6 +213,7 @@ pub(super) fn run_task(
         sources: &task.spec.sources,
         chunks: task.spec.chunks.as_ref(),
         expected_length: task.spec.expected_length,
+        source_range: task.spec.source_range,
         options: &options,
         retry: &task.retry,
         limiter: Some(&task.limiter),

@@ -9,7 +9,7 @@ use super::transport::{RangeResume, Representation, RetryBudget};
 use std::{
     fs::File,
     io,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{Arc, Mutex},
 };
 
@@ -23,7 +23,7 @@ pub(super) struct Store {
 }
 
 impl Store {
-    pub(super) fn durable(root: &Path, lock: ServiceLock, database: Option<PathBuf>) -> io::Result<Self> {
+    pub(super) fn durable(root: &Path, lock: ServiceLock, database: Option<File>) -> io::Result<Self> {
         let journal = TransferJournal::with_database(root.to_owned(), database);
         Ok(Self {
             handle: Mutex::new(Some((journal, lock))),

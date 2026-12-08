@@ -19,6 +19,15 @@ from game.cases import enqueue, installed
 
 RELEASE = 'proton.paused'
 RETAINED = default_asset('dxvk.ready')
+REPLACEMENT_SOURCE = """version = 1
+[api]
+github_releases = "https://replacement.example.test/api"
+[[sources]]
+id = "{family}"
+provider = "github_releases"
+repo = "fixture/relocated"
+assets.x86_64 = ["{{tag}}.tar.gz"]
+"""
 
 
 def identity(path):
@@ -136,6 +145,12 @@ def clear_other_install(fx, host, jobs):
     installed(fx, other, game.TREE)
 
 
+def switch_proton_source(fx):
+    # 切换活动清单会让目录缓存失效，但继续原任务必须使用已冻结的地址和摘要。
+    source = fx.root / 'resource/Proton/sources.toml'
+    source.write_text(REPLACEMENT_SOURCE.format(family=default_asset(RELEASE).family))
+
+
 def paused_recovery(fx):
     seed_other_install(fx)
     with fx.host() as host:
@@ -155,6 +170,7 @@ def paused_recovery(fx):
         assert missing_blocks(fx, transfer, saved) == missing
         assert fx.requests(RELEASE, method='GET') == requests
         host.crash()
+    switch_proton_source(fx)
     # 先冻结请求日志，再启动无屏障的生产宿主：仅检查继续后的日志尾部才有区分力。
     before = fx.requests(RELEASE, method='GET')
     assert before.count(FIRST) == 1
@@ -285,7 +301,10 @@ def rebuild(fx):
     upstream = read_snapshot(fx.root, 'proton')['catalog']['payload']
     original = reject_old_baseline(fx)
     backup = fx.database.rename(fx.home / 'user-backup.sqlite3')
-    # 移开数据库是用户的显式动作；下次宿主必须新建，而不是重新使用备份或导入其私有表。
+    # 用户移开旧库后显式建库；宿主只从新库读取，不能自动补建缺失的数据库。
+    subprocess.run([fx.binary, 'db', 'migrate'], cwd=fx.home, env=environment(fx.home),
+                   check=True, stdout=subprocess.PIPE, timeout=15)
+    # 组件重登记由实际宿主完成，夹具不向新库写回旧安装历史。
     with fx.host() as host:
         check_baseline(fx)
         assert not host.value('list', scope='history')['items']

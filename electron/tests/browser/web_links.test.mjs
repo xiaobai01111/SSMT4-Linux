@@ -24,10 +24,10 @@ test('只有当前应用主帧可打开网址，系统浏览器失败会返回�
   } } }
   const event = { sender: contents, senderFrame: frame }
   const opened = []
-  const failures = []
+  const logs = []
   // 替代系统浏览器以核对实际交给桌面的地址，同时保留主进程的完整授权路径。
   const open = async url => { opened.push(url) }
-  attachDiagnostics(contents, { electron: entry => failures.push(entry) })
+  attachDiagnostics(contents, { electron: entry => logs.push(entry) })
   bindWebLinks(contents, page, { open })
   // 地址相同的子帧仍是另一个调用方；应用文档被替换后，旧页面也不再获授权。
   assert.equal(await invoke({ ...event, senderFrame: { ...frame } }, 'https://example.org'), false)
@@ -42,9 +42,9 @@ test('只有当前应用主帧可打开网址，系统浏览器失败会返回�
   const failure = new Error('无默认浏览器')
   bindWebLinks(contents, page, { open: async () => { throw failure } })
   const rejected = await invoke(event, 'https://example.org')
-  assert.equal(failures.length, 1)
-  assert.equal(failures[0].cause, failure.message)
+  assert.deepEqual(logs.map(entry => entry.level), ['INFO', 'ERROR'])
+  assert.equal(logs[1].cause, failure.message)
   // 页面和诊断记录须共享编号，方便用户从失败提示定位系统错误。
-  assert.equal(rejected.operationId, failures[0].operationId)
+  assert.equal(rejected.operationId, logs[1].operationId)
   assert.equal(rejected.error, `打开常用网址失败。 [诊断 ${rejected.operationId}]`)
 })

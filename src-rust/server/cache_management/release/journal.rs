@@ -95,7 +95,7 @@ impl Target {
         if !leaf.is_absolute() {
             return Err(invalid("隔离凭据需要绝对路径"));
         }
-        let parent = open_existing(path)?;
+        let parent = if self.authority.source == "logs" { open_existing(path)? } else { task_cache::open_business_path(path)? };
         // 失败后不尝试在路径缺失位置重建空目录，也不回退到数据卷上任何同名对象。
         if identity(&parent)? != self.parent {
             return Err(invalid("原业务父目录或挂载已经变化"));
@@ -155,6 +155,17 @@ pub(in crate::server::cache_management) struct Journal {
     directory: File,
 }
 
+fn lock_private(directory: &File) -> io::Result<()> {
+    // 日志含调用者的原路径，仅允许当前用户读取或维护。
+    if directory.metadata()?.mode() & 0o077 != 0 {
+        return Err(invalid("缓存隔离日志目录不是私有目录"));
+    }
+    directory.try_lock().map_err(|error| match error {
+        TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, "缓存隔离日志正在使用"),
+        TryLockError::Error(error) => error,
+    })
+}
+
 impl Journal {
     pub(in crate::server::cache_management) fn writer() -> io::Result<Self> {
         Self::current(true)?.ok_or_else(|| invalid("没有可登记的缓存隔离日志区"))
@@ -162,23 +173,24 @@ impl Journal {
 
     pub(super) fn current(create: bool) -> io::Result<Option<Self>> {
         // 只有已授权的清理会创建日志区。升级安装初次扫描保持原目录状态。
-        let path = UserDirs::current()?.config_dir();
-        let Some(config) = optional(open_existing(&path))? else {
-            return if create { Err(invalid("活动配置目录缺失")) } else { Ok(None) };
-        };
+        let dirs = UserDirs::current()?;
+        let path = dirs.config_dir();
+        if !create {
+            let observed = optional(open_existing(&path))?
+                .map(|dir| optional(task_cache::local_child(&dir, DIRECTORY.as_ref())))
+                .transpose()?
+                .flatten();
+            if observed.is_none() {
+                return Ok(None);
+            }
+        }
+        let config = dirs.open_config_root()?;
         let name = OsStr::new(DIRECTORY);
         let opened = if create { task_cache::child(&config, name) } else { task_cache::local_child(&config, name) };
         let Some(directory) = optional(opened)? else {
             return Ok(None);
         };
-        // 日志含调用者的原路径，仅允许当前用户读取或维护。
-        if directory.metadata()?.mode() & 0o077 != 0 {
-            return Err(invalid("缓存隔离日志目录不是私有目录"));
-        }
-        directory.try_lock().map_err(|error| match error {
-            TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, "缓存隔离日志正在使用"),
-            TryLockError::Error(error) => error,
-        })?;
+        lock_private(&directory)?;
         let journal = Self { path, config, directory };
         // 若配置名已被换下，直接放弃，不在脱离活动布局的目录登记新动作。
         journal.attached()?;

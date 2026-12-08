@@ -1,4 +1,4 @@
-//! 用桌面实际调用的助手验证禁用与磁盘清理提交在同一次保存中。
+//! 真实入口不得从活动任务号、成功历史或部署目录内的一份清单推断删除权。
 
 use super::*;
 use rustix::fs::{FlockOperation, flock};
@@ -50,18 +50,19 @@ fn switch(home: &Path, game: Option<&str>, enabled: bool) -> io::Result<Output> 
 }
 
 #[test]
-fn migoto_disable_removes_only_managed_deployments() -> TestResult {
+fn migoto_disable_preserves_unverified_deployments() -> TestResult {
     let home = tempfile::tempdir()?;
     let (paths, db) = storage(home.path())?;
     let data = active_path(&paths, "data")?;
     install(&db, "first", 41)?;
     install(&db, "second", 42)?;
-    // 已卸载的旧任务只剩成功历史，单游戏关闭也应该回收它。
+    // 旧任务即使有成功安装历史，也没有部署文件的删除权。
     let history = db.execute("INSERT INTO install_history VALUES (40,'game','first','complete','first',NULL,NULL)", []);
     history?;
     let historical = stage(data, "40")?;
     let first = stage(data, "41")?;
     let unrelated = stage(data, "99")?;
+    // 先分别打开两个游戏开关，清理拒绝必须保留此前各自的已保存状态。
     for (game, enabled) in [(None, true), (Some("first"), true), (Some("second"), true)] {
         let output = switch(home.path(), game, enabled)?;
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
@@ -74,14 +75,31 @@ fn migoto_disable_removes_only_managed_deployments() -> TestResult {
     }
     assert!(first.is_dir());
     drop(lease);
-    // 租约释放后保存单游戏开关；另一游戏应保留到全局关闭。
+    // 除了未登记的用户内容，同名部署和无法解析的模式回执也必须保留。
+    // 不同任务和不同模式均需保全；一次拒绝不能仅保住命中的那一个目录。
     let second = stage(data, "42")?;
-    let output = switch(home.path(), Some("first"), false)?;
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(!historical.exists() && !first.exists() && second.exists());
-    let output = switch(home.path(), None, false)?;
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    assert!(!second.exists() && unrelated.exists());
+    let first_dx12 = data.join("3DMigoto/dx12/41/dx12");
+    let second_dx12 = data.join("3DMigoto/dx12/42/wwmi-dx12");
+    for deployment in [&first_dx12, &second_dx12] {
+        fs::create_dir_all(deployment)?;
+        fixture_file(&deployment.join("deployment.json"), b"mode deployment")?;
+    }
+    for game in [Some("first"), None] {
+        let output = switch(home.path(), game, false)?;
+        assert_kept(&output);
+        assert!(historical.exists() && first.exists() && second.exists() && unrelated.exists());
+        assert!(first_dx12.exists() && second_dx12.exists());
+    }
+    let enabled: bool = db.query_row("SELECT enabled FROM migoto_global", [], |r| r.get(0))?;
+    assert!(enabled);
+    let enabled_query = "SELECT json_extract(profile,'$.launch.migotoEnabled') FROM game_launch_profiles WHERE game_id='first'";
+    let first_enabled: bool = db.query_row(enabled_query, [], |r| r.get(0))?;
+    assert!(first_enabled);
+    assert_original_user_mods(data)?;
+    Ok(())
+}
+
+fn assert_original_user_mods(data: &Path) -> TestResult {
     // 断言保留的是原始内容，而不仅是两个目录名。
     for job in ["40", "41", "42"] {
         for name in ["Mods", "ShaderFixes"] {
@@ -93,9 +111,14 @@ fn migoto_disable_removes_only_managed_deployments() -> TestResult {
     Ok(())
 }
 
+fn assert_kept(output: &Output) {
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success() && message.contains("已保留文件"), "{message}");
+}
+
 // 取消操作按当前游戏任务定位；即使旧任务编号和缓存也存在，不能一并清除。
 #[test]
-fn migoto_explicit_undeploy_only_removes_its_task() -> TestResult {
+fn migoto_explicit_undeploy_never_adopts_a_legacy_receipt() -> TestResult {
     let home = tempfile::tempdir()?;
     let (paths, db) = storage(home.path())?;
     let data = active_path(&paths, "data")?;
@@ -129,18 +152,21 @@ fn migoto_explicit_undeploy_only_removes_its_task() -> TestResult {
     // 真实状态入口需报告版本，而非只报告 Bridge 文件是否存在。
     let initial = app(home.path()).args(["ui-migoto", "read"]).output()?;
     assert!(initial.status.success(), "{}", String::from_utf8_lossy(&initial.stderr));
+    // 旧部署回执仍可只读展示，但展示身份绝不能当成删除许可。
     let initial: Value = serde_json::from_slice(&initial.stdout)?;
     assert_eq!(initial["importers"][0]["deployment"], json!({"library":"v1","importer":"v2"}));
     let mut command = app(home.path());
     command.args(["ui-migoto", "undeploy"]);
-    let cancelled = complete(&mut command, &[json!({"importer":"example"})])?;
-    assert!(cancelled.status.success(), "{}", String::from_utf8_lossy(&cancelled.stderr));
-    let state: Value = serde_json::from_slice(&cancelled.stdout)?;
-    let deployed = state["importers"][0].get("deployment");
-    assert!(deployed.is_none());
-    assert!(!task.exists() && older.exists());
-    // 旧任务不属于这次显式取消，仍可随全局关闭处理。
-    // 下载与用户 Mod 各自独立于部署目录。
+    let cancelled = complete(&mut command, &[json!({"importer":"example", "taskId":"41", "mode":"dx11"})])?;
+    assert_kept(&cancelled);
+    assert!(task.exists() && older.exists());
+    let readback = app(home.path()).args(["ui-migoto", "read"]).output()?;
+    assert!(readback.status.success());
+    let state: Value = serde_json::from_slice(&readback.stdout)?;
+    assert_eq!(state["importers"][0]["deployment"], initial["importers"][0]["deployment"]);
+    // 部署、下载缓存和玩家目录三侧都保留原字节，而非同名空目录。
+    let deployed_ini = fs::read(task.join("Importer/d3dx.ini"))?;
+    assert_eq!(deployed_ini, b"deployed INI");
     let downloaded = fs::read(library.join("d3d11.dll"))?;
     let user = fs::read(data.join("Game/41/Mods/keep.ini"))?;
     assert_eq!(downloaded, b"downloaded copy");

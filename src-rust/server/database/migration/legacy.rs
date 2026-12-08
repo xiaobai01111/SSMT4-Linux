@@ -5,10 +5,13 @@ mod tests;
 mod transfer;
 
 use super::{DatabaseError, DatabaseResult, catalog, finish, guarded, run_scripts, snapshot};
-use crate::server::database::{connection, first_column};
+use crate::server::{
+    database::{connection, first_column, pinned::Directory},
+    filesystem::descriptor,
+};
 use refinery_core::Migration;
 use rusqlite::{Connection, OptionalExtension, Row, config::DbConfig, types::ValueRef};
-use std::{fs, io, os::unix::fs::PermissionsExt, path::Path};
+use std::{ffi::OsStr, fs, fs::File, io, os::unix::fs::PermissionsExt, path::Path};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 // 文件保留 6311800 的字节；不能用后来同名、同版本的脚本重建这份证据。
@@ -90,14 +93,23 @@ pub(in crate::server) fn pre_refactor(db: &Connection) -> DatabaseResult<bool> {
     in_snapshot(db, |db| Ok(known_prefix(db)?.is_some()))
 }
 
+#[cfg(test)]
+fn stage_pre_refactor(source: &Connection, path: &Path) -> DatabaseResult<()> {
+    let parent = File::open(path.parent().expect("旧库测试候选有父目录"))?;
+    stage_pre_refactor_in(source, &parent, path.file_name().expect("旧库测试候选有文件名"))
+}
+
 /// 只向调用方的同卷私有工作区写入全新候选，绝不打开原库执行写操作。
-pub(in crate::server) fn stage_pre_refactor(source: &Connection, path: &Path) -> DatabaseResult<()> {
-    require_unused(path)?;
-    let parent = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(Path::new("."));
+pub(in crate::server) fn stage_pre_refactor_in(source: &Connection, parent: &File, name: &OsStr) -> DatabaseResult<()> {
+    if Path::new(name).file_name() != Some(name) {
+        return Err(DatabaseError::new("不能暂存重建业务库", "候选必须是单个文件名"));
+    }
+    let path = descriptor(parent).join(name);
+    require_unused(&path)?;
     let new = in_snapshot(source, |source| build_candidate(source, parent))?;
     // SQLite 退出后同步主文件，最后以不覆盖的方式交给发布方。
     new.as_file().sync_all()?;
-    new.persist_noclobber(path).map_err(|error| DatabaseError::at_file("保存全新业务库候选失败", path, error.error))?;
+    new.persist_noclobber(&path).map_err(|error| DatabaseError::at_file("保存全新业务库候选失败", &path, error.error))?;
     Ok(())
 }
 
@@ -116,13 +128,15 @@ fn require_unused(path: &Path) -> DatabaseResult<()> {
     Ok(())
 }
 
-fn build_candidate(source: &Connection, parent: &Path) -> DatabaseResult<tempfile::NamedTempFile> {
+fn build_candidate(source: &Connection, parent: &File) -> DatabaseResult<tempfile::NamedTempFile> {
     let version = known_prefix(source)?
         .ok_or_else(|| DatabaseError::new("不能从元数据重建业务库", "原库不是与当前环境匹配的已知重构前 launcher 格式"))?;
     transfer::reject_pending(source, version)?;
     // 原设置可能含凭据；只在私有同卷文件内组装，失败由临时句柄回收。
-    let new = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o600)).tempfile_in(parent)?;
-    let mut target = connection::open_existing(new.path())?;
+    let new = tempfile::Builder::new().permissions(fs::Permissions::from_mode(0o600)).tempfile_in(descriptor(parent))?;
+    let anchor = Directory::pin(parent)?;
+    let name = new.path().file_name().expect("候选暂存文件名");
+    let mut target = connection::open_configured(&anchor, name, connection::WriteMode::NoWait)?;
     let mode: String = target.query_row("PRAGMA main.journal_mode=DELETE", [], first_column)?;
     if mode != "delete" {
         return Err(DatabaseError::new("不能暂存重建业务库", "候选库必须能脱离伴随日志打开"));

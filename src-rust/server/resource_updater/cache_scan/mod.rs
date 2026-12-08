@@ -3,8 +3,7 @@
 use super::{cache, disk::Disk};
 use crate::server::{
     cache_management::{Claim, Inventory, Owner, Reason, Source, Usage},
-    filesystem::open_existing,
-    task_cache,
+    task_cache::{self, open_business_path},
 };
 use std::{
     ffi::OsStr,
@@ -40,9 +39,12 @@ struct Area {
 impl Area {
     fn locate(root: &Path) -> io::Result<Option<Self>> {
         let base = root.parent().ok_or_else(|| super::invalid("资源缓存缺少数据目录"))?;
+        Self::locate_in(root, open_business_path(base)?)
+    }
+
+    fn locate_in(root: &Path, data: File) -> io::Result<Option<Self>> {
         let name = root.file_name().ok_or_else(|| super::invalid("资源缓存缺少目录名"))?;
         // 从数据目录逐级打开缓存，挂载和同名链接不能把扫描引入另一棵树。
-        let data = open_existing(base)?;
         let parent = task_cache::local_child(&data, name)?;
         let folder = task_cache::local_child(&parent, OsStr::new("resource"));
         let Some(records) = cache::optional(folder)? else {

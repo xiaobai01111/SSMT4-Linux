@@ -63,7 +63,7 @@ fn restores_local_package_metadata_without_replacing_media() -> io::Result<()> {
     let item = snapshot.items.into_iter().find(|item| item.kind == GAME).unwrap();
     assert!(!item.value.to_string().contains("local-media"));
     write_fixture(&package.join("sources.toml"), "broken")?;
-    restore(data.path(), data.path(), &item)?;
+    restore(&open_existing(data.path())?, (&item, None), |_| Ok(()))?;
     // 发布返回后应立即能取得资源共享锁，无需等待其他进程关闭描述符。
     let mut actual = Snapshot::default();
     capture(data.path(), data.path(), &mut actual)?;
@@ -73,5 +73,21 @@ fn restores_local_package_metadata_without_replacing_media() -> io::Result<()> {
     fs::remove_file(package.join("icon.png"))?;
     // 缺少原包媒体时，不能把保留的元数据当作完整游戏包来恢复。
     assert!(preflight(data.path(), data.path(), &item).is_err());
+    Ok(())
+}
+
+#[test]
+fn program_write_preflight_leaves_missing_directories_to_publisher() -> io::Result<()> {
+    let data = tempfile::tempdir()?;
+    let item = Item { kind: PROGRAM.into(), key: "program".into(), value: program_value(b"version = '1.0.0'\nsources = []\n")? };
+    let root = data.path().join("resource");
+    preflight_write(data.path(), &item, &mut StageBudget::default())?;
+    assert!(!root.exists());
+    fs::create_dir(&root)?;
+    preflight_write(data.path(), &item, &mut StageBudget::default())?;
+    assert!(!root.join("SSMT4-Linux").exists());
+    restore(&open_existing(data.path())?, (&item, None), |_| Ok(()))?;
+    let published = fs::read(root.join(PROGRAM_PATH))?;
+    assert_eq!(program_value(&published)?, item.value);
     Ok(())
 }

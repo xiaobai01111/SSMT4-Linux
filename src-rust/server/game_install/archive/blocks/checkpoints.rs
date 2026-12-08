@@ -3,6 +3,7 @@ use super::{ChunkFile, Stamp, WrittenFiles, invalid};
 use crate::server::{
     database::{self, Database},
     download::object_identity,
+    filesystem::storage_volume,
     game_install::transfer::parent_of,
 };
 use rusqlite::params;
@@ -32,10 +33,20 @@ impl<'root, 'files> Checkpoints<'root, 'files> {
         let (job, sha) = scope;
         let identity = object_identity(root)?;
         db.write_transaction(|tx| {
-            let args = params![job, sha, identity];
-            let _inserted = tx.execute("INSERT INTO sophon_candidates VALUES(?1,?2,?3) ON CONFLICT(job_id) DO NOTHING", args)?;
+            let register = "INSERT INTO sophon_candidates VALUES(?1,?2,?3) ON CONFLICT(job_id) DO NOTHING";
+            let inserted = tx.execute(register, params![job, sha, identity])?;
+            if inserted != 0 {
+                return Ok(());
+            }
             // 即使任务号相同，原候选或冻结计划被替换也必须拒绝重放。
-            tx.query_row("SELECT 1 FROM sophon_candidates WHERE job_id=?1 AND plan_sha=?2 AND directory=?3", args, |_| Ok(()))?;
+            let expected = tx.query_row(
+                "SELECT directory FROM sophon_candidates WHERE job_id=?1 AND plan_sha=?2",
+                params![job, sha],
+                database::first_column::<[u8; 16]>,
+            )?;
+            if expected != identity && !storage_volume::matches_packed(root, expected)? {
+                return Err(invalid("检查点与原候选目录不符").into());
+            }
             Ok(())
         })
         .map_err(io::Error::other)?;
@@ -65,10 +76,13 @@ impl<'root, 'files> Checkpoints<'root, 'files> {
         let stamp: Stamp = serde_json::from_str(raw)?;
         // 已冻结名通过普通文件约束打开，不能让改名后的链接替代原 inode。
         let fd = crate::server::game_install::deploy::regular(self.root, Path::new(&file.path))?;
-        if Stamp::capture(&fd)? != stamp || fd.metadata()?.len() != file.size {
+        let Some(current) = stamp.restore(&fd)? else {
             return Err(invalid(format!("检查点文件已改变：{}", file.path)));
+        };
+        if fd.metadata()?.len() != file.size {
+            return Err(invalid(format!("检查点文件长度不符：{}", file.path)));
         }
-        Ok((stamp, digest))
+        Ok((current, digest))
     }
 
     pub fn record(&mut self, name: &'files str, proof: (Stamp, [u8; 32])) -> io::Result<()> {
@@ -148,6 +162,11 @@ mod tests {
         // 重开后复用已提交摘要。等长改写及不同计划都必须被拒绝。
         let restored = Checkpoints::with_database(database()?, (1, "plan"), &root)?;
         assert_eq!(restored.load(&files)?["entry"].1, [7; 32]);
+        let copy = tmp.path().join("copy");
+        fs::create_dir(&copy)?;
+        fs::copy(dir.join("entry"), copy.join("entry"))?;
+        let copied_root = File::open(copy)?;
+        assert!(Checkpoints::with_database(database()?, (1, "plan"), &copied_root).is_err());
         use std::os::unix::fs::FileExt;
         writer.write_all_at(b"two", 0)?;
         assert!(restored.load(&files).is_err());

@@ -21,7 +21,7 @@ test('下载中心区分速度、等待队列和不同安装阶段', async () =>
   const active: DownloadJob[] = [transfer, job('41', 'Queued DXVK', 'queued'), archive, migration,
     { ...job('42', 'Paused VKD3D', 'paused'), kind: 'vkd3d', received: 512, error: 'peer disconnected' }]
   const { bridge } = downloadsHost(active)
-  const { root } = await mountSurface(App, { path: '/downloads', globals: { ssmt4Desktop: { downloads: bridge } } })
+  const { root } = await mountSurface(App, { path: '/downloads', globals: { ssmt4Desktop: { databaseReady: true, downloads: bridge } } })
   await vi.waitFor(() => expect(root.querySelector('#download-44')).not.toBeNull())
 
   // 网络量只累加下载任务；正在写盘的资源包即使没有网络速度也必须纳入总量。
@@ -60,7 +60,7 @@ test('远程 Mod 在传输中可取消但不可暂停；发布期间不能取消
   const remote: DownloadJob = { ...transfer, kind: 'remoteMod', releaseId: 'wwmi:9:nexus:1:4' }
   const publishing = { ...remote, jobId: '91', phase: 'publishing' } as const
   const { bridge } = downloadsHost([remote, publishing])
-  const { root } = await mountSurface(App, { path: '/downloads', globals: { ssmt4Desktop: { downloads: bridge } } })
+  const { root } = await mountSurface(App, { path: '/downloads', globals: { ssmt4Desktop: { databaseReady: true, downloads: bridge } } })
   await vi.waitFor(() => expect(root.querySelector('#download-91')).not.toBeNull())
   const row = root.querySelector('#download-40')!
   expect(readText(row, '.actions button')).toEqual(['取消'])
@@ -80,7 +80,7 @@ test('轮询只在新快照到达后更新图表峰值，并清除一分钟外�
   const active: DownloadJob[] = [transfer]
   const { bridge } = downloadsHost(active)
   const next = Promise.withResolvers<ProtonReply<DownloadHistoryPage>>()
-  const { root } = await mountSurface(App, { path: '/downloads', globals: { ssmt4Desktop: { downloads: bridge } } })
+  const { root } = await mountSurface(App, { path: '/downloads', globals: { ssmt4Desktop: { databaseReady: true, downloads: bridge } } })
   await vi.waitFor(() => expect(root.querySelector('#download-40')).not.toBeNull())
   // 使用同一个图表节点观察两轮回执，确保不是重挂载造成旧峰值消失。
   const activity = root.querySelector(`section[aria-label="${transfer.name}"]`)!

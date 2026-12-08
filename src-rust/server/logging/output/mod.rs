@@ -14,6 +14,7 @@ mod archive;
 mod bundle;
 mod cache_cleanup;
 mod history;
+mod history_projection;
 mod maintenance;
 mod session;
 pub(crate) use cache_cleanup::{cache_release, cache_scan};

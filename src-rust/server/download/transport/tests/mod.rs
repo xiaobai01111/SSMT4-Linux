@@ -202,6 +202,7 @@ fn single(client: &Client, source: &str, output: (&mut dyn Sink, &Stop<'_>)) -> 
         retry: &RetryBudget::new(12),
         chunks: None,
         expected_length: None,
+        source_range: None,
         observer: None,
         limiter: None,
     };

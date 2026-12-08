@@ -1,12 +1,13 @@
 #!/usr/bin/env node
 import { spawn } from 'node:child_process'
-import { existsSync, writeFileSync } from 'node:fs'
+import { existsSync, readlinkSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { watchWindowShutdown } from '../../../../electron/desktop/launcher.mjs'
 import { openLogChannel } from '../../../../electron/shared/channel.mjs'
 
 const mode = process.env.SSMT4_TEST_SHUTDOWN
-// 标记只写入用例私有目录，Rust 根据真实 PID 和就绪状态发送信号。
-const mark = (name, value = process.pid) => writeFileSync(name, String(value))
+// PID 只能在所属命名空间解释；Rust 在已知宿主的树内找到对应的进程句柄。
+const mark = (name, value = `${process.pid} ${readlinkSync('/proc/self/ns/pid')}`) => writeFileSync(name, String(value))
 const timer = setInterval(() => {}, 1000)
 
 function server() {
@@ -28,20 +29,28 @@ function worker() {
 }
 
 async function window() {
+  const startup = new AbortController()
+  let close = () => { startup.abort(); clearInterval(timer) }
+  watchWindowShutdown(() => { mark('window-shutdown-requested'); close() })
+  // 模拟宿主突然失联时未隔离的临时窗口仍会收到内核 TERM。
+  process.on('SIGTERM', () => { mark('window-signalled'); close() })
   if (mode === 'before-hello') {
-    // 不消费任何握手字节，模拟 Electron 还未安装 JS 信号处理器时的终止。
+    // 先验证关闭套接字能处理尚未开始日志握手的窗口。
     mark('window-ready')
     return
   }
-  const logger = await openLogChannel(process.cwd())
+  const logger = await openLogChannel(process.cwd(), { signal: startup.signal }).catch(error => {
+    if (!startup.signal.aborted) throw error
+  })
+  if (!logger || startup.signal.aborted) return
   // 使用真实 Node IPC 派生辅助进程，使组长崩溃后的回收路径可测。
   const helper = spawn(process.execPath, [fileURLToPath(import.meta.url), 'worker'], {
     stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
   })
   helper.once('message', () => mark('window-ready'))
-  // 与 Electron 一样持续接收信号；退出期间再次收到 TERM 也必须等同一次卸载。
+  // 普通关闭必须经专用套接字交给页面处理，等待真实的日志回执。
   let closing
-  process.on('SIGTERM', () => { closing ??= unload(helper, logger) })
+  close = () => { closing ??= unload(helper, logger) }
 }
 
 async function unload(helper, logger) {

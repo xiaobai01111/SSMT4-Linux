@@ -33,8 +33,12 @@ impl Job {
         if info.family_id.is_none() {
             info.family_id = catalog::family_id(self.kind, &info.id);
         }
-        let source = info.family_id.as_deref().is_some_and(|id| catalog::is_source(self.kind, id));
-        sources::require_binary(!source)
+        if let Some(id) = info.family_id.as_deref()
+            && let Some(installable) = catalog::source_policy(self.kind, id)?
+        {
+            return sources::require_binary(installable);
+        }
+        Ok(())
     }
 
     /// 新任务首次解析与重启重装不同：安装阶段不可再从远端补齐缺失字段。

@@ -5,7 +5,7 @@ import { LaunchError } from './environment.mjs'
 import { gameFiles, planGame, runGame, runPayload } from './execute.mjs'
 import { launchValidationError, readLaunchRequest } from './request.mjs'
 import { payloadFailure, publishScope } from './scope.mjs'
-import { migotoPaths, prepareMigotoFiles } from './migoto-layout.mjs'
+import { migotoPaths, stageMigotoFiles } from './migoto-layout.mjs'
 
 // 只读查询共用启动的路径解析，但不会初始化 Wine 或执行脚本。
 const action = process.argv[2]
@@ -41,11 +41,34 @@ function useDiagnosticPipe(enabled) {
   if (framed) process.stdout.on('error', closeDiagnosticPipe)
 }
 
+async function verifyDx12Deployment(input) {
+  const { dx12BridgeSource, dx12Source, verifyDx12Adapter, verifyDx12Library } = await import('./dx12-session.mjs')
+  await dx12BridgeSource(input)
+  if (input.mode === 'wwmi-dx12') {
+    const { managedReshade, originalCore, originalPackage, verifyManagedReshade, verifyOriginalPackage } = await import('./wwmi-dx12.mjs')
+    const reshade = managedReshade(input)
+    await Promise.all([verifyOriginalPackage(originalPackage(input)), originalCore(input), reshade && verifyManagedReshade(reshade)])
+  } else {
+    await verifyDx12Library(dx12Source(input))
+    if (input.mode === 'zzmidx12') await verifyDx12Adapter(input)
+  }
+}
+
 async function deploy(input) {
   // Rust 已持有安装任务租约，复用启动时的校验和部署，不调用 Proton 或 Bridge。
-  const { dataDir, taskId, options, deployment } = input
-  await prepareMigotoFiles(migotoPaths(dataDir, taskId), options, deployment)
+  const { dataDir, taskId, options, deployment, stage } = input
+  if (input.mode) await verifyDx12Deployment(input)
+  else await stageMigotoFiles(migotoPaths(dataDir, taskId), stage, options, deployment)
   reply(null)
+}
+
+async function launchSession(plan, { diagnostics, target, migoto }) {
+  // 预览不探测图形栈；只有实际的 DX12 会话需要宿主 Vulkan 证据。
+  if (plan.dx12) {
+    const { verifyDx12Runtime } = await import('./migoto-check.mjs')
+    await verifyDx12Runtime(plan, migoto.vulkan64)
+  }
+  await runGame(plan, { settings: diagnostics, target, session }, report)
 }
 
 async function operate(input) {
@@ -66,11 +89,18 @@ async function operate(input) {
     const { executable, cwd } = await gameFiles(target, config)
     return reply({ executable, cwd })
   }
-  const plan = await planGame(process.cwd(), { config, target, lockedPrefix, migoto })
+  const request = { config, target, lockedPrefix, migoto }
+  // 显式重检可在两级开关关闭时执行，不写入任何启动状态。
+  if (action === 'migoto-check') {
+    const { checkMigoto } = await import('./migoto-check.mjs')
+    return reply(await checkMigoto(process.cwd(), request))
+  }
+  const plan = await planGame(process.cwd(), request)
+  if (!launch) return reply({ command: commandText(plan.command) })
   // 外层持有运行租约，组内执行器只运行前置、注册表和游戏命令。
-  if (launch) await runGame(plan, { settings: diagnostics, target, session }, report)
+  await launchSession(plan, { diagnostics, target, migoto })
   // 有采集器时 stdout 已是私有帧流；Rust 根据助手退出状态生成简短业务回执。
-  if (!framed) reply(launch ? { completed: true } : { command: commandText(plan.command) })
+  if (!framed) reply({ completed: true })
 }
 
 try {

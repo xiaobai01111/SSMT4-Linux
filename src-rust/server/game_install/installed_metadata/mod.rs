@@ -7,7 +7,7 @@ mod storage;
 mod tests;
 
 use super::{deploy, registry::Installed};
-use crate::server::{database, download::object_identity, task_cache};
+use crate::server::{database, filesystem::storage_volume, task_cache};
 pub(crate) use migrate::migrate;
 use rusqlite::params;
 use std::{fs::File, io, path::Path};
@@ -60,7 +60,7 @@ pub(super) fn owns_cache(id: i64, root: &File, sha: (&str, Option<&str>)) -> io:
         return Ok(false);
     };
     let dir = task_cache::local_child(root, CACHE.as_ref())?;
-    Ok(object_identity(&dir)? == expected)
+    storage_volume::matches_packed(&dir, expected)
 }
 
 pub(super) enum Contents {

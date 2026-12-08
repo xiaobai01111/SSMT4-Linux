@@ -39,6 +39,19 @@ fn seed_worktree(project: &Path) -> io::Result<()> {
     fs::write(index.join("sources.toml"), "version = '1.0.0'\nsources = []\n")
 }
 
+// PATH 只放 Node 和当前版本的 Electron 夹具，不依赖开发机安装的裸名命令。
+fn use_versioned_electron(command: &mut Command, project: &Path, name: &str) -> TestResult {
+    use std::os::unix::{ffi::OsStrExt, fs::symlink};
+    let node = Command::new("node").args(["-e", "process.stdout.write(process.execPath)"]).output()?;
+    assert!(node.status.success(), "{node:?}");
+    let bin = project.join("bin");
+    fs::create_dir(&bin)?;
+    symlink(std::ffi::OsStr::from_bytes(&node.stdout), bin.join("node"))?;
+    symlink(Path::new(env!("CARGO_MANIFEST_DIR")).join("src-rust/tests/logging/fixtures/electron"), bin.join(name))?;
+    command.env("PATH", bin).env_remove("SSMT4_ELECTRON").env_remove("SSMT4_INSTALLED_LAUNCHER");
+    Ok(())
+}
+
 // 独立子进程从 stdin 读取所有给定事件，stdout 仅供协议使用。
 fn complete(command: &mut Command, events: &[Value]) -> io::Result<Output> {
     let mut child = command.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;

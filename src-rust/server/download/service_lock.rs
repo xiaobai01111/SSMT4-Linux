@@ -1,11 +1,13 @@
 //! 文件锁只协调下载服务，Config 仍独立管理自己的目录锁。
 
-use super::super::filesystem::{UserDirs, descriptor};
+use super::super::filesystem::{UserDirs, descriptor, storage_volume};
 use rustix::fs::{FlockOperation, Mode, OFlags, flock, openat};
 use rustix::io::Errno;
 use std::{fs::File, io, os::unix::fs::MetadataExt};
 
 pub(super) struct ServiceLock {
+    // 先解除进程内卷映射，再释放受管任务和布局的租约。
+    _volume: Option<storage_volume::Lease>,
     // 关闭描述符即释放内核锁，崩溃时由操作系统承担相同的释放动作。
     _file: File,
     _layout: Option<File>,
@@ -22,12 +24,13 @@ pub(super) fn io_context(error: &io::Error) -> &'static str {
 }
 
 impl ServiceLock {
-    /// 下载资料保存在 task_cache 的私有任务目录，不对不相关的自定义配置目录施加限制。
-    pub(super) fn for_user() -> io::Result<Self> {
-        // 独立调用下载库时同样需要阻止存储迁移，租约与服务锁一起释放。
-        let layout = super::super::filesystem::locations::storage_session(false)?;
-        let root = UserDirs::current()?.open_data_dir()?;
+    /// 两个业务根须在创建下载锁或迁移配置前完成核验。
+    pub(super) fn for_user(dirs: &UserDirs, root: File, layout: File) -> io::Result<Self> {
+        let path = dirs.data_dir();
+        storage_volume::registered_devices(&path, &root)?;
+        let previous = super::super::metadata::registered_download_device(&path, &root).ok().flatten();
         let mut lock = Self::acquire(&root)?;
+        lock._volume = storage_volume::register(path, root, previous)?;
         lock._layout = Some(layout);
         Ok(lock)
     }
@@ -45,7 +48,7 @@ impl ServiceLock {
             Errno::WOULDBLOCK => io::Error::new(io::ErrorKind::WouldBlock, LockBusy(error.into())),
             other => io::Error::from(other),
         })?;
-        Ok(Self { _file: fd, _layout: None })
+        Ok(Self { _volume: None, _file: fd, _layout: None })
     }
 }
 

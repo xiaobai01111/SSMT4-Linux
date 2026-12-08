@@ -28,14 +28,17 @@ class LoggedFixture(Fixture):
         return [row['event'] for row in rows if row.get('module') == 'cache_management' and row.get('operationId') == operation]
 
 
-def hit_second_body(cache, paths):
+def hit_second_body(cache):
+    count = 0
+
     def boundary(call):
+        nonlocal count
         body = call.path_at(0, 1)
         # 同名系统调用很多，只暂停属于实际缓存策略、位于受管父目录里的第二个隔离叶。
         if body.parent.parent != cache or body.name != 'body' or not body.parent.name.startswith('.ssmt4-cache-release-'):
             return False
-        paths.append(body)
-        return len(paths) == 2
+        count += 1
+        return body if count == 2 else None
     return boundary
 
 
@@ -53,22 +56,21 @@ def reported(host, operation, count):
 def interrupt(fixture, cache):
     # 记录已发布候选的 inode，重启结果不能靠相同文件名或相同正文蒙混。
     originals = {path.stat().st_ino: path for path in (cache / name for name in BOOTSTRAP)}
-    bodies = []
-    with syscall_cut('unlinkat', hit_second_body(cache, bodies), fixture.launch) as (child, reached):
+    with syscall_cut('unlinkat', hit_second_body(cache), fixture.launch) as (child, reached):
         host = Host(child, ready_socket(child.stdout))
         scan_id, status = start(host)
         assert status['phase'] == 'complete', status
         operation = host.value('cacheCleanSafe', scanId=scan_id)['operationId']
-        reached()
+        isolated = reached()
         assert all(not path.exists() for path in originals.values())
-        identity = bodies[-1].stat().st_ino
+        identity = isolated.stat().st_ino
         original = originals[identity]
         progress = host.value('cacheCleanStatus', operationId=operation)
         # 第一个叶已提交结果，第二个叶只进隔离，真实进度只能是 1。
         assert (progress['phase'], progress['processed'], progress['deleted']) == ('cleaning', 1, 1), progress
         reported(host, operation, 1)
         host.crash()
-    return operation, original, bodies[-1]
+    return operation, original, isolated
 
 
 def pending_record(fixture):

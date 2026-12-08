@@ -1,9 +1,11 @@
 import { expect, test, vi } from 'vitest'
-import { nextTick } from 'vue'
+import { h, nextTick, ref } from 'vue'
 import App from '@/App.vue'
+import ExperienceStep from '@/components/onboarding/ExperienceStep.vue'
 import type { IpcFailure, OnboardingSnapshot } from '@/desktop/bridge'
 import { defaults } from '@/desktop/preferences'
 import { mountSurface } from '../support/mount'
+import { button, failure, t } from '../settings/fixtures'
 
 // 迁移目的地不等于生效位置，报告必须同时保留路径和待办。
 const version = '2.3.4'
@@ -114,4 +116,54 @@ test('完成前保留真实检测和延期结果，保存失败不放行；收�
   expect(root.querySelector('.onboarding-dialog')).toBeNull()
   expect(desktop.versionCheck.mock.calls).toEqual([['check']])
   expect(desktop.completeOnboarding).toHaveBeenCalledTimes(2)
+})
+
+test('向导不把已发布但未能读回的日志设置报告为关闭', async () => {
+  const enabled = ref<boolean>()
+  const busy = ref(false)
+  // 第一次读确认已开启，发布后读失败，显式重试才确认新状态。
+  const storagePolicy = vi.fn().mockResolvedValueOnce(logPolicy).mockResolvedValueOnce(failure('无法重读'))
+    .mockResolvedValueOnce({ ...logPolicy, enabled: false })
+  const setStoragePolicy = vi.fn().mockResolvedValue({ ...failure('发布后目录同步失败'), errorCode: 'CONFIG_PUBLISHED_UNSYNCED' })
+  const { root } = await mountSurface(() => h(ExperienceStep, {
+    logEnabled: enabled.value, 'onUpdate:logEnabled': (value: boolean | undefined) => { enabled.value = value },
+    busy: busy.value, 'onUpdate:busy': (value: boolean) => { busy.value = value },
+  }), { globals: { ssmt4Diagnostics: { storagePolicy, setStoragePolicy } } })
+  const toggle = root.querySelector<HTMLInputElement>('#setup-logs')!
+  await vi.waitFor(() => expect(toggle.checked).toBe(true))
+  toggle.click()
+  // 三态控件表达未知，不能用普通关闭态代替尚未确认的宿主状态。
+  await vi.waitFor(() => expect(toggle.indeterminate).toBe(true))
+  expect(toggle.disabled).toBe(true)
+  expect(enabled.value).toBeUndefined()
+  expect(root.textContent).toContain(t('configSave.unsynced'))
+  expect(root.textContent).toContain(t('configSave.unconfirmed'))
+  button(root, 'configSave.readCurrent').click()
+  await vi.waitFor(() => expect(toggle.disabled).toBe(false))
+  expect(toggle.indeterminate).toBe(false)
+  expect(enabled.value).toBe(false)
+  expect(setStoragePolicy).toHaveBeenCalledExactlyOnceWith({ ...logPolicy, enabled: false })
+  expect(storagePolicy.mock.calls).toEqual([[], [], []])
+})
+
+test('向导的只读日志设置拒绝保留原开关，明确提示且不重读', async () => {
+  const enabled = ref<boolean>()
+  const busy = ref(false)
+  const storagePolicy = vi.fn().mockResolvedValue(logPolicy)
+  const problem = failure('native log refusal')
+  const setStoragePolicy = vi.fn().mockResolvedValue({ ...problem, errorCode: 'CONFIG_READ_ONLY' })
+  const { root } = await mountSurface(() => h(ExperienceStep, {
+    logEnabled: enabled.value, 'onUpdate:logEnabled': (value: boolean | undefined) => { enabled.value = value },
+    busy: busy.value, 'onUpdate:busy': (value: boolean) => { busy.value = value },
+  }), { globals: { ssmt4Diagnostics: { storagePolicy, setStoragePolicy } } })
+  const toggle = root.querySelector<HTMLInputElement>('#setup-logs')!
+  await vi.waitFor(() => expect(toggle.checked).toBe(true))
+  toggle.click()
+  await vi.waitFor(() => expect(root.textContent).toContain(`${t('configSave.readOnly')} [诊断 ${problem.operationId}]`))
+  // 只读拒绝并未发布，向导上报的仍是旧值，不应进入等待复读的第三态。
+  expect(toggle.checked).toBe(true)
+  expect(enabled.value).toBe(true)
+  expect(toggle.indeterminate).toBe(false)
+  expect(setStoragePolicy).toHaveBeenCalledExactlyOnceWith({ ...logPolicy, enabled: false })
+  expect(storagePolicy).toHaveBeenCalledOnce()
 })

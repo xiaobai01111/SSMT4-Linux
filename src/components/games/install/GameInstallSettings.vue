@@ -32,6 +32,12 @@ const launcherStatus = computed(() => installed.value?.online ? 'game.import.lau
 const publisher = computed(() => launcher.value || imported.value?.associated || imported.value?.prefixLauncher)
 // 关联正文离线不妨碍独立安装的官方启动器使用自己的 Prefix。
 const launcherOnline = computed(() => launcher.value ? installed.value?.online : imported.value?.state === 'ready')
+const bodyUnavailable = computed(() => imported.value && imported.value.state !== 'ready')
+const importTone = computed(() => {
+  const state = imported.value?.state
+  if (state === 'ready') return 'badge-success'
+  return state === 'accessDenied' || state === 'unknown' ? 'badge-error' : 'badge-warning'
+})
 // 冻结目标是计划位置；只有宿主返回成功登记后才能称为已安装目录。
 const location = computed(() => installed.value ?? imported.value ?? props.status?.pendingLocation)
 const job = computed(() => {
@@ -140,7 +146,7 @@ function maintain(action: 'verify' | 'uninstall', jobId: string) {
         <span v-else-if="installed" class="badge badge-soft" :class="installed.online ? 'badge-success' : 'badge-warning'">
           {{ t(launcher ? launcherStatus : installed.online ? 'game.install.installed' : 'game.install.registeredOffline') }}
         </span>
-        <span v-if="imported" class="badge badge-soft" :class="imported.state === 'ready' ? 'badge-success' : 'badge-warning'">
+        <span v-if="imported" class="badge badge-soft" :class="importTone">
           {{ t(`game.import.${imported.state}`) }}
         </span>
         <span v-else-if="!installed && job" class="badge badge-soft badge-info">
@@ -212,16 +218,16 @@ function maintain(action: 'verify' | 'uninstall', jobId: string) {
     <GameDirectoryBinding v-if="status && (imported || (canBindDirectory && !job && (!installed || launcher)))"
       :status="status" :locked="locked" :execute="execute" />
 
-    <section v-if="publisher" class="card card-border install-card">
-      <h3 class="card-title">{{ t('game.update.title') }}</h3>
-      <p class="editor-help">{{ t('game.update.publisherHint') }}</p>
+    <section v-if="publisher && (launcher || !bodyUnavailable)" class="card card-border install-card">
+      <h3 class="card-title">{{ t(bodyUnavailable ? 'game.import.launcher' : 'game.update.title') }}</h3>
+      <p v-if="!bodyUnavailable" class="editor-help">{{ t('game.update.publisherHint') }}</p>
       <div class="card-actions">
         <button type="button" class="btn btn-sm" :disabled="locked || !launcherOnline || !startLauncher" @click="startLauncher?.()">
-          {{ t('game.update.openLauncher') }}
+          {{ t(bodyUnavailable ? 'game.import.startLauncher' : 'game.update.openLauncher') }}
         </button>
       </div>
     </section>
-    <GameDirectoryUpdate v-else-if="status && imported" :key="`${status.gameId}:${imported.jobId}`"
+    <GameDirectoryUpdate v-else-if="!publisher && status && imported" :key="`${status.gameId}:${imported.jobId}`"
       :status="status" :imported="imported" :game-name="gameName" :locked="locked" :execute="execute" />
 
     <section v-if="status && !installed && !job && !imported" class="card card-border install-card">

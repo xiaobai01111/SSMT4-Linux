@@ -1,4 +1,4 @@
-import { dialog, shell } from 'electron'
+import { dialog, screen, shell } from 'electron'
 import { bindGameMedia } from './game-media.mjs'
 import { bindGameSettings } from './game-profiles.mjs'
 import { bindHomeGames } from './home-games.mjs'
@@ -9,7 +9,7 @@ import { bindResourceCheck } from './resource-check.mjs'
 // 加载页面之前注册全部库权限，确保首次 IPC 也经过窗口和来源校验。
 export function bindDesktopLibrary(window, page, { root, writer, operations }) {
   const contents = window.webContents
-  bindGameSettings(window, page, { dialog, root, writer, openPath: path => shell.openPath(path) })
+  bindGameSettings(window, page, { dialog, screen, root, writer, openPath: path => shell.openPath(path) })
   bindGameMedia(contents, page)
   bindHomeGames(contents, page, { root, log: operations('game_library') })
   bindMigoto(contents, page, {

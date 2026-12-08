@@ -223,7 +223,7 @@ pub(crate) struct Inventory {
     pub issues: Vec<String>,
     // 稀疏记录本地化键，序号仍对应完整的问题原文列表。
     issue_codes: Vec<(usize, &'static str)>,
-    catalog: Option<rusqlite::Connection>,
+    catalog: Option<catalog::Catalog>,
     // 在某个来源实际需要库凭据之前不要把数据库错误传播给其他任务。
     catalog_issue: Option<String>,
 }

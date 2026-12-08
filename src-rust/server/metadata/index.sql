@@ -2,6 +2,7 @@
 PRAGMA application_id=1397576756;
 PRAGMA user_version=1;
 CREATE TABLE identity (id TEXT PRIMARY KEY NOT NULL);
+-- dev 是建库时的卷内登记编号，不随系统重新枚举设备而改写；固定标记另行证明原卷。
 CREATE TABLE objects (digest TEXT PRIMARY KEY NOT NULL, dev INTEGER NOT NULL, ino INTEGER NOT NULL);
 CREATE TABLE links (parent TEXT NOT NULL REFERENCES objects(digest) ON DELETE CASCADE, child TEXT NOT NULL REFERENCES objects(digest), PRIMARY KEY(parent,child));
 -- NULL 是可信的删除凭据；缺行表示从未为该键建立基线。

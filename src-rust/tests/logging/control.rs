@@ -4,6 +4,7 @@ use super::*;
 use serde::{Deserialize, de::DeserializeOwned};
 use std::{
     io::{BufRead, BufReader, Lines},
+    os::unix::fs::{PermissionsExt, symlink},
     process::{Child, ChildStdin, ChildStdout},
 };
 
@@ -111,9 +112,10 @@ fn inspect_live_and_history(writer: &mut Control) -> io::Result<String> {
     // 开窗边界也排除已经接收、尚未分发的旧消息。
     writer.submit(&[entry("ERROR", "before_viewer")])?;
     let after: u64 = writer.accepted("liveStart", json!({}))?;
-    // 使用合成凭据同时检查终端、实时查看器和历史文件保留原文。
+    // 合成凭据在公开字段隐去，其余内容、关联号和重复计数三端一致。
     let mut visible = entry("WARNING", "after_viewer");
     visible["cause"] = json!("Cookie: fixture-session");
+    visible["operationId"] = json!("01234567-89ab-4def-8123-456789abcdef");
     // 同一批入队，不依赖多次往返赶上重复窗口。
     writer.submit(&[visible.clone(), visible.clone(), visible])?;
     // flush 等待两端输出，历史读取得到的不能是仍在队列中的记录。
@@ -123,7 +125,8 @@ fn inspect_live_and_history(writer: &mut Control) -> io::Result<String> {
         .events
         .try_into()
         .map_err(|events: Vec<String>| io::Error::new(io::ErrorKind::InvalidData, format!("实时窗口应仅有一行：{events:?}")))?;
-    assert!(line.ends_with(r"WARNING [frontend] after_viewer：Cookie: fixture-session | a\nb *3"), "{line}");
+    assert!(line.ends_with(r"WARNING [frontend] after_viewer：[REDACTED] [诊断 01234567-89ab-4def-8123-456789abcdef] | a\nb *3"), "{line}");
+    assert!(!line.contains("fixture-session"), "{line}");
     // 关闭再打开只重置可见队列，不重置同一写者的游标。
     writer.accepted::<()>("liveStop", json!({}))?;
     let reopened_at: u64 = writer.accepted("liveStart", json!({}))?;
@@ -151,6 +154,45 @@ fn check_saved(writer: &mut Control, line: &str) -> io::Result<()> {
         let reply = writer.exchange(action, args)?;
         assert_eq!(reply["ok"], false, "{action}：{reply}");
     }
+    Ok(())
+}
+
+#[test]
+fn saving_log_storage_policy_does_not_require_the_recovery_store() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let path = home.path();
+    let initial = Command::new(APP)
+        .env("HOME", path)
+        .env("XDG_CONFIG_HOME", path.join("elsewhere"))
+        .env_remove(ssmt4_linux::RESOURCE_ENV)
+        .current_dir(path)
+        .output()?;
+    assert!(initial.status.success(), "{}", String::from_utf8_lossy(&initial.stderr));
+    // 保留固定标记，只移开实际恢复库来模拟不可用。
+    let root = path.join(".SSMT4-Linux");
+    let moved = fs::rename(root.join("Metadata"), root.join("old-metadata"));
+    moved?;
+    let file = root.join("config/log-storage.json");
+    let sidecar = file.with_added_extension("tmp");
+    let retained = root.join("retained-policy");
+    // 保留一个被旧暂存名引用的用户文件，不允许新策略通过它写出。
+    let written = fs::write(&retained, b"unrelated policy sidecar");
+    written?;
+    symlink(&retained, &sidecar)?;
+    let (child, mut control) = start_writer(path)?;
+    let mut policy: Value = control.accepted("storagePolicy", json!({}))?;
+    policy["enabled"] = json!(false);
+    control.accepted::<Value>("setStoragePolicy", policy)?;
+    drop(control);
+    assert!(child.wait_with_output()?.status.success());
+    // 回读实际业务文件，不能只相信日志进程返回的成功值。
+    let live: Value = serde_json::from_slice(&fs::read(&file)?)?;
+    assert_eq!(live["enabled"], false);
+    assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read_link(&sidecar)?, retained);
+    let retained_bytes = fs::read(&sidecar)?;
+    assert_eq!(retained_bytes, b"unrelated policy sidecar");
+    assert!(!root.join("Metadata").exists());
     Ok(())
 }
 
@@ -185,6 +227,10 @@ fn write_then_disable_disk(home: &Path, mut policy: Value, message: &str) -> io:
 fn save_custom_rollover(home: &Path) -> io::Result<Value> {
     let (mut child, mut control) = start_writer(home)?;
     let policy: Value = control.accepted("storagePolicy", json!({}))?;
+    // 诊断可先于普通启动，查询默认策略不得建立任何活动业务目录或布局索引。
+    let root = home.join(".SSMT4-Linux");
+    assert!(!root.join("config").exists());
+    assert!(!root.join("locations/locations.json").exists());
     assert_eq!(policy["maxFileMiB"], 20);
     assert_eq!(policy["maxFiles"], 10);
     assert_eq!(policy["maxTotalMiB"], 512);

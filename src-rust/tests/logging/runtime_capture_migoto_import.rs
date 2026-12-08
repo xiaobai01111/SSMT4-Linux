@@ -60,9 +60,9 @@ fn offline_game_import_keeps_owned_mods_separate_from_the_body() -> TestResult {
     assert_eq!(actual["path"], json!(task.join("Mod")));
     let deployed = stage(&data, "43")?;
     let retained = task.join("ShaderFixes/keep.ini");
-    // 全局关闭不依赖正文在线；只回收 3DMigoto，不删除用户目录。
-    drop(reply(switch(home.path(), None, false)?)?);
-    assert!(!deployed.exists());
+    // 外部盘离线不妨碍本地工作区，但任务号仍不能授权清空没有签发凭据的部署。
+    assert_kept(&switch(home.path(), None, false)?);
+    assert!(deployed.exists());
     let original = fs::read(&retained)?;
     assert_eq!(original, b"user data");
     // 旧任务号与令牌仍在磁盘上，失去登记后也不允许从 IPC 写入。

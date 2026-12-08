@@ -77,43 +77,45 @@ test('Dock 和游戏资料区分普通导入离线与官方启动器就绪', asy
   const desktop = host({ gameStatus: vi.fn(async () => ({ value: status })) })
   const launch = vi.fn().mockResolvedValue({ value: { completed: true } })
   const { root } = await mountSurface(HomeView, { globals: { ssmt4Desktop: { ...desktop, gameProfiles: {
-    read: async () => ({ value: null }), session: async () => ({ value: { phase: 'idle' } }), launch,
+    read: async () => ({ value: { launch: { executable: '/old/custom' } } }), session: async () => ({ value: { phase: 'idle' } }), launch,
   } } } })
-  // 普通导入无需填写额外的配置文件路径即可使用宿主的默认入口。
+  // 启动只发送游戏标识；已配置的自定义路径不能绕过后续的导入状态检查。
   const play = await vi.waitFor(() => button(root, 'game.launch.start'))
   play.click()
   await vi.waitFor(() => expect(play.disabled).toBe(false))
   expect(launch).toHaveBeenCalledExactlyOnceWith('atlas')
 
-  const offline = { ...importedDirectory, state: 'offline' } as const
-  status = installStatus({ imported: offline })
-  window.dispatchEvent(new Event('focus'))
-  await vi.waitFor(() => expect(root.textContent).toContain(t('game.import.offline')))
-  expect(root.textContent).not.toContain(t('game.launch.start'))
-  expect(root.textContent).not.toContain(t('game.settings.installTab'))
+  for (const state of ['offline', 'missingEntry', 'accessDenied', 'unknown'] as const) {
+    status = installStatus({ imported: { ...importedDirectory, state } })
+    window.dispatchEvent(new Event('focus'))
+    await vi.waitFor(() => button(root, `game.import.${state}`))
+    expect(root.textContent).not.toContain(t('game.launch.start'))
+    expect(root.textContent).not.toContain(t('game.settings.installTab'))
+  }
 
-  // 关联的外部本体断盘时，与已核实的 C: 启动器依然是两个状态。
+  // 关联正文权限被拒绝时，已核实的 C: 启动器依然独立可用。
   status = installStatus({ installed: { ...installed, entryInPrefix: true },
-    imported: { ...offline, associated: true, jobId: installed.jobId } })
+    imported: { ...importedDirectory, state: 'accessDenied', associated: true, jobId: installed.jobId } })
   window.dispatchEvent(new Event('focus'))
   await vi.waitFor(() => expect(button(root, 'game.import.startLauncher').disabled).toBe(false))
   button(root, 'game.settings.title').click()
   await vi.waitFor(() => {
     expect(root.querySelector('.editor-content')?.textContent).toContain(t('game.import.launcherReady'))
-    expect(root.querySelector('.editor-rail')?.textContent).toContain(t('game.import.offline'))
+    expect(root.querySelector('.editor-rail')?.textContent).toContain(t('game.import.accessDenied'))
   })
   expect(root.textContent).not.toContain(installed.version)
   // 安装页应通过站内保存的启动路由，不能点击按钮后绕过配置或偷偷下载。
   button(root, 'game.common.close').click()
   await vi.waitFor(() => expect(root.querySelector('dialog')).toBeNull())
-  // 正文未挂载时仍走启动器自己的工作区，不把原目录当启动参数。
-  button(root, 'game.import.offline').click()
+  // 正文不可访问时仍走启动器自己的工作区，不把原目录当启动参数或建议更新。
+  button(root, 'game.import.accessDenied').click()
   const update = await vi.waitFor(() => {
-    const action = button(root.querySelector('dialog')!, 'game.update.openLauncher')
+    const action = button(root.querySelector('dialog')!, 'game.import.startLauncher')
     expect(action.disabled).toBe(false)
     return action
   })
   expect(root.textContent).not.toContain(t('game.update.check'))
+  expect(root.textContent).not.toContain(t('game.update.publisherHint'))
   update.click()
   expect(launch).toHaveBeenNthCalledWith(2, 'atlas')
 

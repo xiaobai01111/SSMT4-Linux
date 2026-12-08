@@ -15,6 +15,7 @@ pub(crate) use output::{cache_release, cache_scan};
 mod pipeline;
 pub mod profile;
 mod protocol;
+mod public_text;
 mod repeat;
 mod sinks;
 pub(super) mod storage_policy;
@@ -22,6 +23,7 @@ pub(super) mod storage_policy;
 pub use event::{Event, valid_operation};
 pub use level::{Level, Policy, Source};
 use pipeline::Pipeline;
+pub use public_text::public_text;
 use serde_json::Value;
 use sinks::Location;
 use std::{io, time::Duration};
@@ -114,6 +116,12 @@ impl Logger {
     fn emit(&self, source: Source, event: Event) -> io::Result<()> {
         self.pipeline.ingress.push(source, event)
     }
+}
+
+/// 短命助手的异常只送回本次桌面操作，不创建或接管日志会话。
+#[doc(hidden)]
+pub fn install_helper_panic(id: String) {
+    crash::install_helper(id);
 }
 
 /// 独立宿主在退出前排空旧 stderr 结构化管道。

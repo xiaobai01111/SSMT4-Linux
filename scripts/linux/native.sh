@@ -10,6 +10,7 @@ version=$3
 }
 [[ -d $payload && -d $output ]]
 scripts=$(dirname -- "$(realpath -- "$0")")
+source "$scripts/build-sources.sh"
 source "$scripts/docker-mount.sh"
 source "$scripts/time-stage.sh"
 # 输出先写入同一文件系统的临时目录，失败时不交付半套原生包。
@@ -27,10 +28,14 @@ package_target() {
     "$image" bash /scripts/build.sh "$version" "$ext" > "$staging/$file"
 }
 
-package_target amd64 debian:12-slim deb
-rpm_image=$(time_stage 'RPM 工具镜像' docker build --platform linux/amd64 --quiet -f "$scripts/native/rpm.Dockerfile" "$scripts/native")
+deb_image=$(build_source '.images.debian | container_image')
+package_target amd64 "$deb_image" deb
+rpm_base=$(build_source '.images.rpm | container_image')
+rpm_image=$(time_stage 'RPM 工具镜像' docker build --platform linux/amd64 --quiet \
+  --build-arg "BASE_IMAGE=$rpm_base" -f "$scripts/native/rpm.Dockerfile" "$scripts/native")
 package_target x86_64 "$rpm_image" rpm --network none
-package_target x86_64 archlinux:base-devel pkg.tar.zst
+arch_image=$(build_source '.images.arch | container_image')
+package_target x86_64 "$arch_image" pkg.tar.zst
 
 # 全部原生包构建成功后再交付。
 for artifact in "$staging"/*; do

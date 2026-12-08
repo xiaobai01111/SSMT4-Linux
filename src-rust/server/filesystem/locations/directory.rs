@@ -1,12 +1,13 @@
 //! 布局索引、会话锁和恢复标识共用固定目录。升级只改目录名，不复制锁或重建索引。
 use super::{
-    INDEX, LEGACY_INDEX,
+    INDEX, LEGACY_INDEX, State, binding,
     control::{check_owned, try_exclusive},
-    user_dir,
+    defaults, user_dir,
 };
 use rustix::fs::{RenameFlags, renameat_with};
 use std::{fs::File, io, os::unix::fs::MetadataExt, path::Path};
 
+// 新旧索引都必须逐级核对所有者，避免升级时接管其他用户的目录。
 fn child(parent: &File, name: &str, create: bool) -> io::Result<File> {
     let open = if create { user_dir::open_child } else { user_dir::open_existing_child };
     let dir = open(parent, Path::new(name))?;
@@ -83,13 +84,17 @@ fn upgrade(base: &File, old: File) -> io::Result<File> {
 }
 
 /// 返回的句柄已经持有排他索引锁；首次创建与旧布局升级沿用同一锁序。
-pub(super) fn locked(base: &Path) -> io::Result<File> {
-    let base = user_dir::open_existing(base)?;
+pub(super) fn locked(path: &Path) -> io::Result<File> {
+    let base = user_dir::open_existing(path)?;
     check_owned(&base.metadata()?)?;
     if let Some(old) = optional(child(&base, LEGACY_INDEX, false))? {
         return upgrade(&base, old);
     }
-    let dir = current(&base, true)?;
+    let dir = match optional(current(&base, false))? {
+        Some(dir) => dir,
+        None if binding::first_use(path, &State::default(), None)? => current(&base, true)?,
+        None => return Err(binding::unverified("layout", &defaults(path).data, "找不到固定索引，但默认目录已有业务数据")),
+    };
     dir.lock()?;
     Ok(dir)
 }

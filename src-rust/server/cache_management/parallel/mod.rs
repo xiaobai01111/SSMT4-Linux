@@ -40,6 +40,9 @@ fn many(
     context: (Services<'_>, Duration),
     mut report: impl FnMut(usize, io::Result<bool>) -> io::Result<()>,
 ) -> io::Result<()> {
+    if batch.indices.iter().any(|&i| batch.snapshot.items[i].group().0 != Some(Source::Logs)) {
+        crate::server::filesystem::UserDirs::current()?.open_data_dir()?;
+    }
     // 只建立一次目录租约，外部重放须等所有在途事务结束。
     let journal = Journal::writer()?;
     let category = |index: usize| lane(&batch.snapshot, index);

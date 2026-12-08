@@ -153,9 +153,13 @@ impl State {
 
 impl Service {
     pub(crate) fn for_user() -> io::Result<Self> {
+        let _layout = crate::server::filesystem::locations::writer_session()?;
+        let dirs = crate::server::filesystem::UserDirs::current()?;
+        let data = dirs.open_data_dir()?;
+        dirs.open_config_dir(&data)?;
         let root = task_cache::root()?;
         let mut state = State::new(database::for_user()?);
-        state.maintenance = maintenance::Worklist::restore(&mut state.receipts)?;
+        state.maintenance = maintenance::Worklist::restore(&state.receipts)?;
         external_update::restore(state.receipts.read_connection().map_err(io::Error::other)?)?;
         let mut startup = startup::Publications::default();
         for id in task_cache::entries(&root)? {

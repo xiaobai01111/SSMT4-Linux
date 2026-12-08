@@ -7,7 +7,7 @@ test('无桌面桥时只能操作预览条目，且退出后不保留预览修�
   const panel = element(root, '.local-mods')
   // 没有游戏目录又没有桌面宿主，真实操作与示例入口必须区分。
   expect(element<HTMLSelectElement>(root, '.game-picker select').disabled).toBe(true)
-  expect(element(root, '.sidebar-context').textContent).toContain(t('mods.sidebar.noGame'))
+  expect(element(root, '.overview-card').textContent).toContain(t('mods.sidebar.noGame'))
   expect(panel.textContent).toContain(t('mods.desktopOnly'))
   expect(button(panel, 'mods.local.importMod').disabled).toBe(true)
   expect(button(panel, 'mods.local.openModsFolder').disabled).toBe(true)

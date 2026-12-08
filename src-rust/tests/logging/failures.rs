@@ -3,14 +3,38 @@
 use super::*;
 
 #[test]
+fn unregistered_layout_keeps_diagnostics_off_disk() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join(".SSMT4-Linux");
+    let logs = data.join("logs");
+    // 日志目录可写，但已有业务目录且缺少登记，不能推断用户允许写盘。
+    fs::create_dir_all(data.join("resource"))?;
+    fs::create_dir(&logs)?;
+    let output = complete(&mut command(dir.path()), &[entry("ERROR", "visible")])?;
+    assert!(output.status.success(), "{output:?}");
+    let text = std::str::from_utf8(&output.stderr)?;
+    assert!(text.contains("日志存储策略无法读取，已暂停写盘"), "{text}");
+    assert!(text.lines().any(|line| line.ends_with(r"ERROR [frontend] visible：底层读取失败 | a\nb")));
+    assert!(fs::read_dir(logs)?.next().is_none());
+    assert!(!dir.path().join("elsewhere").exists());
+    Ok(())
+}
+
+#[test]
 fn existing_non_directory_causes_terminal_fallback_without_overwrite() -> TestResult {
     let dir = tempfile::tempdir()?;
     let data = dir.path().join(".SSMT4-Linux");
-    fs::create_dir(&data)?;
+    let setup = Command::new(APP)
+        .env("HOME", dir.path())
+        .env_remove(ssmt4_linux::RESOURCE_ENV)
+        .current_dir(dir.path())
+        .arg("storage-bootstrap")
+        .output()?;
+    assert!(setup.status.success(), "{setup:?}");
     let path = data.join("logs");
     // 用现存普通文件阻止 mkdir，管理员和普通用户都会稳定命中此故障。
-    let seed = fs::write(&path, b"keep");
-    seed?;
+    let written = fs::write(&path, b"keep");
+    written?;
     let output = complete(&mut command(dir.path()), &[entry("ERROR", "visible"), entry("DEBUG", "hidden")])?;
     assert!(output.status.success());
     let text = std::str::from_utf8(&output.stderr)?;

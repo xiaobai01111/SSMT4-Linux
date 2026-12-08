@@ -1,5 +1,6 @@
 import { handledFailure, pollRecovered } from '@/diagnostics/operations'
 import type { GameInstallStatus } from '@/desktop/bridge'
+import { gameErrorKey } from '@/features/games/error'
 import type { GameRuntime } from '@/features/games/runtime'
 
 type Input = { gameId?: string, installation?: GameInstallStatus['installed'], imported?: GameInstallStatus['imported'],
@@ -24,7 +25,8 @@ export function useGameLaunchPaths(input: () => Input) {
         paths.value = reply.value
         pollRecovered('game_preview', { gameId, phase: 'paths' })
       } catch (cause) {
-        if (current) handledFailure('game_preview', cause, { notice: 'game.launch.previewFailed', gameId, phase: 'paths', polling: true })
+        if (current) handledFailure('game_preview', cause, { notice: gameErrorKey(cause) ?? 'game.launch.previewFailed',
+          gameId, phase: 'paths', polling: true })
       }
     }, 200)
     onCleanup(() => { current = false; window.clearTimeout(timer) })

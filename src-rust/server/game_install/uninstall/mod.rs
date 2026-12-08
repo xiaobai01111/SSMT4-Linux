@@ -22,7 +22,7 @@ use std::fs::File;
 use std::{io, path::Path};
 
 // 业务登记不足以证明所有权。原发布容器、任务收据与游戏树必须仍在同一组现场位置。
-pub(in crate::server::game_install) fn recovery_binding(data: &Path, row: &Installed) -> io::Result<(File, [u8; 64], [u64; 4])> {
+pub(crate) fn recovery_binding(data: &Path, row: &Installed) -> io::Result<(File, [u8; 64], [u64; 4])> {
     let site = Site::locate(data, row).map_err(|e| io::Error::new(e.kind(), "游戏任务根不可用，未重新登记"))?;
     let receipt = site.receipt().map_err(|e| io::Error::new(e.kind(), "原发布收据或容器不可核验，未重新登记"))?;
     let body = site.source().map_err(|e| io::Error::new(e.kind(), "游戏本体不可用，未重新登记"))?;
@@ -66,13 +66,13 @@ fn conflict() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "游戏卸载的安装目录、收据或隔离凭据不符；已保留登记，请核对原目录")
 }
 
-fn reserve(store: &mut Store<'_>, site: &Site<'_>) -> io::Result<Intent> {
+fn reserve(store: &mut Store<'_>, site: &Site<'_>, data: &Path) -> io::Result<Intent> {
     let receipt = site.receipt()?;
     let body = site.source()?;
     let db = store.db.connection().map_err(io::Error::other)?;
     ownership::Owner::load(db, store.row)?.check(site, &body)?;
     // 未持久化的请求只能观察；不能先改名或因入口文件损坏而放弃检查真实所有权。
-    store.begin(site.data, (identity(&site.root)?, identity(&receipt)?, identity(&body)?))
+    store.begin(data, (identity(&site.root)?, identity(&receipt)?, identity(&body)?))
 }
 
 fn resume(store: &mut Store<'_>, site: &Site<'_>, mut i: Intent) -> io::Result<()> {
@@ -97,20 +97,22 @@ fn resume(store: &mut Store<'_>, site: &Site<'_>, mut i: Intent) -> io::Result<(
     store.finish(&i)
 }
 
-fn run(record: &Installed, data: &Path, db: &mut Database) -> io::Result<()> {
+fn run(record: &Installed, (data, root): (&Path, File), db: &mut Database) -> io::Result<()> {
     let mut store = Store { db, row: record };
     // 旧窗口传入的快照可能过期。首先在同一配置库匹配完整登记，再接触游戏目录。
     let saved = store.load()?;
-    let site = Site::locate(data, record)?;
+    let site = Site::locate_in(root, record)?;
     let intent = match saved {
         Some(intent) => intent,
-        None => reserve(&mut store, &site)?,
+        None => reserve(&mut store, &site, data)?,
     };
     resume(&mut store, &site, intent)
 }
 
 pub(crate) fn remove_installation(record: &Installed) -> io::Result<()> {
+    let _layout = crate::server::filesystem::locations::writer_session()?;
     let dirs = UserDirs::current()?;
+    let root = dirs.open_data_dir()?;
     // 数据库和活动根只由宿主确定；渲染器没有路径或“强制取消登记”入口。
-    run(record, &dirs.data_dir(), &mut database::for_user()?)
+    run(record, (&dirs.data_dir(), root), &mut database::for_user()?)
 }

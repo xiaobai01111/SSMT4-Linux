@@ -2,7 +2,7 @@ import { expect, test, vi } from 'vitest'
 import { h } from 'vue'
 import GameInstallSettings from '../../../src/components/games/install/GameInstallSettings.vue'
 import { useGameInstallStatus } from '../../../src/composables/games/useGameInstallStatus'
-import type { GameDirectoryUpdate, GameDirectoryUpdatePage } from '../../../src/desktop/bridge'
+import type { GameDirectoryImport, GameDirectoryUpdate, GameDirectoryUpdatePage } from '../../../src/desktop/bridge'
 import { defaults } from '../../../src/desktop/preferences'
 import { usePreferencesStore } from '../../../src/stores/preferences'
 import { translate } from '../../../locales/translate.mjs'
@@ -214,6 +214,50 @@ test('重开后已中断计划可在来源缺失时显式继续，不自动检�
   externalUpdate = { ...externalUpdate, phase: 'complete' }
   window.dispatchEvent(new Event('focus'))
   await notice(t('game.update.complete'))
+})
+
+test('无法核验时关闭旧的更新确认，恢复访问后仍须重新确认', async () => {
+  let imported: GameDirectoryImport = importedDirectory
+  const gameStatus = async () => ({ value: installStatus({ imported, options, externalUpdate: attempt }) })
+  const files = async () => ({ value: page(0) }), apply = vi.fn()
+  const { root } = await mountInstall({ gameStatus, gameDirectoryUpdateFiles: files, applyGameDirectoryUpdate: apply })
+  const view = await vi.waitFor(() => button(root, 'game.update.viewResult'))
+  view.click()
+  const result = root.querySelector('dialog')!
+  await vi.waitFor(() => expect(button(result, 'game.update.review').disabled).toBe(false))
+  button(result, 'game.update.review').click()
+  await vi.waitFor(() => expect(button(result, 'game.update.confirm').disabled).toBe(false))
+
+  // 已冻结的计划可见不等于确认仍有效，目录未知时必须撤销打开中的提交界面。
+  imported = { ...imported, state: 'unknown' }
+  window.dispatchEvent(new Event('focus'))
+  await vi.waitFor(() => expect(result.open).toBe(false))
+  expect(root.textContent).not.toContain(t('game.update.check'))
+  view.click()
+  await vi.waitFor(() => expect(result.textContent).toContain(t('game.update.blocked')))
+  expect(result.textContent).not.toContain(t('game.update.confirm'))
+  expect(result.textContent).not.toContain(t('game.update.review'))
+
+  imported = importedDirectory
+  window.dispatchEvent(new Event('focus'))
+  await vi.waitFor(() => expect(result.open).toBe(false))
+  view.click()
+  await vi.waitFor(() => expect(button(result, 'game.update.review').disabled).toBe(false))
+  expect(result.textContent).not.toContain(t('game.update.confirm'))
+  expect(apply).not.toHaveBeenCalled()
+})
+
+test('从更新结果读取权限故障时显示翻译和原诊断编号', async () => {
+  const externalUpdate = { ...attempt, phase: 'failed', error: 'native I/O failure [诊断 cafe-1-2]',
+    errorCode: 'GAME_IMPORT_ACCESS_DENIED' } satisfies GameDirectoryUpdate
+  const gameStatus = async () => ({ value: installStatus({ imported: { ...importedDirectory, state: 'accessDenied' }, externalUpdate }) })
+  const { root } = await mountInstall({ gameStatus })
+  const view = await vi.waitFor(() => button(root, 'game.update.viewResult'))
+  view.click()
+  const result = root.querySelector('dialog[open]')!
+  expect(result.textContent).toContain(t('game.import.accessDeniedHint'))
+  expect(result.textContent).toContain('cafe-1-2')
+  expect(result.textContent).not.toContain('native I/O failure')
 })
 
 test('完成的文件清单可反复打开，关闭不会清掉结果或发起更新', async () => {

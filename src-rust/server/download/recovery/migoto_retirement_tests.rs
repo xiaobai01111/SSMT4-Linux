@@ -48,6 +48,7 @@ impl MemberPlan for Plan<'_> {
             target,
             sha256: None,
             md5: None,
+            source_range: None,
             launcher_installer: false,
             chunks: None,
             connections: None,

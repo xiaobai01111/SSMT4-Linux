@@ -70,6 +70,9 @@ pub(super) fn spawn(id: i64, token: &str, lease: File) -> io::Result<()> {
 pub(super) fn run(id: i64, token: &str) -> io::Result<()> {
     crate::server::development::select_installer_resources();
     let _layout = storage_session(false)?;
+    let dirs = crate::server::filesystem::UserDirs::current()?;
+    let data = dirs.open_data_dir()?;
+    dirs.open_config_dir(&data)?;
     let task = directory(id)?;
     let lease = attempt::inherited(&task)?;
     let attempt = Attempt::required(&task, token)?;

@@ -1,10 +1,12 @@
 import type { CacheBridge } from '../features/storage/cache'
 import type { GameDirectoryUpdatePage, GameInstallStatus, GameMaintenance } from '../features/games/install-status'
 import type { GameCaptureWarning } from '../shared/diagnostics/game-capture-warning'
-import type { MigotoBridge } from '../features/mods/migoto'
+import type { MigotoBridge, MigotoCheckResult } from '../features/mods/migoto'
 import type { RemoteModBridge, RemoteModProvider } from '../features/mods/model'
+import type { MetadataBridge } from './metadata'
 
 export type { GameDirectoryImport, GameDirectoryUpdate, GameDirectoryUpdatePage, GameInstallStatus, GameMaintenance, GameReleaseChoice } from '../features/games/install-status'
+export type { MetadataAction, MetadataHistoryPage, MetadataHistoryRow, MetadataItem, MetadataRebuildSelection, MetadataSelection, MetadataStatus } from './metadata'
 
 export type StorageKind = 'data' | 'config'
 export type StorageCommand = ['read' | 'cancel' | 'restart'] | ['choose' | 'reset', StorageKind]
@@ -16,67 +18,6 @@ interface IpcFailureDetails {
 }
 export type IpcFailure = IpcFailureDetails & { error: string }
 export interface OnboardingSnapshot { status: 'started' | 'completed', version: string }
-
-export type MetadataAction = 'restore' | 'accept'
-// 选择只回传报告和项目标识，不传原始内容、目标路径或候选代次。
-export interface MetadataSelection { reportId: string, items: { id: string, action: MetadataAction }[] }
-export interface MetadataItem {
-  id: string
-  kind: string
-  key: string
-  state: string
-  fields: string[]
-  generation: number
-  actions: MetadataAction[]
-  reason?: string | null
-  source?: 'trusted' | 'backup'
-  needsConfiguration?: string[]
-}
-export interface MetadataStatus {
-  reportId: string
-  directory: string
-  startedAt: number | null
-  // 启停检查时间由宿主使用 Unix 秒；未完成或未能核对的历史状态独立表示。
-  closedAt: number | null
-  interrupted: boolean | null
-  clean?: boolean | null
-  mode: 'normal' | 'recovery'
-  pending: boolean
-  items: MetadataItem[]
-  rebuild?: {
-    items: { kind: string, key: string, status: 'trusted' | 'original' | 'unavailable' | 'archive', needsConfiguration: string[] }[]
-    blocker: string | null
-  }
-  // 发布成功由宿主用 Unix 毫秒回执确认，保存待办不会生成回执。
-  rebuiltAt?: number | null
-}
-export interface MetadataHistoryRow {
-  kind: string
-  key: string
-  jobId?: string
-  // 原生任务号和游标可能超过 JS 安全整数；历史只读，不能拿来重启任务。
-  status: string
-  hidden: boolean
-  updatedMs?: number
-  subjectKind?: string
-  runId?: string
-  cursor?: string
-  action?: string
-  revision?: string
-  stageCount?: number
-  retryOf?: string
-  subjectId?: string
-}
-export interface MetadataHistoryPage { rows: MetadataHistoryRow[], nextCursor: string | null }
-interface MetadataBridge {
-  status: () => Promise<ProtonReply<MetadataStatus>>
-  check: () => Promise<ProtonReply<MetadataStatus>>
-  plan: (selection: MetadataSelection) => Promise<ProtonReply<MetadataStatus>>
-  rebuild: (reportId: string) => Promise<ProtonReply<MetadataStatus>>
-  cancel: () => Promise<ProtonReply<MetadataStatus>>
-  history: (cursor?: string) => Promise<ProtonReply<MetadataHistoryPage>>
-  restart: () => Promise<ProtonReply<MetadataStatus>>
-}
 
 export type GamePathKind = 'file' | 'directory'
 // 只有用户确认选择才返回路径；系统故障和主动取消可在界面中分别提示。
@@ -91,6 +32,7 @@ interface GameProfilesBridge {
   read: (id: string) => Promise<GameProfileReply<unknown>>
   save: (id: string, json: string) => Promise<GameProfileReply<unknown>>
   preview: (id: string, json: string) => Promise<GameProfileReply<{ command: string }>>
+  migotoCheck: (id: string, json: string) => Promise<GameProfileReply<MigotoCheckResult>>
   paths: (id: string, json: string) => Promise<GameProfileReply<{ executable: string, cwd: string }>>
   launch: (id: string) => Promise<{ value: { completed: true, captureWarnings?: GameCaptureWarning[] } } |
     (IpcFailure & { captureWarnings?: GameCaptureWarning[] })>
@@ -105,11 +47,18 @@ export type VersionAction = 'read' | 'edit' | 'check' | 'open'
 // 首页配置只保存资源 ID。图像、名称始终取自当前登记的游戏。
 export interface HomeGames { ids: string[], selected: string | null }
 export interface GameResource { id: string, name: string, revision: string, iconPath: string, backgroundPath: string, hasBackground: boolean }
+// 已确认空列表不是读取故障；预发布保留原始标签，但不授权打开发布页。
+type ProgramRelease =
+  | { status: 'update' | 'current' | 'local_newer' | 'unknown' | 'prerelease_only', tag: string, error?: never }
+  | { status: 'unavailable', tag?: never, error?: never }
+  | { status?: never, tag?: never, error: string }
+
 export interface ProgramVersions {
   local: string
+  build: string
   configuration: string
   worktree?: true
-  sources: { name: string, release?: { tag?: string, status?: 'update' | 'current' | 'local_newer' | 'unknown' | 'unavailable', error?: string } }[]
+  sources: { name: string, release?: ProgramRelease }[]
 }
 export interface ResourceCheck extends IpcFailureDetails {
   sources: { id: string, name: string }[]
@@ -295,6 +244,8 @@ declare global {
   interface Window {
     readonly ssmt4Desktop?: {
       readonly recovery: boolean
+      readonly databaseReady: boolean
+      readonly startupIssue: boolean
       onboarding?: () => Promise<OnboardingSnapshot | IpcFailure | null>
       completeOnboarding?: () => Promise<OnboardingSnapshot | IpcFailure | null>
       readonly metadata: MetadataBridge

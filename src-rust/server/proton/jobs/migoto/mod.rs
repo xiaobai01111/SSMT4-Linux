@@ -1,8 +1,11 @@
 //! 资源包和兼容层共享任务编号、控制与历史；部署仍由 3DMigoto 管理页单独发起。
 
+#[cfg(test)]
+mod tests;
 mod worker;
 
 use super::{Center, Control, DownloadJob, Store, Subject, bounded};
+use crate::logging::{Event, Level};
 use crate::server::{
     download::{DownloadError, MemberPlan, Phase, TaskSnapshot},
     filesystem::UserDirs,
@@ -11,7 +14,7 @@ use crate::server::{
     task_cache,
     task_progress::Frame,
 };
-use std::io;
+use std::{io, path::Path};
 
 // 前端按来源和标签查任务；不同导入器可以发布同名标签。
 fn key(job: &Frozen) -> String {
@@ -42,26 +45,55 @@ fn scan(store: &mut Store, cursor: Option<i64>, mut visit: impl FnMut(Frozen) ->
     Ok(())
 }
 
+// 查重与编号分配共用账本锁，多个窗口不能为同一资源重复派工。
+fn matching_active(store: &mut Store, key: (&str, &str)) -> io::Result<Option<Frozen>> {
+    let mut existing = None;
+    scan(store, None, |job| {
+        if job.key() == key {
+            existing = Some(job);
+        }
+        Ok(existing.is_none())
+    })?;
+    Ok(existing)
+}
+
 impl Center<'_> {
     pub(in super::super) fn enqueue_migoto(&self, source: &str, version: &str) -> io::Result<DownloadJob> {
         let dirs = UserDirs::current()?;
         let data = dirs.data_dir();
         // 页面只能提交标识；网络地址和待交付附件由宿主冻结。
-        packages::validate_request(&data, source, version)?;
-        let installed = packages::contains(&data, source, version)?;
-        let mut store = self.ledger()?;
-        self.accepting()?;
-        // 查重与编号分配共用账本锁，多个窗口不能为同一资源重复派工。
-        let mut existing = None;
-        scan(&mut store, None, |job| {
-            if job.key() == (source, version) {
-                existing = Some(job);
+        let probe = packages::requested_install(&data, source, version)?;
+        self.enqueue_migoto_checked(&data, (source, version), probe)
+    }
+
+    fn enqueue_migoto_checked(
+        &self,
+        data: &Path,
+        key: (&str, &str),
+        (mut installed, selected): (bool, packages::PackageSource),
+    ) -> io::Result<DownloadJob> {
+        loop {
+            let mut store = self.ledger()?;
+            self.accepting()?;
+            if let Some(job) = matching_active(&mut store, key)? {
+                job.check_reuse(&selected)?;
+                return self.migoto_snapshot(&job);
             }
-            Ok(existing.is_none())
-        })?;
-        if let Some(job) = existing {
-            return self.migoto_snapshot(&job);
+            if installed || !packages::receipt_present(data, key)? {
+                return self.register_migoto(&mut store, key, (installed, selected));
+            }
+            // 首次读盘后任务可能已发布并结算。看到新收据后先归还账本，再复核正文。
+            drop(store);
+            installed = packages::selected_installed(data, &selected, key.1)?;
         }
+    }
+
+    fn register_migoto(
+        &self,
+        store: &mut Store,
+        (source, version): (&str, &str),
+        (installed, selected): (bool, packages::PackageSource),
+    ) -> io::Result<DownloadJob> {
         // 接入前已下载的版本没有任务号；首次操作只登记历史，不重新传输。
         if installed && let Some(row) = store.completed_download("migoto", &format!("{source}:{version}"))? {
             return Ok(row);
@@ -69,12 +101,12 @@ impl Center<'_> {
         let root = store.root.clone();
         let db = store.connection()?;
         let id = task_cache::allocate_after(&root, database_floor(db)?, db)?;
-        let job = Frozen::new_queued(&root, id, (source, version))?;
+        let job = Frozen::new_queued(&root, id, (selected, version))?;
         if installed {
-            return self.settle_migoto(&mut store, &job, "complete");
+            return self.settle_migoto(store, &job, "complete");
         }
         // 阶段使用全局账本，离开设置页仍能查看或控制。
-        self.sample_migoto(&store, &job, true)?;
+        self.sample_migoto(store, &job, true)?;
         self.wake.notify_all();
         self.migoto_snapshot(&job)
     }
@@ -189,6 +221,14 @@ impl Center<'_> {
         }
         // 回执先提交；清理中断后只重放退役，不再次下载或发布。
         store.settle_download(&row, || self.retire_migoto(job))?;
+        if phase == "failed" {
+            // 单行日志不单列任务字段，正文也保留任务号；历史提交失败时不提前报告。
+            let id = job.id();
+            let mut event = Event::new(Level::Error, ("migoto", "install_failed"), &format!("3DMigoto 任务 {id} 安装失败")).with_task(id);
+            event.phase = Some(phase.into());
+            event.cause = row.error.clone();
+            event.record();
+        }
         Ok(row)
     }
 

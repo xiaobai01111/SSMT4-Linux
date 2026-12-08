@@ -2,13 +2,28 @@
 import type { GameBackground } from '@/features/games/info'
 import { usePreferencesStore } from '@/stores/preferences'
 
+const MAX_DECODED_CACHE = 32
+
 const preferences = usePreferencesStore()
 const props = defineProps<{ source?: string | null, custom?: GameBackground, videoPaused?: boolean }>()
 const { baseURL, cdnURL } = useRuntimeConfig().app
 const backgroundUrl = `${cdnURL || baseURL}index.png`
-const visible = shallowRef<{ url: string, fit: GameBackground['fit'] }>()
+// 同窗口内复用已解码的图片地址，切回页面时首帧直接呈现，不再露出纯色底并重播淡入动画。
+const decodedUrls = useState<Set<string>>('ssmt4-decoded-backdrops', () => new Set())
 const picture = computed(() => props.custom?.type === 'image' ? props.custom : undefined)
 const video = computed(() => props.custom?.type === 'video' ? props.custom : undefined)
+
+function initialBackdrop(): { url: string, fit: GameBackground['fit'] } | undefined {
+  if (picture.value && decodedUrls.value.has(picture.value.url)) {
+    return { url: picture.value.url, fit: picture.value.fit }
+  }
+  if (props.source === null) return undefined
+  const candidate = props.source || backgroundUrl
+  return decodedUrls.value.has(candidate) ? { url: candidate, fit: 'cover' } : undefined
+}
+
+const initialVisible = initialBackdrop()
+const visible = shallowRef<{ url: string, fit: GameBackground['fit'] } | undefined>(initialVisible)
 const player = useTemplateRef<HTMLVideoElement>('player')
 const videoReady = ref(false)
 watch(() => video.value?.url, () => { videoReady.value = false })
@@ -23,10 +38,28 @@ watch([player, () => props.videoPaused, () => video.value?.loop], ([element, pau
   }
 }, { flush: 'post' })
 
+function rememberDecoded(url: string) {
+  const cache = decodedUrls.value
+  if (cache.has(url)) return
+  if (cache.size >= MAX_DECODED_CACHE) {
+    const oldest = cache.values().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+  cache.add(url)
+}
+
 async function decoded(url: string) {
+  if (decodedUrls.value.has(url)) return url
   const image = new Image()
   image.src = url
-  try { await image.decode(); return url } catch { return undefined }
+  try {
+    await image.decode()
+    rememberDecoded(url)
+    return url
+  } catch {
+    decodedUrls.value.delete(url)
+    return undefined
+  }
 }
 
 watch([() => props.source, picture], async ([source, custom], _, onCleanup) => {
@@ -34,6 +67,7 @@ watch([() => props.source, picture], async ([source, custom], _, onCleanup) => {
   let active = true
   onCleanup(() => { active = false })
   if (custom) {
+    if (visible.value?.url === custom.url && visible.value.fit === custom.fit) return
     const ready = await decoded(custom.url)
     if (!active) return
     if (ready) {
@@ -42,7 +76,9 @@ watch([() => props.source, picture], async ([source, custom], _, onCleanup) => {
     }
   }
   if (source === null) return
-  let ready = await decoded(source || backgroundUrl)
+  const candidate = source || backgroundUrl
+  if (visible.value?.url === candidate && visible.value.fit === 'cover') return
+  let ready = await decoded(candidate)
   if (!ready && source && active) ready = await decoded(backgroundUrl)
   // 解码结束时可能已经切换到另一款游戏，旧请求不能再发布图片。
   if (active) visible.value = ready ? { url: ready, fit: 'cover' } : undefined
@@ -54,7 +90,7 @@ watch([() => props.source, picture], async ([source, custom], _, onCleanup) => {
     class="content-backdrop" aria-hidden="true"
     :style="{ '--content-blur': preferences.appearance.contentBlur + 'px', '--content-opacity': preferences.appearance.contentOpacity / 100 }"
   >
-    <Transition name="wallpaper" appear>
+    <Transition name="wallpaper" :appear="!initialVisible">
       <img v-if="visible" :key="visible.url" :src="visible.url" :style="{ objectFit: visible.fit }" alt="" draggable="false" />
     </Transition>
     <!-- 视频开始播放前保留下层图片，加载失败时继续显示底图。 -->

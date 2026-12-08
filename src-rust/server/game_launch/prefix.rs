@@ -2,15 +2,16 @@
 
 use super::options::{Launch, abs_or_empty};
 use crate::server::{
-    filesystem::{descriptor, open_existing},
+    filesystem::{FileMark, descriptor},
     game_install::{guard, imports, layout, registry},
     task_cache,
 };
 use rusqlite::Connection;
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::fs::{RenameFlags, renameat_with};
 use std::{
     fs::File,
     io,
+    os::{fd::AsRawFd, unix::process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -22,7 +23,7 @@ fn lock(path: &Path, custom: bool) -> io::Result<(PathBuf, File)> {
     }
     // 自定义目录可以使用链接；受管路径必须直接指向登记中的实际目录。
     let path = if custom { path.canonicalize()? } else { path.to_owned() };
-    let directory = open_existing(&path)?;
+    let directory = task_cache::open_business_path(&path)?;
     // 两个游戏通过不同设置引用同一目录时，仍共用这个目录的锁。
     guard::exclusive(&directory)?;
     Ok((path, directory))
@@ -39,10 +40,10 @@ pub(super) fn operate(game: (&Connection, &str), launch: &Launch, (action, expec
         return existing_path(&path);
     }
     crate::server::game_install::check_external_update_idle(game.0, game.1)?;
-    let (path, _directory) = lock(&path, custom)?;
+    let (path, directory) = lock(&path, custom)?;
     match (action, custom) {
-        ("backup-prefix", _) => backup(&path),
-        ("rebuild-prefix", false) => rebuild(&path),
+        ("backup-prefix", _) => backup(&path, &directory),
+        ("rebuild-prefix", false) => rebuild(&path, &directory),
         _ => Err(io::Error::other("只能重建受管游戏前缀。")),
     }
 }
@@ -93,16 +94,40 @@ fn parent(path: &Path) -> io::Result<&Path> {
     path.parent().ok_or_else(|| io::Error::other("前缀必须位于可写的父目录中。"))
 }
 
-fn backup(path: &Path) -> io::Result<PathBuf> {
-    check_initialized(path)?;
+fn backup(path: &Path, prefix: &File) -> io::Result<PathBuf> {
+    check_initialized(&descriptor(prefix))?;
     let parent = parent(path)?;
+    let directory = task_cache::open_business_path(parent)?;
     // 暂存和成品位于同一父目录，发布不跨文件系统，也不会覆盖上次备份。
-    let staging = Builder::new().prefix(".ssmt4-prefix-backup-").tempdir_in(parent)?;
-    // Wine 的 dosdevices 通常包含指向磁盘根的链接；归档复制必须保留链接本身。
-    let result = Command::new("/usr/bin/cp")
-        .args(["-a", "--"])
-        .arg(path.join("."))
-        .arg(staging.path())
+    let staging = Builder::new().prefix(".ssmt4-prefix-backup-").tempdir_in(descriptor(&directory))?;
+    let leaf = staging.path().file_name().ok_or_else(|| io::Error::other("前缀备份目录名为空。"))?;
+    let staged = task_cache::local_child(&directory, leaf)?;
+    copy_prefix(prefix, &staged)?;
+    // 只在复制成功后发布可见的备份名；失败时临时目录由 TempDir 回收。
+    let saved = leaf.to_string_lossy();
+    let saved = saved.trim_start_matches(".ssmt4-");
+    renameat_with(&directory, leaf, &directory, saved, RenameFlags::NOREPLACE)?;
+    Ok(parent.join(saved))
+}
+
+fn copy_prefix(prefix: &File, target: &File) -> io::Result<()> {
+    // 子进程 chdir 进入原 Prefix，仅将本次私有暂存目录的 FD 传给 cp。
+    let mut command = Command::new("/usr/bin/cp");
+    let fd = target.as_raw_fd();
+    let destination = descriptor(target).join(".");
+    // SAFETY: fork 后只调用 async-signal-safe 的 fcntl。父进程的 FD 标记不会改变。
+    unsafe {
+        command.pre_exec(move || {
+            if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let result = command
+        .args(["-a", "--", "."])
+        .arg(destination)
+        .current_dir(descriptor(prefix))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -111,11 +136,7 @@ fn backup(path: &Path) -> io::Result<PathBuf> {
     if !result.success() {
         return Err(io::Error::other("备份前缀失败，请检查剩余磁盘空间和权限。"));
     }
-    // 只在复制成功后发布可见的备份名；失败时临时目录由 TempDir 回收。
-    let suffix = staging.path().file_name().ok_or_else(|| io::Error::other("前缀备份目录名为空。"))?.to_string_lossy();
-    let saved = parent.join(suffix.trim_start_matches(".ssmt4-"));
-    renameat_with(CWD, staging.path(), CWD, &saved, RenameFlags::NOREPLACE)?;
-    Ok(saved)
+    Ok(())
 }
 
 fn check_initialized(path: &Path) -> io::Result<()> {
@@ -126,12 +147,16 @@ fn check_initialized(path: &Path) -> io::Result<()> {
     Err(io::Error::other("前缀未初始化，无法备份。"))
 }
 
-fn rebuild(path: &Path) -> io::Result<PathBuf> {
+fn rebuild(path: &Path, prefix: &File) -> io::Result<PathBuf> {
     let parent = parent(path)?;
-    let directory = open_existing(parent)?;
+    let directory = task_cache::open_business_path(parent)?;
     // 新目录已创建且权限为私有，交换前不会挪动原有数据。
     let staging = Builder::new().prefix("prefix-previous-").tempdir_in(descriptor(&directory))?;
     let name = path.file_name().ok_or_else(|| io::Error::other("前缀目录名为空。"))?;
+    let named = task_cache::local_child(&directory, name)?;
+    if FileMark::capture(&named)?.identity != FileMark::capture(prefix)?.identity {
+        return Err(io::Error::other("前缀目录在重建前已被替换。"));
+    }
     let saved = staging.path().file_name().ok_or_else(|| io::Error::other("前缀备份目录名为空。"))?;
     let output = parent.join(saved);
     // 原子交换后受管路径立即指向新目录，不会留下安装登记却找不到 Prefix 的间隙。

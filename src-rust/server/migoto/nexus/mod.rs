@@ -10,7 +10,9 @@ mod files;
 mod tests;
 
 use super::{
-    CatalogImage, invalid,
+    CatalogImage,
+    endpoint::endpoint,
+    invalid,
     remote_mods::{Description, description_text},
 };
 use serde::{Deserialize, Serialize};
@@ -41,8 +43,8 @@ pub(super) fn description(config: &Config, (game, item): (&str, u64)) -> io::Res
     config::check_game(game)?;
     let id = item.to_string();
     let slots = [("{game}", game), ("{item}", id.as_str())];
-    let url = config::endpoint(&config.details_url, &slots)?;
-    let website = config::endpoint(&config.website_url, &slots)?;
+    let url = endpoint(&config.details_url, &slots)?;
+    let website = endpoint(&config.website_url, &slots)?;
     // 游戏作用域详情可匿名访问，不读取本地密钥或附件索引。
     let request = api::api_request(&url, None)?;
     decode_description(api::exchange(&api::client(12), request, ())?, item, &website)

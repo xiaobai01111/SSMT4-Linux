@@ -112,6 +112,5 @@ fn start_install(request: (Kind, &str), mut out: impl Write) -> io::Result<()> {
     if let Some(socket) = std::env::var_os(SOCKET) {
         return channel::observe(socket.as_ref(), request, &mut out);
     }
-    crate::server::with_download_service(|m| channel::serve_socket(m, false, |socket| channel::observe(socket, request, &mut out)))
-        .map_err(io::Error::other)?
+    crate::server::with_download_service(|m| channel::serve_socket(m, false, |socket| channel::observe(socket, request, &mut out)))?
 }

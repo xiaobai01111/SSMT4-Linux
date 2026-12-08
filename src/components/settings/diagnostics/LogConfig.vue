@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics/operations'
+import { configPublicationNotice, configReadOnlyNotice, handledFailure, storageVolumeNotice } from '@/diagnostics/operations'
 import 'daisyui/components/badge.css'
 import 'daisyui/components/button.css'
 import 'daisyui/components/card.css'
@@ -45,8 +45,10 @@ const error = computed(() => {
 useFeedbackNotice(() => {
   if (!bridge) return { type: 'info', title: title(), text: t('settings.logs.desktopOnly'), persistent: true }
   if (readError.value) return {
-    type: 'error', title: title(), text: t(readError.value),
-    action: { label: t('settings.retry'), run: () => exchange(), disabled: () => stage.value === 'reading' },
+    type: readError.value === 'configSave.unconfirmed' ? 'warning' : 'error', title: title(), text: t(readError.value),
+    persistent: readError.value === 'configSave.unconfirmed',
+    action: { label: t(readError.value === 'configSave.unconfirmed' ? 'configSave.readCurrent' : 'settings.retry'),
+      run: () => exchange(), disabled: () => stage.value === 'reading' },
   }
 })
 useFeedbackNotice(() => error.value ? {
@@ -107,13 +109,22 @@ async function exchange(next?: LogStoragePolicy) {
     stage.value = 'ready'
     if (next) showMessage('success', t('settings.logs.saved'))
   } catch (cause) {
-    // 读取失败可重试，保存失败不丢弃用户刚修改的值。
-    const message = cause === null ? notice : handledFailure(next ? 'logs_storage_save' : 'logs_storage_read', cause, notice)
+    const published = next && configPublicationNotice(cause)
+    const refused = next && configReadOnlyNotice(cause)
+    const problem = published || refused || storageVolumeNotice(cause) || notice
+    const message = cause === null ? problem : handledFailure(next ? 'logs_storage_save' : 'logs_storage_read', cause, problem)
     if (next) {
-      stage.value = 'ready'
-      showNotification('error', title(), t(message))
+      if (published) {
+        const actual = await bridge.storagePolicy().catch(() => null)
+        draft.value = actual && !('error' in actual) ? { ...actual } : undefined
+        readError.value = draft.value ? '' : 'configSave.unconfirmed'
+        edited.value = false
+      }
+      // 普通保存失败保留草稿；已发布的回执只展示重新读到的值。
+      stage.value = draft.value ? 'ready' : 'read-error'
+      showNotification(published ? 'warning' : 'error', title(), t(message))
     } else {
-      readError.value = message
+      if (readError.value !== 'configSave.unconfirmed') readError.value = message
       stage.value = 'read-error'
     }
   }
@@ -123,6 +134,7 @@ function save() {
   if (policy.value) void exchange(policy.value)
 }
 
+useInitialPageLoad(() => Boolean(bridge) && stage.value === 'reading')
 onMounted(() => {
   void storage.run('read')
   void exchange()
@@ -145,7 +157,7 @@ onMounted(() => {
       <span class="badge badge-xs badge-ghost log-directory__tag">{{ t('settings.logs.fixedDirectory') }}</span>
     </div>
 
-    <div v-if="bridge && stage === 'reading'" class="empty-state" role="status">
+    <div v-if="bridge && stage === 'reading'" class="empty-state" :class="{ 'initial-loading-hint': !draft }" role="status">
       <span class="loading loading-spinner loading-md" aria-hidden="true" />
       <p>{{ t('settings.logs.loading') }}</p>
     </div>

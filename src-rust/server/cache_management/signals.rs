@@ -25,7 +25,10 @@ const QUIET: Duration = Duration::from_millis(400);
 
 fn mark_settlement(source: Source) -> io::Result<()> {
     // 生产者只访问现存目录，默认关闭时不会为每项任务创建标记。
-    let config = open_existing(&UserDirs::current()?.config_dir())?;
+    let dirs = UserDirs::current()?;
+    let observed = open_existing(&dirs.config_dir())?;
+    task_cache::local_child(&observed, OsStr::new(AREA))?;
+    let config = dirs.open_config_root()?;
     let area = task_cache::local_child(&config, OsStr::new(AREA))?;
     match area.try_lock_shared() {
         // 无活动消费者时既不产生写入，也不会把这次结算积累到下次启动。
@@ -52,7 +55,7 @@ pub(crate) fn settled(source: Source) {
 
 fn directory() -> io::Result<File> {
     let dirs = UserDirs::current()?;
-    let config = dirs.open_config_dir(&dirs.open_data_dir()?)?;
+    let config = dirs.open_config_root()?;
     task_cache::child(&config, OsStr::new(AREA))
 }
 

@@ -1,7 +1,7 @@
 import { executeNative as execute } from '../shared/helper-error.mjs'
 import { helperPath } from '../shared/helper.mjs'
 import { authorizedFrame } from '../shared/ipc.mjs'
-import { operation } from '../shared/operation.mjs'
+import { bindOperation, observeOperation } from '../shared/business-ipc.mjs'
 import { applyResources, resourceReply } from './resource-progress.mjs'
 
 async function resourceCommand(root, id, ...args) {
@@ -20,7 +20,6 @@ export function bindResourceCheck(contents, page, { root, openConfig, log }) {
   // 状态属于窗口，跨页面切换仍保有已确认的提交和本地版本。
   let state = { sources: [], configuration: '', local: {}, localGames: {} }
   let preview = null
-  let pending = Promise.resolve()
 
   async function snapshot(operationId) {
     // 重新打开设置页或检测前都重新读取活动来源，用户编辑配置后即可生效。
@@ -89,10 +88,20 @@ export function bindResourceCheck(contents, page, { root, openConfig, log }) {
     return { ...state, local: preview.package.resources, selected: source.id, preview }
   }
 
-  contents.ipc.handle('ssmt4:resource-check', (event, action, ...args) => {
-    if (!authorizedFrame(contents, page, event) || !accepts(action, args)) return null
-    const trace = operation(contents, { module: 'resource_update', event: action, code: 'RESOURCE_CHECK' }, action === 'read')
-    // 确认只对本窗口最后一次成功的检测有效。失败后重新检测才能发布。
+  async function afterFailure(action, detail) {
+    preview = null
+    if (action !== 'apply' && action !== 'restore') return { ...state, preview, ...detail }
+    // 可能已经提交了部分子项。重新读取磁盘，主回执仍引用最初的失败。
+    const refreshed = await observeOperation(contents, {
+      module: 'resource_update', event: 'refresh_after_failure', code: 'RESOURCE_CHECK', polling: true,
+      run: snapshot,
+      onFailure: () => ({ ...state, local: {}, localGames: {}, preview }),
+    })
+    return { ...refreshed, ...detail }
+  }
+
+  bindOperation(contents, { page, channel: 'ssmt4:resource-check', serial: true }, (event, action, ...args) => {
+    if (!accepts(action, args)) return null
     // 一次更新可能跨越页面导航，只向发起操作且仍获授权的文档转发进度。
     const notify = progress => {
       if (contents.isDestroyed() || !authorizedFrame(contents, page, event)) return
@@ -103,24 +112,14 @@ export function bindResourceCheck(contents, page, { root, openConfig, log }) {
         void log('WARNING', 'progress_delivery_failed', '资源更新进度未送达页面')
       }
     }
-    pending = pending.then(async () => trace.success(await run(action, { id: args[0], notify, operationId: trace.id }), true)).catch(async error => {
-      preview = null
-      const detail = await trace.failure(error, {
-        native: error.native, message: error.native ? error.message.slice(0, 2048) : '资源操作失败。',
-        errorCode: error.native ? undefined : 'RESOURCE_OPERATION_FAILED',
-      })
-      if (action === 'apply' || action === 'restore') {
-        // 可能已经提交了部分子项，重新读取磁盘后再反馈错误。
-        const refresh = operation(contents, { module: 'resource_update', event: 'refresh_after_failure', code: 'RESOURCE_CHECK' }, true)
-        try {
-          return { ...await refresh.success(await snapshot(refresh.id)), ...detail }
-        } catch (refreshError) {
-          await refresh.failure(refreshError, { native: refreshError.native })
-          return { ...state, local: {}, localGames: {}, preview, ...detail }
-        }
-      }
-      return { ...state, preview, ...detail }
-    })
-    return pending
+    return {
+      module: 'resource_update', event: action, code: 'RESOURCE_CHECK', polling: action === 'read', quiet: action !== 'edit',
+      // 确认只对本窗口最近成功的检测有效，预览和来源过期都不是宿主故障。
+      skip: reply => ['RESOURCE_CHECK_REQUIRED', 'RESOURCE_SOURCE_CHANGED'].includes(reply?.errorCode),
+      failure: error => error?.native ? { message: error.message.slice(0, 2048) }
+        : { message: '资源操作失败。', errorCode: 'RESOURCE_OPERATION_FAILED' },
+      onFailure: detail => afterFailure(action, detail),
+      run: operationId => run(action, { id: args[0], notify, operationId }),
+    }
   })
 }

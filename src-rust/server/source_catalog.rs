@@ -46,18 +46,17 @@ fn read_optional(path: &Path) -> io::Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-impl Catalog {
-    /// 不走初始化和元数据恢复；缺失文件由维护者在工作树内补齐。
-    pub(super) fn worktree(root: &Path) -> io::Result<Self> {
-        let directory = root.join(FOLDER);
-        let path = directory.join(NAME);
-        // 同活动目录一样拒绝父目录链接，避免从工作树跳到生产配置。
-        let bytes = super::filesystem::open_existing(&directory)
-            .and_then(|dir| read_optional(&descriptor(&dir).join(NAME)))
-            .and_then(|read| read.ok_or_else(|| io::ErrorKind::NotFound.into()))
-            .map_err(|e| io::Error::new(e.kind(), format!("读取更新源配置失败 {}：{e}", path.display())))?;
-        Ok(Self { path, bytes })
-    }
+/// 从已选开发资源目录的父目录读取项目版本，不访问资源仓库的发布源清单。
+pub(super) fn worktree_version_file(resources: &Path) -> io::Result<(PathBuf, Vec<u8>)> {
+    let project = resources.parent().expect("开发资源目录有项目父目录");
+    let name = crate::project_version::VERSION_FILE;
+    let path = project.join(name);
+    // 同活动目录一样拒绝父目录和文件链接，不向生产副本回退。
+    let bytes = super::filesystem::open_existing(project)
+        .and_then(|dir| read_optional(&descriptor(&dir).join(name)))
+        .and_then(|read| read.ok_or_else(|| io::ErrorKind::NotFound.into()))
+        .map_err(|e| io::Error::new(e.kind(), format!("读取工作树版本失败 {}：{e}", path.display())))?;
+    Ok((path, bytes))
 }
 
 /// 程序发布源有独立的配置目录。浏览器只可申请编辑当前助手实际使用的配置。
@@ -122,7 +121,7 @@ struct List<T> {
 pub(super) fn validate_program(bytes: &[u8]) -> io::Result<()> {
     let table: toml::Table = toml::from_slice(bytes).map_err(io::Error::other)?;
     let version = table.get("version").ok_or_else(|| io::Error::other("缺少程序来源版本"))?;
-    // 整数 1 是旧版清单格式；字符串是资源仓库声明的发布版本，两者都可用。
+    // 整数 1 是旧版清单格式；字符串标记发布源配置的版本，不代表软件版本。
     let supported = match version {
         toml::Value::Integer(1) => true,
         toml::Value::String(text) => semver::Version::parse(text).is_ok(),

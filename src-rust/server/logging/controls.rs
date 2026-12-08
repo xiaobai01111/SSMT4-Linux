@@ -9,9 +9,13 @@ enum State {
     String { osc: bool, escaped: bool },
 }
 
+pub(super) fn has_controls(value: &str) -> bool {
+    value.chars().any(|ch| !visible(ch))
+}
+
 // 没有控制字符的常见路径不修改原始分配。
 pub(super) fn strip(value: &mut String) {
-    if !value.chars().any(|ch| !visible(ch)) {
+    if !has_controls(value) {
         return;
     }
     let mut state = State::Text;

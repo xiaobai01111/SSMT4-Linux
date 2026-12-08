@@ -10,6 +10,7 @@ import { launchEnvironment } from '../../library/game-runtime/environment.mjs'
 import { stageGraphics } from '../../library/game-runtime/graphics.mjs'
 import { nativeSettings } from '../../library/game-runtime/capture/native-settings.mjs'
 import { readLaunchRequest } from '../../library/game-runtime/request.mjs'
+import { fixtureFile } from './game-runtime-files.mjs'
 
 async function temporary(t) {
   const path = await mkdtemp(join(tmpdir(), 'ssmt4-runtime-'))
@@ -23,6 +24,11 @@ test('旧版配置补齐缺省值，原生模式只读取共同选项', () => {
   const windows = readLaunchRequest({ runtime: { proton: { windows: '7' } } })
   assert.equal(windows.runtime.proton.windows, '7')
   assert.equal(windows.runtime.dxvk.version, 'auto')
+  assert.equal(windows.launch.migotoMode, 'dx11')
+  assert.equal(readLaunchRequest({ launch: { migotoMode: 'dx12' } }).launch.migotoMode, 'dx12')
+  assert.equal(readLaunchRequest({ launch: { migotoMode: 'zzmidx12' } }).launch.migotoMode, 'zzmidx12')
+  assert.equal(readLaunchRequest({ launch: { migotoMode: 'wwmi-dx12' } }).launch.migotoMode, 'wwmi-dx12')
+  assert.throws(() => readLaunchRequest({ launch: { migotoMode: 'auto' } }), /配置无效/)
   const native = readLaunchRequest({ runtime: { mode: 'native', steamAppId: '42', proton: null } })
   // 原生运行保留 App ID，兼容层的旧字段不会变成环境变量。
   const { env } = launchEnvironment({ config: native }, {}, { SSMT4_RUNTIME_NODE: '/host' })
@@ -66,23 +72,13 @@ test('合成 Proton、DXVK、VKD3D 参数并保留字面启动参数', () => {
   assert.throws(() => gameArguments('"unterminated', {}), /引号/)
 })
 
-async function fixtureFile(path, content = '', mode = 0o600) {
-  try {
-    await mkdir(dirname(path), { recursive: true })
-    await writeFile(path, content, { mode })
-  } catch (cause) {
-    // 区分夹具准备失败与实际的运行环境回归。
-    throw new Error('无法创建运行环境测试夹具', { cause })
-  }
-}
-
 async function fakeProton(root) {
   const tool = join(root, 'Proton fixture')
   const commands = join(root, 'bin')
   const launcher = join(commands, 'umu-run')
   // 只声明 Wine 能力，图形日志级别不应依赖脚本文本里有没有变量名。
   await fixtureFile(join(tool, 'proton'), 'WINEDEBUG\n', 0o700)
-  await fixtureFile(join(tool, 'version'), '2026 Proton Fixture\n')
+  await fixtureFile(join(tool, 'version'), '1794582524 Proton-11.0\n')
   await fixtureFile(join(tool, 'toolmanifest.vdf'))
   // 假 UMU 记录收到的参数和环境，并将退出码交回真实监督链路。
   await fixtureFile(launcher, '#!/usr/bin/node\nconst fs = require("node:fs");\n' +
@@ -104,8 +100,7 @@ async function runWorker(mode, input, path, inherited = {}) {
   const worker = resolve('electron/library/game-runtime/worker.mjs')
   const payload = JSON.stringify(input)
   const temporarySession = mode === 'launch' && await mkdtemp(join(tmpdir(), 'ssmt4-scope-'))
-  const session = temporarySession && join(temporarySession, randomUUID().replaceAll('-', ''))
-  if (session) await mkdir(session)
+  const session = temporarySession && await mkdir(join(temporarySession, randomUUID().replaceAll('-', '')), { recursive: true })
   return new Promise((resolveRun, reject) => {
     const env = { ...process.env, ...inherited, PATH: session ? path + ':' + process.env.PATH : path }
     // 子进程应按普通 Node 程序写回 JSON，不能继承测试进程的事件流协议。
@@ -208,7 +203,7 @@ async function configuredUmu(t) {
   return { root, commands, tool, log, exe, wrapper, target, profile, args }
 }
 
-test('实际 UMU 收到 Windows 前置、包装器和用户环境；同次快照显示实际交付值', async t => {
+test('实际 UMU 收到 Windows 前置、包装器和原始用户环境；快照保护凭据', async t => {
   const fixture = await configuredUmu(t)
   const { root, commands, log, exe, target, profile, args, tool } = fixture
   // 缺少必需前置时，预览和启动共用的解析器返回可操作的错误。
@@ -234,13 +229,12 @@ test('实际 UMU 收到 Windows 前置、包装器和用户环境；同次快照
   assertUmuHeader(frames)
   assertUmuArguments(frames, fixture, call.args)
   assertUmuEnvironment(frames, call.delivered, fixture)
-  // 普通配置和凭据回显都不影响原生版本识别。
+  // 分类和版本证据仍在；不带选项名的凭据回显只保留 stderr 来源。
   assert.ok(frames.some(frame => frame.event?.fields?.reportedVersion === '3.1.1'))
-  for (const message of ['inlinePrivate', '-nextCredential', 'private-env-value']) {
-    assert.ok(frames.some(frame => frame.kind === 'record' && frame.event.message === message), message)
-  }
+  const stderr = frames.filter(frame => frame.kind === 'record' && frame.event.module === 'application.stderr')
+  assert.deepEqual(stderr.map(frame => frame.event.message), Array(3).fill('[REDACTED]'))
   const serialized = JSON.stringify(frames)
-  assert.doesNotMatch(serialized, /GAME_RUNTIME_FIXTURE_HOST_ONLY|do not enumerate/)
+  assert.doesNotMatch(serialized, /inlinePrivate|-nextCredential|private-env-value|GAME_RUNTIME_FIXTURE_HOST_ONLY|do not enumerate/)
 })
 
 function assertUmuHeader(frames) {
@@ -250,7 +244,7 @@ function assertUmuHeader(frames) {
   assert.equal(fields.commandRole, 'launcherOrWrapper')
   assert.equal(fields.executableName, 'custom.exe')
   assert.equal(fields.protonDirectoryName, 'Proton fixture')
-  assert.equal(fields.protonBuild, '2026 Proton Fixture')
+  assert.equal(fields.protonBuild, '1794582524 Proton-11.0')
   assert.equal(fields.stagedProton, false)
   assert.equal(fields.dxvkMode, 'bundled')
   assert.equal(fields.vkd3dMode, 'bundled')
@@ -265,14 +259,17 @@ function assertUmuArguments(frames, { commands, wrapper }, delivered) {
     `argv[0..7] (total=24): ${JSON.stringify(wrapper)} "--wrapper-flag" "wrapper value" ${JSON.stringify(join(commands, 'gamescope'))} "-w" "1280" "-h" "720"`)
   const middle = ['--', ...['gamemoderun', 'mangohud', 'umu-run'].map(name => join(commands, name)), ...delivered.slice(0, 4)]
   assert.equal(messages[1], `argv[8..15] (total=24): ${middle.map(value => JSON.stringify(value)).join(' ')}`)
+  // -nextCredential 既可能是上一个选项的值，也可能是另一个凭据选项；快照不能断言紧随其后的值公开。
   assert.equal(messages[2],
-    `argv[16..23] (total=24): ${delivered.slice(4).map(value => JSON.stringify(value)).join(' ')}`)
+    `argv[16..23] (total=24): "--mode=cinematic" [REDACTED] [REDACTED] [REDACTED] [REDACTED] "/game/data" "https://example.invalid" "-dx12"`)
 }
 
 function assertUmuEnvironment(frames, delivered, { root, log }) {
   const text = launchPages(frames, 'launch_environment').join('\n')
   // 用独立的子进程记录核对实际值；本次请求生成的日志变量也须可见。
-  for (const [key, value] of Object.entries({ ...delivered, WINEPREFIX: root, FIXTURE_LOG: log })) {
+  assert.ok(text.includes('[REDACTED]=[REDACTED]'))
+  const { API_TOKEN_PRIVATE: _, ...ordinary } = delivered
+  for (const [key, value] of Object.entries({ ...ordinary, WINEPREFIX: root, FIXTURE_LOG: log })) {
     const assignment = `${key}=${JSON.stringify(value)}`
     assert.ok(text.includes(assignment), assignment)
   }
@@ -323,6 +320,8 @@ test('阶段失败只发送一次；游戏退出、原生错误类别与后置�
   assert.equal(exit.code, 1)
   assert.deepEqual(failed(exit), [])
   assert.deepEqual(exit.frames.find(frame => frame.kind === 'exit'), { kind: 'exit', code: 3, signal: null, reason: 'permissionDenied' })
+  assert.ok(exit.frames.some(frame => frame.event?.module === 'application.stderr' && frame.event.message === '[REDACTED]'))
+  assert.doesNotMatch(JSON.stringify(exit.frames), /private error/)
   const post = await run({ executable: game, postScript })
   // 后置脚本自己的失败不能覆盖已有的退出记录。
   assert.deepEqual(post.frames.find(frame => frame.kind === 'exit'), exit.frames.find(frame => frame.kind === 'exit'))

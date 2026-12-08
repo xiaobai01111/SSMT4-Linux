@@ -66,6 +66,50 @@ pub(crate) enum ImportState {
     Offline,
     Changed,
     MissingEntry,
+    AccessDenied,
+    Unknown,
+}
+
+impl ImportState {
+    const PROBLEMS: [Self; 5] = [Self::Offline, Self::Changed, Self::MissingEntry, Self::AccessDenied, Self::Unknown];
+
+    fn details(self) -> (&'static str, &'static str, &'static str) {
+        match self {
+            Self::Ready => unreachable!("已验证的导入没有错误"),
+            Self::Offline => ("GAME_IMPORT_OFFLINE", "导入的游戏源目录离线", "dataRecovery.reason.importOffline"),
+            Self::Changed => ("GAME_IMPORT_CHANGED", "导入的源目录或工作区已变化", "dataRecovery.reason.importChanged"),
+            Self::MissingEntry => {
+                ("GAME_IMPORT_MISSING_ENTRY", "导入的游戏入口已丢失，请更正游戏入口", "dataRecovery.reason.importMissingEntry")
+            }
+            Self::AccessDenied => {
+                ("GAME_IMPORT_ACCESS_DENIED", "无法访问导入的游戏目录、入口或工作区，请检查权限", "dataRecovery.reason.importAccessDenied")
+            }
+            Self::Unknown => ("GAME_IMPORT_STATUS_UNKNOWN", "无法核验导入的游戏目录、入口或工作区", "dataRecovery.reason.importUnknown"),
+        }
+    }
+
+    fn from_code(code: &str) -> Option<Self> {
+        Self::PROBLEMS.into_iter().find(|state| state.details().0 == code)
+    }
+
+    fn error(self) -> io::Error {
+        let (code, message, _) = self.details();
+        io::Error::other(crate::UiIssue::new(code, message))
+    }
+
+    fn require_ready(self) -> io::Result<()> {
+        if self == Self::Ready { Ok(()) } else { Err(self.error()) }
+    }
+
+    fn allow_missing_entry(self) -> io::Result<()> {
+        if self == Self::MissingEntry { Ok(()) } else { self.require_ready() }
+    }
+}
+
+// 更新回执复用文本列存放已分类的错误码，查询时再投影文案和错误码。
+pub(super) fn update_issue(stored: &str) -> Option<(&'static str, &'static str)> {
+    let (code, message, _) = ImportState::from_code(stored)?.details();
+    Some((code, message))
 }
 
 // 游戏状态并列返回标准安装与外部导入，未登记时才省去外部目录对象。
@@ -100,15 +144,13 @@ impl Binding {
 
     /// 更新只借用通过登记和映射双重验证的源根；缺失的入口交由冻结目标修复。
     pub(crate) fn update_root(&self) -> io::Result<File> {
-        let token = self.workspace_token.as_deref().filter(|_| self.launcher.is_none());
-        let token = token.ok_or_else(|| invalid("发行商启动器管理的游戏正文不能在此更新"))?;
+        if self.associated() || self.launcher.is_some() {
+            return Err(invalid("发行商启动器管理的游戏正文不能在此更新"));
+        }
         let data = UserDirs::current()?.data_dir();
-        let root = match self.open_root(&data, &self.root)? {
-            Ok(root) => root,
-            Err(ImportState::Offline) => return Err(invalid("导入的游戏源目录离线")),
-            Err(_) => return Err(invalid("导入的源目录身份已变化")),
-        };
-        workspace::verify(&data, self, token)?;
+        let root = self.open_root(&data, &self.root).map_err(ImportState::error)?;
+        self.mapping(&data, &self.root).map_err(ImportState::error)?;
+        source::entry_state(&root, &self.entry).allow_missing_entry()?;
         Ok(root)
     }
 
@@ -124,7 +166,7 @@ impl Binding {
         let paths = layout::paths(self.job_id, &self.folder)?;
         let data = UserDirs::current()?.data_dir();
         let root = self.root_at(&data);
-        let (state, windows_path) = self.inspect(&data, &root)?;
+        let (state, windows_path) = self.inspect(&data, &root);
         Ok(ImportStatus {
             job_id: self.job_id.to_string(),
             root: root.into_owned(),
@@ -141,26 +183,22 @@ impl Binding {
 
     // 只给仍归属于当前 C: 收据的正文授权，不把盘符提示作为启动路径。
     pub(crate) fn publisher_body(&self, job: i64) -> io::Result<PathBuf> {
-        if self.job_id != job || self.receipt.is_none() {
+        if self.job_id != job || !self.associated() {
             return Err(invalid("请先为当前受管启动器关联游戏正文。"));
         }
+        if !self.entry.is_empty() {
+            manifest::validate_import_entry(&self.entry)?;
+        }
+        let data = UserDirs::current()?.data_dir();
+        let root = self.root_at(&data);
+        self.inspect(&data, &root).0.require_ready()?;
         if self.entry.is_empty() {
             return Err(invalid("请在已关联的游戏目录中选择游戏正文的 .exe 入口。"));
         }
-        manifest::validate_import_entry(&self.entry)?;
-        let data = UserDirs::current()?.data_dir();
-        let root = self.root_at(&data);
-        match self.inspect(&data, &root)?.0 {
-            ImportState::Ready => {
-                // 根已规范化，检查时根和相对入口均未经过符号链接。
-                let mut entry = root.into_owned();
-                entry.push(&self.entry);
-                Ok(entry)
-            }
-            ImportState::Offline => Err(invalid("关联的游戏正文目录离线。")),
-            ImportState::Changed => Err(invalid("关联的游戏正文目录或启动器已变化，请重新关联。")),
-            ImportState::MissingEntry => Err(invalid("关联的游戏正文入口已丢失或不可读，请更正游戏入口。")),
-        }
+        // 根已规范化，检查时根和相对入口均未经过符号链接。
+        let mut entry = root.into_owned();
+        entry.push(&self.entry);
+        Ok(entry)
     }
 
     pub(crate) fn launch_target(&self) -> io::Result<Value> {
@@ -176,48 +214,31 @@ impl Binding {
         if self.associated() {
             return Err(invalid("关联正文不能代替受管启动器"));
         }
-        let (state, _) = self.inspect(&UserDirs::current()?.data_dir(), &self.root)?;
-        match state {
-            ImportState::Ready => Ok(()),
-            ImportState::Offline => Err(invalid("导入的游戏源目录离线")),
-            ImportState::Changed => Err(invalid("导入的源目录或工作区已变化")),
-            ImportState::MissingEntry => Err(invalid("导入的游戏入口已丢失或不可读")),
+        self.inspect(&UserDirs::current()?.data_dir(), &self.root).0.require_ready()
+    }
+
+    // 文件证据不足不丢弃登记；读取登记或活动布局失败仍由调用者报告。
+    fn inspect(&self, data: &Path, root: &Path) -> (ImportState, Option<String>) {
+        let checked = self.open_root(data, root).and_then(|dir| self.mapping(data, root).map(|hint| (dir, hint)));
+        match checked {
+            Ok((dir, hint)) => (source::entry_state(&dir, &self.entry), hint),
+            Err(state) => (state, None),
         }
     }
 
-    // 无法确定文件状态的 I/O 错误由调用者报告，不能误显示为某种可用状态。
-    fn inspect(&self, data: &Path, root: &Path) -> io::Result<(ImportState, Option<String>)> {
-        let dir = match self.open_root(data, root)? {
-            Ok(dir) => dir,
-            Err(state) => return Ok((state, None)),
-        };
-        let windows_path = match self.mapping(data, root) {
-            Err(e) if source::missing_or_changed(&e) => return Ok((ImportState::Changed, None)),
-            result => result?,
-        };
-        if !self.entry.is_empty() && !source::entry_present(&dir, &self.entry)? {
-            return Ok((ImportState::MissingEntry, windows_path));
+    fn open_root(&self, data: &Path, root: &Path) -> Result<File, ImportState> {
+        let dir = source::attached(root, &self.root_id)?;
+        // 仅已登记的 C: 相对正文可位于活动数据根内，且不回退旧的绝对位置。
+        if self.drive_relative.is_none() && source::overlaps(root, data).map_err(|e| source::probe_error(&e))? {
+            return Err(ImportState::Changed);
         }
-        Ok((ImportState::Ready, windows_path))
+        Ok(dir)
     }
 
-    fn open_root(&self, data: &Path, root: &Path) -> io::Result<Result<File, ImportState>> {
-        let opened = source::attached(root, &self.root_id)?;
-        // 活动 Prefix 搬家后仍要求原身份，不会改回曾经在线的绝对路径。
-        if self.drive_relative.is_some() {
-            return Ok(opened.map_err(|state| if root == self.root.as_path() { state } else { ImportState::Changed }));
-        }
-        // 当前数据根也可能被迁移到外部游戏树中，此时映射会回指任务自己的祖先。
-        if opened.is_ok() && source::overlaps(root, data)? {
-            return Ok(Err(ImportState::Changed));
-        }
-        Ok(opened)
-    }
-
-    fn mapping(&self, data: &Path, root: &Path) -> io::Result<Option<String>> {
+    fn mapping(&self, data: &Path, root: &Path) -> Result<Option<String>, ImportState> {
         match self.workspace_token.as_deref() {
             Some(token) => workspace::verify(data, self, token).map(|()| None),
-            None => self.windows_path(data, root),
+            None => self.windows_path(data, root).map_err(|e| source::mapping_error(&e)),
         }
     }
 

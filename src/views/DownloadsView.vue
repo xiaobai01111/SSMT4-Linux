@@ -39,8 +39,12 @@ function goBack() {
   else void router.push({ name: 'home' })
 }
 
+// 只有宿主确认成功才关闭弹窗；失败时保留，让用户看到通知后仍能重试。
 async function clearHistory() {
-  if (await store.clearHistory()) showMessage('success', t('download.history.cleared'))
+  if (await store.clearHistory()) {
+    clearDialog.value?.close()
+    showMessage('success', t('download.history.cleared'))
+  }
 }
 // 从游戏主页来到任务中心时定位同一父号；用户关掉确认页后轮询不会重新打开它。
 const requested = computed(() => {
@@ -111,18 +115,24 @@ useHead(() => ({ title: t('download.title') }))
             {{ t(store.clearingHistory ? 'download.history.clearing' : 'download.history.clear') }}
           </button>
           <ul v-if="store.history.length">
-            <li v-for="job in store.history" :key="job.jobId"><DownloadJobRow :job="job" :pending="false" /></li>
+            <li v-for="job in store.history" :key="job.jobId"><DownloadJobRow :job="job" :pending="false" history /></li>
           </ul>
           <p v-else class="empty">{{ t('download.history.empty') }}</p>
           <button v-if="store.historyCursor" type="button" class="btn btn-sm more" :disabled="store.loading" @click="store.loadMore()">{{ t('download.history.loadOlder') }}</button>
         </details>
-        <dialog ref="clearDialog" class="modal" aria-labelledby="clear-title" aria-describedby="clear-description">
+        <dialog ref="clearDialog" class="modal clear-modal" aria-labelledby="clear-title" aria-describedby="clear-description">
           <div class="modal-box clear-box">
-            <h3 id="clear-title">{{ t('download.history.confirmTitle') }}</h3>
+            <header class="clear-head">
+              <span class="clear-icon" aria-hidden="true"><AppIcon name="slash" /></span>
+              <h3 id="clear-title">{{ t('download.history.confirmTitle') }}</h3>
+            </header>
             <p id="clear-description">{{ t('download.history.confirmDescription') }}</p>
             <form method="dialog" class="modal-action">
               <button class="btn btn-sm" autofocus>{{ t('download.history.keep') }}</button>
-              <button class="btn btn-sm" :disabled="!store.canClearHistory" @click="clearHistory">{{ t('download.history.confirm') }}</button>
+              <!-- 确认按钮不能提交表单：清空请求会让它立刻禁用，提交被中断后弹窗不会关闭。 -->
+              <button type="button" class="btn btn-sm btn-error" :disabled="!store.canClearHistory" @click="clearHistory">
+                {{ t(store.clearingHistory ? 'download.history.clearing' : 'download.history.confirm') }}
+              </button>
             </form>
           </div>
         </dialog>
@@ -135,12 +145,13 @@ useHead(() => ({ title: t('download.title') }))
 .downloads {
   --color-base-100: var(--surface); --color-base-200: var(--sidebar); --color-base-300: var(--surface-border);
   --network: light-dark(#096399, #79bffa); --installed: light-dark(#13764b, #6fd3a6);
+  --danger: light-dark(#942e23, #ffb1a7);
   --color-base-content: var(--text); --color-primary: var(--network); --color-primary-content: var(--canvas);
   --size-field: 0.25rem; --radius-field: 0.45rem; --border: 1px; --depth: 0;
   --gutter: clamp(1rem, 2vw, 2rem); --edge: color-mix(in srgb, var(--muted) 23%, transparent);
   --panel: color-mix(in srgb, var(--canvas) 92%, transparent);
   --plot-tint: light-dark(#c6e7fa99, #25466670);
-  position: relative; isolation: isolate; flex: 1; min-width: 0; block-size: calc(100dvh - var(--titlebar-height) - 2px);
+  position: relative; isolation: isolate; flex: 1; min-width: 0; block-size: 100%; min-block-size: 0;
 }
 .art { z-index: -1; }
 .viewport { height: 100%; overflow: auto; background: color-mix(in srgb, var(--canvas) 80%, transparent); }
@@ -162,7 +173,35 @@ ul { list-style: none; margin: 0; padding: 0; }
 li + li { border-top: 1px solid var(--edge); }
 .empty { padding: clamp(1.4rem, 5vh, 3.5rem) var(--gutter); text-align: center; font-size: 0.875rem; }
 .more { margin: 0.8rem var(--gutter); }
-.clear-box { background: var(--surface); color: var(--text); padding: 1.5rem; }
-.clear-box h3 { margin: 0 0 0.5rem; }
+/* 确认弹窗沿用 3DMigoto 启用对话框的结构：图标 + 标题、说明正文、取消在左确认在右。
+   清空历史不可撤销，标题图标与确认按钮都使用页面的错误语义色。 */
+.clear-box { background: var(--surface); color: var(--text); padding: 1.25rem 1.5rem 1.5rem; }
+.clear-head { display: flex; align-items: center; gap: 0.625rem; margin-block-end: 0.75rem; }
+.clear-head h3 { margin: 0; font-size: 1.0625rem; font-weight: 650; line-height: 1.35; }
+.clear-icon {
+  display: grid; place-items: center; flex: none; inline-size: 2rem; aspect-ratio: 1;
+  border: 1px solid color-mix(in srgb, var(--danger) 30%, transparent);
+  border-radius: 0.5rem;
+  background: color-mix(in srgb, var(--danger) 12%, transparent);
+  color: var(--danger);
+}
+.clear-icon svg { inline-size: 1.0625rem; block-size: 1.0625rem; }
+.clear-box p { margin: 0; color: var(--muted); font-size: 0.875rem; line-height: 1.6; }
+.clear-box .modal-action { margin-block-start: 1.25rem; }
+/* 危险操作用描边加语义色文字，不覆盖 daisyUI 的 --btn-fg：
+   深色主题下 --danger 是浅色，继承来的白色文字会压在上面无法辨认。 */
+.clear-box .btn-error {
+  border-color: color-mix(in srgb, var(--danger) 55%, transparent);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+}
+.clear-box .btn-error:hover {
+  background: color-mix(in srgb, var(--danger) 24%, transparent);
+}
+.clear-box .btn-error:disabled {
+  border-color: color-mix(in srgb, var(--danger) 25%, transparent);
+  background: transparent;
+  color: color-mix(in srgb, var(--danger) 55%, var(--muted));
+}
 @media (max-width: 35rem) { .sources { flex-basis: 100%; } }
 </style>

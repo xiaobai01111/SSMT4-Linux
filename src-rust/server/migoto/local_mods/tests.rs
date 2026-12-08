@@ -1,4 +1,6 @@
 use super::*;
+use crate::server::game_install::{layout, registry};
+use anyhow::Context;
 use std::os::unix::fs::symlink;
 
 // 使用足以识别的 3DMigoto 节，而不是任意带 INI 扩展名的文件。
@@ -38,6 +40,45 @@ fn local_mods_migration_preserves_tree_and_ignores_non_mod_inis() -> io::Result<
     assert_eq!(fs::read_to_string(root.join("Mod/Model/a.ini"))?, MOD_INI);
     assert_eq!(fs::read_to_string(root.join("Mod/loose.ini"))?, MOD_INI);
     Ok(())
+}
+
+#[test]
+fn local_mods_require_the_current_managed_receipt() -> anyhow::Result<()> {
+    let data = tempfile::tempdir()?;
+    let db = Connection::open_in_memory()?;
+    db.execute_batch(include_str!("../../../databases/baselines/V1__launcher.sql"))?;
+    let registered = db.execute(
+        "INSERT INTO game_installations (game_id,job_id,folder,channel,quality,version,entry,plan_sha256)
+         VALUES ('game',42,'Mod','test','test','1','Game.exe',printf('%064d',0))",
+        [],
+    );
+    registered.context("登记受管 Mod 冲突夹具")?;
+    let task = data.path().join("Game/42");
+    // 正文故意与启用目录同名；必须先核实收据，再判断重名冲突。
+    fixture(&task, "Mod/body.ini", MOD_INI)?;
+    let directory = File::open(&task)?;
+    let mut receipt = registry::lookup(&db, "game")?.expect("registered fixture");
+    let resolve = || registered_workspace_with(&db, (data.path(), ("game", "42")), LOCAL_ROOTS);
+    let assert_unverified = || assert!(crate::UiIssue::from_io(&resolve().unwrap_err()).is_none());
+    // 收据缺失、来自上一代任务或记录了不同的正文，都不能作为归属凭据。
+    assert_unverified();
+    for (job, folder) in [(41, "Mod"), (42, "Body")] {
+        receipt.job_id = job;
+        receipt.folder = folder.into();
+        task_cache::save(&directory, layout::RECEIPT.as_ref(), &receipt)?;
+        assert_unverified();
+    }
+    receipt.folder = "Mod".into();
+    task_cache::save(&directory, layout::RECEIPT.as_ref(), &receipt)?;
+    assert_body_conflict(&resolve().unwrap_err());
+    Ok(())
+}
+
+pub(super) fn assert_body_conflict(error: &io::Error) {
+    assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    let issue = crate::UiIssue::from_io(error).expect("body conflict has a translatable business error");
+    assert_eq!(issue.code, BODY_CONFLICT);
+    assert!(issue.params.is_empty());
 }
 
 #[test]
@@ -83,6 +124,7 @@ fn local_mods_do_not_merge_legacy_roots_or_overwrite_packages() -> io::Result<()
     let active = listed.values().find(|entry| entry.entry.enabled).expect("active mod");
     let id = active.entry.id.clone();
     assert!(apply(&roots, listed, (vec![id], Action::Disable)).is_err());
+    // 拒绝移动后启用包不能只剩旧的禁用副本。
     assert_eq!(fs::read_to_string(root.join("Mod/collision/a.ini"))?, MOD_INI);
     Ok(())
 }
@@ -126,7 +168,7 @@ fn local_mods_cancel_at_publication_leaves_no_package() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn mod_zip() -> anyhow::Result<archive::Volume> {
+pub(super) fn mod_zip() -> anyhow::Result<archive::Volume> {
     use zip::{ZipWriter, write::SimpleFileOptions};
     // 模拟带有包装目录的附件；安装不应压平 INI 的相对路径。
     let mut archive = ZipWriter::new(tempfile::tempfile()?);

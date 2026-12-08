@@ -10,7 +10,7 @@ use super::{
 };
 use crate::server::{
     download::{bounded_http_agent, bounded_http_io},
-    filesystem::UserDirs,
+    filesystem::{UserDirs, descriptor},
     game_install::{archive, manifest::ArchiveFormat, transfer::decode},
     http,
     source_catalog::https,
@@ -273,8 +273,8 @@ impl Attachment {
     fn download(self, config: &Config, progress: &mut Progress<'_>) -> io::Result<(archive::Volume, ArchiveFormat)> {
         let format = archive_format(&self.name).ok_or_else(|| invalid("不支持此 Mod 压缩格式。"))?;
         // 正文落在活动数据盘的匿名暂存文件；失败不留下可见 Mod。
-        let data = UserDirs::current()?.data_dir();
-        let mut file = tempfile::tempfile_in(data)?;
+        let data = UserDirs::current()?.open_data_dir()?;
+        let mut file = tempfile::tempfile_in(descriptor(&data))?;
         let mut response = download_response(config, self.id, || progress(0, Some(self.size)))?;
         // 等待 CDN 响应头时也可能收到取消；先复查，再阻塞读取正文。
         progress(0, Some(self.size))?;

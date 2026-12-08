@@ -1,7 +1,7 @@
 import type { OnboardingSnapshot } from '@/desktop/bridge'
 import { handledFailure } from '@/diagnostics/operations'
 
-export function useOnboarding(recovery: Ref<boolean>) {
+export function useOnboarding() {
   const router = useRouter()
   const desktop = import.meta.client ? window.ssmt4Desktop : undefined
   const onboarding = desktop?.onboarding
@@ -54,8 +54,8 @@ export function useOnboarding(recovery: Ref<boolean>) {
   }
   if (gated) {
     // 业务页尚未挂载时，也拦截前进、后退和手输 Hash。
-    onScopeDispose(router.beforeEach(to => recovery.value || ready.value || to.fullPath === '/' || { path: '/', replace: true }))
-    onMounted(() => { if (!recovery.value) return readStatus() })
+    onScopeDispose(router.beforeEach(to => ready.value || to.fullPath === '/' || { path: '/', replace: true }))
+    onMounted(readStatus)
     useFeedbackNotice(() => failure.value ? {
       type: 'error', title: 'SSMT4-Linux', text: t(failure.value), persistent: true,
       action: { label: t('settings.retry'), run: readStatus },

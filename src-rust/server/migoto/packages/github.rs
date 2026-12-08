@@ -1,12 +1,12 @@
-//! 元数据只来自官方 API；附件地址由活动仓库、发行标签及已匹配的文件名组成。
+//! 从已登记的发行接口获取元数据；只采用清单匹配的附件名，不跟随响应给出的下载链接。
 
-use super::{LIBRARY, MANIFEST, MANIFEST_LIMIT, PackagePlan, Version, ZIP_LIMIT, invalid, plan::Attachment, valid_tag};
+use super::{LIBRARY, MANIFEST, MANIFEST_LIMIT, PackagePlan, PackageRow, Version, ZIP_LIMIT, invalid, plan::Attachment, valid_tag};
 use crate::server::{
     game_install::{manifest::hex, transfer::decode},
     http,
     migoto::sources::PackageSource,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::io;
 use ureq::{
     Agent, Body,
@@ -35,15 +35,9 @@ struct Asset {
     digest: Option<String>,
 }
 
-// UI 只收到展示数据，不获得来源 URL 或其他下载凭据。
-#[derive(Serialize)]
-pub(super) struct Package {
-    #[serde(flatten)]
-    version: Version,
-    downloadable: bool,
-    #[serde(skip)]
+struct Package {
+    row: PackageRow,
     zip: Asset,
-    #[serde(skip)]
     manifest: Option<Asset>,
 }
 
@@ -78,7 +72,15 @@ impl Release {
         // 旧核心库只有 ZIP，缺少独立的 DLL 签名清单；仍显示版本但不可安装。
         // 可下载只表示元数据满足条件；附件内容和核心库签名仍须在安装时验证。
         let downloadable = zip.supported(ZIP_LIMIT) && (!needs_manifest || manifest.as_ref().is_some_and(|a| a.supported(MANIFEST_LIMIT)));
-        Some(Package { version: Version { version: self.tag_name, size: zip.size, published_at }, downloadable, zip, manifest })
+        Some(Package {
+            row: PackageRow {
+                version: Version { version: self.tag_name, size: zip.size, published_at },
+                downloadable: Some(downloadable),
+                sha256: None,
+            },
+            zip,
+            manifest,
+        })
     }
 }
 
@@ -116,15 +118,15 @@ fn request_full_body(client: &Agent, url: &str) -> io::Result<Response<Body>> {
 }
 
 /// 列全活动来源的匹配版本，也保留附件不完整的历史版本供展示。
-pub(super) fn releases(source: &PackageSource) -> io::Result<Vec<Package>> {
+pub(super) fn releases(source: &PackageSource) -> io::Result<Vec<PackageRow>> {
     // 元数据客户端复用 GitHub 凭证与限流记录，翻页期间沿用同一客户端。
     let client = http::agent();
     let mut packages = Vec::new();
     for page in 1.. {
-        let url = format!("https://api.github.com/repos/{}/releases?per_page=100&page={page}", source.repo);
-        let mut response = request_full_body(&client, &url)?;
+        let url = source.urls.releases(&source.repo, page)?;
+        let mut response = request_full_body(&client, url.as_str())?;
         let releases: Vec<Release> = serde_json::from_slice(&http::read_body(response.body_mut(), PAGE_LIMIT)?)?;
-        packages.extend(releases.into_iter().filter_map(|release| release.package(source)));
+        packages.extend(releases.into_iter().filter_map(|release| release.package(source)).map(|package| package.row));
         if !next_page(response.headers()) {
             break;
         }
@@ -139,22 +141,28 @@ pub(super) fn releases(source: &PackageSource) -> io::Result<Vec<Package>> {
 /// 把指定标签的可安装附件冻结，后续传输不再查询发行列表。
 pub(super) fn release(source: PackageSource, tag: &str) -> io::Result<PackagePlan> {
     // 只查询选定标签，不重扫全部发行，也不取最新版本替代。
-    let url = format!("https://api.github.com/repos/{}/releases/tags/{tag}", source.repo);
-    let mut response = request_full_body(&http::agent(), &url)?;
+    let url = source.urls.release(&source.repo, tag)?;
+    let mut response = request_full_body(&http::agent(), url.as_str())?;
     // API 与缓存共用精确标签，不能因重定向解析到另一个版本。
     let release: Release = serde_json::from_slice(&http::read_body(response.body_mut(), PAGE_LIMIT)?)?;
+    freeze(source, tag, release)
+}
+
+fn freeze(source: PackageSource, tag: &str, release: Release) -> io::Result<PackagePlan> {
     if release.tag_name != tag {
         return Err(invalid("GitHub 返回的发行标签与请求不符。"));
     }
     let package = release
         .package(&source)
-        .filter(|p| p.downloadable)
+        .filter(|p| p.row.downloadable == Some(true))
         .ok_or_else(|| invalid(format!("{} {tag} 没有可安装的发行附件。", source.id)))?;
     let plan = PackagePlan {
         source: source.id,
         repo: source.repo,
-        version: package.version.version,
-        published_at: package.version.published_at,
+        version: package.row.version.version,
+        download_url: Some(source.urls.download_url),
+        runtime_sha256: None,
+        published_at: package.row.version.published_at,
         zip: package.zip.into_attachment()?,
         manifest: package.manifest.map(Asset::into_attachment).transpose()?,
     };
@@ -173,6 +181,8 @@ mod tests {
             id: LIBRARY.into(),
             repo: "Example/Library".into(),
             patterns: vec!["LIB-{tag}.zip".into(), "ALT-{tag}.zip".into()],
+            pinned: None,
+            urls: crate::server::migoto::sources::legacy().unwrap().clone(),
         };
         let json = r#"{
             "tag_name":"v1.0-beta+2", "draft":false, "prerelease":true,
@@ -184,11 +194,70 @@ mod tests {
         let select = |source: &PackageSource| serde_json::from_str::<Release>(json).unwrap().package(source).unwrap();
         let package = select(&source);
         // 通用导入器可以单用 ZIP；核心库必须另外提供签名清单。
-        assert!(!package.downloadable);
-        assert_eq!(package.version.size, 42);
+        assert_eq!(package.row.downloadable, Some(false));
+        assert_eq!(package.row.version.size, 42);
         source.id = "gimi".into();
-        assert!(select(&source).downloadable);
+        assert_eq!(select(&source).row.downloadable, Some(true));
         assert!(!valid_tag("../../escape"));
+    }
+
+    #[test]
+    fn accepts_only_the_exact_case_of_the_zzmidx12_release_asset() {
+        let source = PackageSource {
+            id: "zzmidx12".into(),
+            repo: "StarBobis/ZZMIDX12-Package".into(),
+            patterns: vec!["ZZMIDX12-Package-{tag}.zip".into()],
+            pinned: None,
+            urls: crate::server::migoto::sources::legacy().unwrap().clone(),
+        };
+        let metadata = r#"{
+            "tag_name":"V0.1.0", "draft":false, "published_at":"2026-01-01T00:00:00Z", "assets":[
+                {"name":"ZZMIDX12-Package-v0.1.0.zip","size":1,"state":"uploaded"},
+                {"name":"ZZMIDX12-Package-V0.1.0.zip","size":42,"state":"uploaded"}
+            ]}"#;
+        let package = serde_json::from_str::<Release>(metadata).unwrap().package(&source).unwrap();
+        assert_eq!(package.row.downloadable, Some(true));
+        assert_eq!(package.row.version.version, "V0.1.0");
+        assert_eq!(package.zip.name, "ZZMIDX12-Package-V0.1.0.zip");
+    }
+
+    #[test]
+    fn configured_index_tag_and_both_assets_keep_the_selected_mirror() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        use super::super::tests::{manifest, write_manifest};
+        let path = manifest(root.path())?;
+        let config = r#"[github_releases]
+releases_url = "https://index.example/list/{repo}"
+release_url = "https://index.example/detail/{tag}/{repo}"
+download_url = "https://cdn.example/artifacts/{tag}/{repo}/{name}"
+[[sources]]
+id = "xxmi-libs"
+name = "Library"
+repo = "Studio/Mods"
+provider = "github_releases"
+[sources.assets]
+x86_64 = ["Core-{tag}.zip"]"#;
+        write_manifest(&path, config)?;
+        let (_, selected) = super::super::requested_install(root.path(), LIBRARY, "v1")?;
+        assert_eq!(selected.urls.releases(&selected.repo, 2)?.as_str(), "https://index.example/list/Studio/Mods?per_page=100&page=2");
+        assert_eq!(selected.urls.release(&selected.repo, "v1")?.as_str(), "https://index.example/detail/v1/Studio/Mods");
+        // 活动清单和上游响应都不能事后为同一任务更换附件站点。
+        write_manifest(&path, config.replace("cdn.example", "next.example"))?;
+        let release = serde_json::from_value(serde_json::json!({
+            "tag_name":"v1","draft":false,"published_at":"2026-01-01","assets":[
+                {"name":"Core-v1.zip","size":42,"state":"uploaded","browser_download_url":"https://unselected.example/wrong"},
+                {"name":"Manifest.json","size":8,"state":"uploaded"}]
+        }))?;
+        let plan = freeze(selected, "v1", release)?;
+        for (index, name) in ["Core-v1.zip", MANIFEST].into_iter().enumerate() {
+            let spec = plan.spec(index, root.path().join(name))?;
+            assert_eq!(spec.sources, [format!("https://cdn.example/artifacts/v1/Studio/Mods/{name}")]);
+        }
+        for bad in ["http://cdn.example/{repo}/{tag}/{name}", "https://{repo}.example/{tag}/{name}", "https://cdn.example/{repo}/{name}"] {
+            write_manifest(&path, config.replace("https://cdn.example/artifacts/{tag}/{repo}/{name}", bad))?;
+            assert!(super::super::requested_install(root.path(), LIBRARY, "v1").is_err());
+        }
+        Ok(())
     }
 
     #[test]

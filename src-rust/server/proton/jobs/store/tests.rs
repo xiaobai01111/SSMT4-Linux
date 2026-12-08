@@ -37,7 +37,7 @@ fn protected_store() -> io::Result<(Store, Session)> {
     let store = Store::for_user()?;
     let mut session = Session::start()?;
     assert!(!session.recovery(), "{}", session.reason());
-    session.initialized()?;
+    session.initialized(true)?;
     Ok((store, session))
 }
 
@@ -277,13 +277,15 @@ store_test!(clear_history_rejects_untrusted_revision, {
     let (mut host, _session) = protected_store()?;
     let id = host.enqueue(Kind::Dxvk, "dxvk.untrusted")?;
     host.phase(id, "cancelled")?;
-    // 绕过正式写者修改世代，不得让下一次清空把未经核对的前态签入可信头。
-    host.connection()?.execute_batch("UPDATE download_history_state SET revision=revision+1").map_err(io::Error::other)?;
+    // 另一连接不是正式清空写者，不能让活动宿主认可其直接修改的世代。
+    let mut outside = Store::for_user()?;
+    outside.connection()?.execute_batch("UPDATE download_history_state SET revision=revision+1").map_err(io::Error::other)?;
     let error = host.clear_history().expect_err("必须拒绝未受保护的前态");
     assert!(error.to_string().contains("源前态与可信版本不符"), "{error}");
     let (rows, revision) = host.history_page(None)?;
     assert_eq!((rows.len(), revision), (1, 1));
     assert_eq!(rows[0].job_id, id);
+    assert!(!host.public(id)?.history_cleared);
     Ok(())
 });
 

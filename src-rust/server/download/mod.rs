@@ -68,6 +68,13 @@ pub struct ChunkManifest {
     pub hashes: Vec<[u8; 32]>,
 }
 
+/// 从同一远端对象中读取已知成员；成员长度和摘要仍由请求单独固定。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(crate) struct SourceRange {
+    pub(crate) start: u64,
+    pub(crate) total: u64,
+}
+
 /// 请求中的长度是调用方约束；服务器在传输时提供的长度另行记录。
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 pub struct DownloadSpec {
@@ -82,6 +89,8 @@ pub struct DownloadSpec {
     // 官方整文件 MD5 仅用于本成员的验收，不能作为跨源 Range 分块凭据。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) md5: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) source_range: Option<SourceRange>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) launcher_installer: bool,
     pub chunks: Option<ChunkManifest>,
@@ -144,6 +153,15 @@ pub enum DownloadError {
     State(Phase),
 }
 
+impl From<DownloadError> for io::Error {
+    fn from(error: DownloadError) -> Self {
+        match error {
+            DownloadError::Io(error) => error,
+            other => Self::other(other),
+        }
+    }
+}
+
 impl DownloadError {
     /// 文件不满足证据时保留完整性类别。读盘和控制中断继续返回各自的 I/O 原因。
     fn verification(cause: io::Error) -> Self {
@@ -186,6 +204,16 @@ fn valid_length(length: u64, expected: Option<u64>) -> bool {
     length <= i64::MAX as u64 && expected.unwrap_or(length) == length
 }
 
+impl SourceRange {
+    fn end(self, length: Option<u64>) -> io::Result<u64> {
+        length
+            .filter(|&length| length > 0)
+            .and_then(|length| self.start.checked_add(length))
+            .filter(|&end| end <= self.total && valid_length(self.total, None))
+            .ok_or_else(|| invalid("来源区间必须非空且位于已知文件长度以内"))
+    }
+}
+
 /// 去除片段后保留查询字符串。失败信息不携带 URL 中的签名或令牌。
 fn source_url(raw: &str) -> io::Result<String> {
     let mut url = Url::parse(raw).map_err(|_| invalid("下载来源 URL 无效"))?;
@@ -209,11 +237,23 @@ impl DownloadSpec {
             expected_length: None,
             sha256: None,
             md5: None,
+            source_range: None,
             launcher_installer: false,
             chunks: None,
             connections: None,
             bytes_per_second: None,
         }
+    }
+
+    // 固定成员只允许连续读取，长度必须在构造网络请求前得到证明。
+    fn validate_source_range(&mut self) -> io::Result<()> {
+        let Some(range) = self.source_range else { return Ok(()) };
+        range.end(self.expected_length)?;
+        if self.md5.is_none() || self.launcher_installer || self.connections.is_some_and(|lanes| lanes != 1) {
+            return Err(invalid("来源区间需要官方成员 MD5 和单连接普通下载"));
+        }
+        self.connections = Some(1);
+        Ok(())
     }
 
     /// 规范化按原顺序去重。调用者可预检，服务提交时也独立执行本步骤。
@@ -224,6 +264,7 @@ impl DownloadSpec {
         if self.expected_length.is_some_and(|n| n > i64::MAX as u64) {
             return Err(invalid("预期长度超出支持范围"));
         }
+        self.validate_source_range()?;
         if let Some(manifest) = &self.chunks {
             manifest.validate(self.expected_length)?;
         }
@@ -254,16 +295,23 @@ impl DownloadManager {
     }
 
     fn from_user(explicit: Option<Limits>) -> Result<Self, DownloadError> {
-        use super::config::{Config, DATABASE_FILE, Scope};
+        use super::{
+            config::{Config, Scope},
+            filesystem::{UserDirs, locations, storage_volume},
+        };
+        let lease = locations::writer_session()?;
+        let dirs = UserDirs::current()?;
+        let data = dirs.open_data_dir()?;
+        storage_volume::registered_devices(&dirs.data_dir(), &data)?;
         let config = Config::for_user()?;
+        let database = config.directory_handle().try_clone()?;
         let settings = config.load(Scope::Global)?;
         let limits = match explicit {
             Some(value) => value,
             None => Limits::from_config(&settings)?,
         };
         // 恢复前先持有整个数据根的独占租约。
-        let ownership = service_lock::ServiceLock::for_user()?;
-        let database = config.directory().join(DATABASE_FILE);
+        let ownership = service_lock::ServiceLock::for_user(&dirs, data, lease)?;
         let store = persistence::Store::durable(&super::task_cache::root()?, ownership, Some(database))?;
         Self::with_store(transport::Client::configured(limits), (limits, store))
     }

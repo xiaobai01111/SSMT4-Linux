@@ -6,18 +6,16 @@ mod observations;
 pub(crate) use observations::{check_move, high_water, legacy_high_water, members_retired};
 
 use crate::server::{
-    config::{Config, DATABASE_FILE},
+    config::database_file_exists,
     database,
-    download::object_identity,
-    filesystem::FileMark,
+    filesystem::{FileMark, locations, storage_volume},
     task_cache,
 };
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, Read},
-    path::Path,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -56,7 +54,7 @@ impl Header {
 
     // dev/ino 与下载账本使用同一编码；编号目录的名字本身不保证仍是原对象。
     fn attached(&self, dir: &File) -> io::Result<bool> {
-        Ok(self.directory == Some(object_identity(dir)?))
+        self.directory.map_or(Ok(false), |expected| storage_volume::matches_packed(dir, expected))
     }
 
     // 结算后的旧目录可能已搬盘；只允许用终态判断跳过恢复，不能消费缓存凭据。
@@ -65,29 +63,28 @@ impl Header {
     }
 }
 
+// 旧版把此诊断持久化进子任务；恢复必须重新核对卷、父计划和目标。
+pub(crate) const PARENT_BINDING_ERROR: &str = "游戏父任务与编号或目录身份不符";
+
 fn invalid() -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, "游戏父任务与编号或目录身份不符")
+    io::Error::new(io::ErrorKind::InvalidData, PARENT_BINDING_ERROR)
 }
 
-// 热读不建库、不迁移；已存在但不受支持的库不能降级为旧日志。
-pub(crate) fn open_at(path: &Path) -> io::Result<Option<Connection>> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => (),
-        Ok(_) => return Err(invalid()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(e),
+pub(crate) fn open_in(config: &File) -> io::Result<Option<database::Database>> {
+    if !database_file_exists(config, crate::development_resources().is_some())? {
+        return Ok(None);
     }
-    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW;
-    let db = Connection::open_with_flags(path, flags).map_err(io::Error::other)?;
-    db.busy_timeout(Duration::from_secs(5)).map_err(io::Error::other)?;
-    Ok(database::initialized_table(&db, "download_tasks").map_err(io::Error::other)?.then_some(db))
+    let db = database::Database::open_read_only_in(config).map_err(io::Error::other)?;
+    let initialized =
+        database::initialized_table(db.read_connection().map_err(io::Error::other)?, "download_tasks").map_err(io::Error::other)?;
+    Ok(initialized.then_some(db))
 }
 
 // 生产热读只借活动布局；盘点使用 load_from 复用自己的连接。
 pub(crate) fn load<T: DeserializeOwned>(id: i64, dir: &File) -> io::Result<Option<T>> {
-    let config = Config::for_user()?;
-    match open_at(&config.directory().join(DATABASE_FILE))? {
-        Some(db) => load_from(&db, id, dir),
+    let Some(config) = locations::read_config_root()? else { return load_legacy(id, dir) };
+    match open_in(&config)? {
+        Some(db) => load_from(db.read_connection().map_err(io::Error::other)?, id, dir),
         None => load_legacy(id, dir),
     }
 }

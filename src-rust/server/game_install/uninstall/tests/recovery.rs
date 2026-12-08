@@ -37,7 +37,7 @@ fn renamed_body_replays_only_after_replacement_is_moved_away() -> Result<()> {
     expect_file(hidden.join("save/keep"), b"original")?;
     assert_eq!(f.remaining()?, (1, 1, 1));
     // 有短期 inode 凭据时不允许迁移；仅在完成注销后才释放这项阻挡。
-    assert!(check_removal_relocation(f.tmp.path()).is_err());
+    assert!(check_removal_relocation(f.db.read_connection()?).is_err());
     let mut f = f.restart()?;
     f.unblock()?;
     fs::create_dir(f.body())?;
@@ -49,7 +49,7 @@ fn renamed_body_replays_only_after_replacement_is_moved_away() -> Result<()> {
     f.uninstall()?;
     assert!(!hidden.try_exists()?);
     assert_eq!(f.remaining()?, (0, 0, 1));
-    check_removal_relocation(f.tmp.path())?;
+    check_removal_relocation(f.db.read_connection()?)?;
     Ok(())
 }
 

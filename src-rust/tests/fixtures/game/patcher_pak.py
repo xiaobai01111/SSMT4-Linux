@@ -14,23 +14,27 @@ PACKED = '媒体/setup.exe'
 QUALITY = 'patcher-pak'
 
 
+def packed_asset(media, files):
+    pack = bytearray(b'PatcherPak fixture header')
+    members = []
+    for name, body in files:
+        digest = md5(body).hexdigest()
+        members.append(dict(path=name, offset=len(pack), size=len(body), hash={'md5': digest}))
+        # 在成员间留有无意义字节，测试区间必须既不偏移也不读到下一段。
+        pack.extend(body)
+        pack.extend(b'not part of the member')
+    return media.asset(('PatcherPak/container.bin', bytes(pack))), members
+
+
 def setup(fx, corrupt=False):
     def targets(media):
         # 第一个独立文件必须已移出缓存，才能验证在第二个 rename 前断开后的重放。
         assets = [media.asset((name, TREE[name])) for name in (LOOSE, ENTRY)]
-        pack = bytearray(b'PatcherPak fixture header')
-        members = []
-        for name in (PACKED, '空 文件.txt'):
-            body = TREE[name]
-            digest = md5(body).hexdigest()
-            members.append(dict(path=name, offset=len(pack), size=len(body), hash={'md5': digest}))
-            # 在成员间留有无意义字节，测试区间必须既不偏移也不读到下一段。
-            pack.extend(body)
-            pack.extend(b'not part of the member')
+        pack, members = packed_asset(media, ((name, TREE[name]) for name in (PACKED, '空 文件.txt')))
         if corrupt:
             # 整包下载可通过自身摘要；只篡改该成员的产物摘要，不掩盖错误在部署层。
             members[0]['hash']['md5'] = '0' * 32
-        assets.append(media.asset(('PatcherPak/container.bin', bytes(pack))))
+        assets.append(pack)
         action = dict(kind='patcherpak', packs=[dict(asset=2, members=members)],
                       unpackedBytes=sum(member['size'] for member in members))
         return [release(QUALITY, assets, action)]

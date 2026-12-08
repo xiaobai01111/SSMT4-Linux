@@ -23,7 +23,7 @@ impl Entry {
     }
 
     fn display(&self, store: &Store) -> io::Result<Value> {
-        let value = self.digest.as_deref().map(|d| objects::value(&store.objects, d)).transpose()?;
+        let value = self.digest.as_deref().map(|d| objects::document(store, d)).transpose()?;
         // 归档对象本身不进入页面，只发送历史适配器筛出的展示字段。
         let mut view = history::display(&self.kind, &self.key, value.as_ref())?;
         view["cursor"] = json!(self.seq.to_string());

@@ -56,10 +56,10 @@ impl<'a> Lines<'a> {
 
     fn push_line(&mut self, text: &str) {
         let trimmed = text.trim();
-        let marked = diagnostic::severity(trimmed);
-        if self.source.module == "nuxt" && self.emit_devtools_auth(trimmed, marked.is_some()) {
+        if self.source.module == "nuxt" && self.emit_devtools_auth(trimmed) {
             return;
         }
+        let marked = diagnostic::severity(trimmed);
         let continuation = text.starts_with(char::is_whitespace) && marked.is_none();
         if let Some(event) = self.event.as_mut().filter(|_| continuation) {
             // 续行仍属于同一字段；单行转义由统一写入器负责。
@@ -81,30 +81,31 @@ impl<'a> Lines<'a> {
         self.event = Some(event);
     }
 
-    fn emit_devtools_auth(&mut self, text: &str, marked: bool) -> bool {
+    fn emit_devtools_auth(&mut self, text: &str) -> bool {
         // consola 的图形框和纯文本框使用不同边线；只在匹配时忽略边线。
         let body = text.trim_matches(|c: char| c.is_whitespace() || matches!(c, '│' | '|' | '>'));
-        if body.is_empty() {
+        if body.is_empty() && !self.oversized {
             return false;
         }
-        // 状态跨管道分块和刷新；下一条非空行消费这次授权码等待。
+        // 授权码可能跨管道分块和刷新；下一条非空行仍是盒中的私密正文。
         let prompt = body == "Or manually copy and paste the following token:";
         let code = std::mem::replace(&mut self.awaiting_auth_code, prompt);
-        let auth_url = (body.starts_with("http://") || body.starts_with("https://")) && body.contains("/__nuxt_devtools__/auth?token=");
-        if marked || !(prompt || code || auth_url) {
+        let auth_url = (body.starts_with("http://") || body.starts_with("https://")) && body.contains("/__nuxt_devtools__/auth?");
+        let heading = body.starts_with("A browser is requesting permissions of ") && body.ends_with(" from the DevTools UI.");
+        if !(prompt || code || auth_url || heading) {
             return false;
         }
         self.flush();
-        let message = if prompt {
-            "Nuxt DevTools 请求授权。请在项目目录的另一终端运行 pnpm devtools:auth，将授权码粘贴回面板。"
-        } else {
-            "Nuxt DevTools 请求授权"
-        };
-        // 这是启动器的操作提示，不调低 Nuxt 普通日志的级别门限。
-        let mut event = Event::unlocated(Level::Info, ("desktop", "devtools_auth_request"), message);
-        event.channel = Some(self.channel.into());
-        event.cause = Some(if self.oversized { OMITTED } else { text }.into());
-        let _delivered = self.source.logger.rust(event);
+        if prompt {
+            // 保留操作提示，不转发授权 URL、提示正文或裸授权码。
+            let mut event = Event::unlocated(
+                Level::Info,
+                ("desktop", "devtools_auth_request"),
+                "Nuxt DevTools 请求授权。请在项目目录的另一终端运行 pnpm devtools:auth，将授权码粘贴回面板。",
+            );
+            event.channel = Some(self.channel.into());
+            let _delivered = self.source.logger.rust(event);
+        }
         true
     }
 

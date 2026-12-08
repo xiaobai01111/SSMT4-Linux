@@ -130,6 +130,10 @@ fn legacy_receipt_keeps_its_launcher_without_steam_deck() -> io::Result<()> {
     // 老回执没有环境字段，仍要识别并核对其原有包装器。
     let saved = Journal::load(&store, &row)?.ok_or_else(|| super::invalid("缺少旧版测试回执"))?;
     let state = Applied { saved, store };
+    // 旧回执能证明路径仍被登记，不能把它猜成安装或修改动作。
+    let preview = state.preview();
+    assert_eq!(preview["paths"], json!([path]));
+    assert_eq!(preview["rules"], json!([]));
     assert_eq!(state.launch(&game)?, (Some(path.to_owned()), false));
     Ok(())
 }

@@ -67,7 +67,7 @@ impl SourceRegistry {
     // 注册只扩展固定来源树，不能重写宿主既有的源类别。
     /// 只能由可信的生产者注册；渲染器仅允许使用已经登记的前端来源。
     pub fn register(&self, name: &str, source: Source) -> io::Result<()> {
-        if !namespace(name) || !source.owns(name) {
+        if !namespace(name) || !source.owns(name) || super::public_text::has_credentials(name) {
             return Err(invalid("诊断来源无效"));
         }
         if self.known.get(name) == Some(&source) {
@@ -88,6 +88,12 @@ impl SourceRegistry {
         let mut targets: Vec<_> = self.known.keys().map(|&name| name.to_owned()).chain(custom.keys().cloned()).collect();
         targets.sort_unstable();
         targets
+    }
+
+    // 历史标签可能来自旧写者；不重放当前注册表未能证明归属的扩展名。
+    pub(super) fn history_source(&self, name: &str) -> Option<Source> {
+        let source = self.known.get(name)?;
+        Some(*source)
     }
 
     // 较常见的内置分类不获取动态表读锁。

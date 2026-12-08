@@ -5,7 +5,11 @@ use super::{
     Blob, Record, cache_parent, check_original, completion, deploy, invalid, manifest, metadata, storage, uninstall, verify_bytes,
 };
 use crate::server::{
-    database::first_column, download::object_identity, filesystem::descriptor, game_install::registry::Installed, metadata::Item,
+    database::first_column,
+    download::object_identity,
+    filesystem::{descriptor, ensure_writable_mount},
+    game_install::registry::Installed,
+    metadata::Item,
 };
 use rusqlite::{Connection, params};
 use serde::Deserialize;
@@ -42,6 +46,7 @@ impl Record {
 
     fn valid_digests(&self) -> bool {
         self.plan.digest == self.receipt.plan_sha256
+            // 外置索引也只凭登记摘要恢复，不能从当前正在编辑的文件推导摘要。
             && manifest::hex(&self.plan.digest, 64)
             && self.integrity.as_ref().is_none_or(|blob| manifest::hex(&blob.digest, 64))
     }
@@ -55,13 +60,17 @@ impl Record {
     }
 
     // 预检、断点探测和实际应用采用同一套格式与身份约束。
-    fn preflight(&self, data: &Path) -> io::Result<Option<File>> {
+    fn preflight(&self, data: &Path, write: bool) -> io::Result<Option<File>> {
         let cache = self.check_disk(data)?;
+        let mut destination = None;
         // 恢复库重新验证对象摘要；随后仍须按当前安装语义解析内容。
         for (blob, external, leaf) in self.blobs() {
             let mut file = metadata::open_blob(&blob.digest)?;
             check_original(&mut file, (leaf, &blob.digest), (&self.receipt, None))?;
-            check_destination(cache.as_ref(), (external, leaf, &blob.digest), &file)?;
+            destination = missing_destination(cache.as_ref(), (external, leaf, &blob.digest), &file)?.or(destination);
+        }
+        if write && let Some(destination) = destination {
+            ensure_writable_mount(destination)?;
         }
         Ok(cache)
     }
@@ -83,25 +92,34 @@ fn external(cache: &File, leaf: &str, digest: &str) -> io::Result<bool> {
     }
 }
 
-fn check_destination(cache: Option<&File>, (is_external, leaf, digest): (bool, &str, &str), file: &File) -> io::Result<()> {
+fn missing_destination<'a>(
+    cache: Option<&'a File>,
+    (is_external, leaf, digest): (bool, &str, &str),
+    file: &File,
+) -> io::Result<Option<&'a File>> {
     // 只补丢失的原件；同名文件已经存在但摘要不符就停止。
     if is_external {
-        return external(cache.ok_or_else(|| invalid("缺少原校验父目录"))?, leaf, digest).map(drop);
+        let cache = cache.ok_or_else(|| invalid("缺少原校验父目录"))?;
+        return external(cache, leaf, digest).map(|present| (!present).then_some(cache));
     }
     if storage::length(file)? > storage::INLINE {
         return Err(invalid("恢复原件大于当前内联上限"));
     }
-    Ok(())
+    Ok(None)
 }
 
 pub(crate) fn preflight(data: &Path, item: &Item) -> io::Result<()> {
-    Record::from_item(item)?.preflight(data).map(drop)
+    Record::from_item(item)?.preflight(data, false).map(drop)
+}
+
+pub(crate) fn preflight_write(data: &Path, item: &Item) -> io::Result<()> {
+    Record::from_item(item)?.preflight(data, true).map(drop)
 }
 
 pub(crate) fn resumable(data: &Path, item: &Item) -> io::Result<bool> {
     // 至少一份原外置文件已出现才视为可能中断；其它原件已在预检中核对。
     let record = Record::from_item(item)?;
-    let Some(cache) = record.preflight(data)? else {
+    let Some(cache) = record.preflight(data, false)? else {
         return Ok(false);
     };
     for (blob, is_external, leaf) in record.blobs() {
@@ -115,7 +133,7 @@ pub(crate) fn resumable(data: &Path, item: &Item) -> io::Result<bool> {
 // 拿到原目录描述符后才写私有暂存文件；每次发布前回查身份，且绝不覆盖。
 pub(crate) fn publish(data: &Path, item: &Item) -> io::Result<()> {
     let record = Record::from_item(item)?;
-    let Some(cache) = record.preflight(data)? else { return Ok(()) };
+    let Some(cache) = record.preflight(data, false)? else { return Ok(()) };
     for (blob, is_external, leaf) in record.blobs() {
         if is_external {
             publish_original(&record, (data, &cache), (leaf, &blob.digest))?;
@@ -158,7 +176,7 @@ fn inline(blob: &Blob, external: bool) -> io::Result<Option<Vec<u8>>> {
 // 只恢复已核验登记；不写历史、任务阶段、缓存清理权或卸载意图。
 pub(crate) fn restore(data: &Path, db: &Connection, item: &Item) -> io::Result<()> {
     let record = Record::from_item(item)?;
-    let cache = record.preflight(data)?;
+    let cache = record.preflight(data, false)?;
     guard_tasks(db, &record.receipt)?;
     save_registration(db, &record)?;
     save_originals(db, &record, cache.as_ref())?;

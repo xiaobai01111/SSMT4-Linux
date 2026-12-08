@@ -18,14 +18,29 @@ const script = `
       test "$(cat)" = '{"game":"wwmi","task":"42","id":"package:coat"}'
       mkdir -p "$PWD/.Mod/coat"
       printf '{"path":"%s/.Mod/coat"}\\n' "$PWD" ;;
+    ui-migoto:inspect-mod-assets|ui-migoto:open-mod-assets)
+      target=$(cat)
+      if test "$target" = '{"game":"wwmi","task":"43"}'; then
+        printf '{"kind":"businessError","operationId":"%s","errorCode":"MOD_ASSETS_LEGACY_CONFLICT"}\\n' "$SSMT4_OPERATION_ID" >&2
+        exit 1
+      fi
+      test "$target" = '{"game":"zzmi","task":"42"}'
+      case "$2" in
+        inspect-mod-assets) printf '{"path":"%s/ModDX12","exists":false,"entries":[]}\\n' "$PWD" ;;
+        open-mod-assets) mkdir -p "$PWD/ModDX12"; printf '{"path":"%s/ModDX12"}\\n' "$PWD" ;;
+      esac ;;
     ui-proton:import)
       test "$3" = '/tmp/Proton Selected'
       echo '{"path":"/tmp/Proton Selected"}' ;;
     ui-proton:local|ui-dxvk:local|ui-vkd3d:local)
       printf '{"versions":[{"id":"%s.fixture"}]}\\n' "\${1#ui-}" ;;
+    ui-proton:forget) test "$3" = '/tmp/Proton Selected'; echo 'null' ;;
     ui-vkd3d:remote)
-      test "$3" = --refresh
-      echo '[{"name":"保留目录","versions":[{"id":"old"}],"error":"站点离线"}]' ;;
+      if test "\${3:-}" = --refresh; then
+        echo '[{"name":"保留目录","versions":[{"id":"new"}],"error":null}]'
+      else
+        echo '[{"name":"保留目录","versions":[{"id":"old"}],"error":"站点离线"}]'
+      fi ;;
     ui-game-profile:open-prefix)
       test "$3" = wwmi
       echo '{"path":"/tmp/verified-prefix"}' ;;
@@ -55,7 +70,7 @@ async function desktopLibrary(t) {
 }
 
 test('文件框针对游戏、Mod 目录、Mod 压缩包和 Proton 使用原生选项', async t => {
-  const { invoke, window, log } = await desktopLibrary(t)
+  const { invoke, window, log, diagnostics } = await desktopLibrary(t)
   const paths = ['/tmp/Game.exe', '/tmp/Mod folder', '/tmp/Mod archive.rar', '/tmp/Proton Selected']
   const picker = t.mock.method(dialog, 'showOpenDialog', () => ({ canceled: false, filePaths: [paths.shift()] }))
   assert.deepEqual(await invoke('ssmt4:choose-game-path', 'file'), { status: 'selected', path: '/tmp/Game.exe' })
@@ -70,7 +85,8 @@ test('文件框针对游戏、Mod 目录、Mod 压缩包和 Proton 使用原生�
     [window, { properties: ['openFile'], filters: [{ name: 'ZIP / 7z / RAR5', extensions: ['zip', '7z', 'rar'] }] }],
     [window, { properties: ['openDirectory'] }],
   ])
-  assert.deepEqual(log.map(entry => entry.slice(0, 3)), [['proton', 'INFO', 'import_finished']])
+  assert.deepEqual(log, [])
+  assert.deepEqual(diagnostics.filter(entry => entry.module === 'proton').map(entry => [entry.level, entry.event]), [['INFO', 'import']])
 })
 
 test('前缀与资源配置只将助手核实的路径交给系统打开', async t => {
@@ -108,18 +124,45 @@ test('Mod 文件夹只按当前安装的条目标识解析，系统拒绝打开�
   assert.match(refused.error, /系统文件管理器无法打开 Mod 目录/)
 })
 
-test('运行库按类别隔离，远程站点失败时旧目录仍可展示', async t => {
+test('检查 Mod 资源不打开目录，显式打开只接受游戏和安装任务', async t => {
+  const { invoke, root } = await desktopLibrary(t)
+  const opener = t.mock.method(shell, 'openPath', async () => '')
+  const target = { game: 'zzmi', task: '42' }, path = `${root}/ModDX12`
+  // 页面不能用附加字段替换 Mod 根，也不能把检查请求升级为打开目录。
+  for (const action of ['inspect-mod-assets', 'open-mod-assets']) {
+    for (const body of [{ ...target, path: '/tmp/other' }, { ...target, task: 42 }, { ...target, open: true }]) {
+      assert.ok((await invoke('ssmt4:migoto', action, body)).error)
+    }
+  }
+  assert.deepEqual(await invoke('ssmt4:migoto', 'inspect-mod-assets', target), { path, exists: false, entries: [] })
+  // 原生目录冲突保留错误码和诊断号，不退化成一般的打开失败。
+  const legacy = await invoke('ssmt4:migoto', 'open-mod-assets', { game: 'wwmi', task: '43' })
+  assert.equal(legacy.errorCode, 'MOD_ASSETS_LEGACY_CONFLICT')
+  assert.ok(legacy.operationId)
+  assert.equal(opener.mock.callCount(), 0)
+  assert.deepEqual(await invoke('ssmt4:migoto', 'open-mod-assets', target), { path })
+  assert.deepEqual(opener.mock.calls.map(call => call.arguments), [[path]])
+})
+
+test('各运行库隔离，远程故障保留旧目录并在恢复后解除抑制', async t => {
   // 各类别的本地回执含不同 ID，可发现互相串接的通道。
   const { invoke, diagnostics } = await desktopLibrary(t)
   for (const kind of ['proton', 'dxvk', 'vkd3d']) {
     assert.deepEqual(await invoke('ssmt4:' + kind, 'local'), { value: { versions: [{ id: kind + '.fixture' }] } })
   }
   assert.equal(await invoke('ssmt4:dxvk', 'import'), null)
-  // 局部故障不覆盖旧版本列表，只在该来源附加诊断引用。
-  const { value: [family] } = await invoke('ssmt4:vkd3d', 'remote', '--refresh')
+  // 局部故障不覆盖旧版本列表；两次相同轮询引用同一个诊断。
+  const { value: [family] } = await invoke('ssmt4:vkd3d', 'remote')
   assert.deepEqual(family.versions, [{ id: 'old' }])
+  assert.deepEqual(await invoke('ssmt4:vkd3d', 'remote'), { value: [family] })
+  assert.deepEqual(diagnostics.map(entry => [entry.level, entry.module]), [['ERROR', 'vkd3d']])
   assert.equal(family.error, `站点离线 [诊断 ${diagnostics[0].operationId}]`)
-  assert.equal(diagnostics[0].module, 'vkd3d')
+  // 显式刷新确认恢复；解除登记的空回执不同于取消导入。
+  const { value } = await invoke('ssmt4:vkd3d', 'remote', '--refresh')
+  assert.deepEqual(value, [{ name: '保留目录', versions: [{ id: 'new' }], error: null }])
+  assert.deepEqual(await invoke('ssmt4:proton', 'forget', '/tmp/Proton Selected'), { value: null })
+  assert.equal(diagnostics[0].event, diagnostics[1].event)
+  assert.deepEqual(diagnostics.slice(1).map(entry => [entry.level, entry.module]), [['INFO', 'vkd3d'], ['INFO', 'proton']])
 })
 
 test('媒体协议仅接收主文档的图像请求，并随窗口释放', async t => {

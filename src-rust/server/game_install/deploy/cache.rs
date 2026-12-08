@@ -61,8 +61,7 @@ impl CacheDeployment {
 
     // 向导确认凭据同时绑定四个目录，不能仅凭同计划的摘要认领别的任务日志。
     pub fn wizard_roots(&self) -> [[u8; 16]; 4] {
-        let j = &self.journal;
-        [j.unpacked.as_ref().map_or(j.media, |slot| slot.inode), j.candidate.inode, j.prefix, j.game]
+        self.journal.wizard_roots()
     }
 
     // 先持久登记而后改名回执，最后写 DirectReady。
@@ -126,6 +125,6 @@ fn locate<'a>(task: &File, name: &'a str, slot: &'a Slot) -> io::Result<Option<(
 fn visit_tree(root: &File, base: &Path, mut visit: impl FnMut(PathBuf, &File) -> io::Result<()>) -> io::Result<()> {
     // 沿用发布封印的同卷、普通文件及单链接检查。
     // 盘点分支从不执行同步或生成基线。
-    seal::inspect(root, false, |path, file, _| visit(base.join(path), file))?;
+    seal::inspect((root, None), false, |path, file, _| visit(base.join(path), file))?;
     Ok(())
 }

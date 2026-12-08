@@ -8,6 +8,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[path = "business_db/merge_consent.rs"]
+mod merge_consent;
 #[path = "business_db/recovery_receipts.rs"]
 mod recovery_receipts;
 
@@ -98,15 +100,22 @@ fn legacy_database_requires_manual_rebuild_and_has_no_restore_action() -> Result
     assert_unchanged(&path, &bytes)
 }
 
-fn choose_schema_rebuild(home: &Home, original: &[u8]) -> Result {
+fn choose_schema_rebuild(home: &Home, original: &[u8], key: &str) -> Result {
     let report = home.check()?;
     let schema = row(&report, "database", "schema");
     // 报告必须能授权替换，且只读核验不能抢先写入这份原件。
-    assert_eq!(schema["state"], "unavailable");
-    assert_eq!(schema["actions"], json!(["restore"]));
+    assert_eq!(schema["actions"], json!([]));
     assert_unchanged(&db(home), original)?;
-    home.choose_item(&report, schema, "restore")?;
+    let items = report["rebuild"]["items"].as_array().expect("缺少专用数据库预览");
+    let id = items.iter().find(|item| item["key"] == key).and_then(|item| item["id"].as_str()).expect("可读登记没有选择 ID");
+    home.ok(&["ui-metadata", "rebuild"], Some(&json!({"reportId":report["reportId"],"items":[id]})))?;
     Ok(())
+}
+
+fn preserved_original(path: &Path) -> Result<PathBuf> {
+    // 遍历失败须让测试报错，不能读到别的目录就认作预期的原件。
+    let entries = fs::read_dir(path.parent().unwrap())?.collect::<std::io::Result<Vec<_>>>()?;
+    Ok(entries.into_iter().map(|entry| entry.path().join("original/ssmt4.sqlite3")).find(|path| path.is_file()).expect("缺少原件"))
 }
 
 #[test]
@@ -122,18 +131,15 @@ fn rejects_unpublished_schema_and_preserves_the_altered_original() -> Result {
     )?;
     close_fixture(bad)?;
     let before = fs::read(&path)?;
-    choose_schema_rebuild(&h, &before)?;
+    choose_schema_rebuild(&h, &before, "/fixture/still-readable")?;
     h.ok(&["ui-metadata", "apply"], None)?;
     // 修复应用当前结构；不能把旧 DDL 连同读得出的个人数据一起装回。
     let new = Connection::open(&path)?;
     assert_eq!(new.query_row("SELECT path FROM proton_imports", [], |r| r.get::<_, String>(0))?, "/fixture/still-readable");
     assert_eq!(new.query_row("SELECT count(*) FROM game_launch_profiles WHERE profile='{}'", [], |r| r.get::<_, i64>(0))?, 0);
-    let saved = fs::read_dir(path.parent().unwrap())?
-        .filter_map(std::result::Result::ok)
-        .find(|entry| entry.file_name().to_string_lossy().starts_with(".ssmt4-recovery-db-"))
-        .expect("缺少私有原件保全目录");
+    let saved = preserved_original(&path)?;
     // 完整原件留在原卷，未读出的表仍有离线诊断来源。
-    assert_unchanged(&saved.path().join("original/ssmt4.sqlite3"), &before)?;
+    assert_unchanged(&saved, &before)?;
     Ok(())
 }
 
@@ -161,7 +167,7 @@ fn damaged_database_with_a_paused_task_refuses_replacement() -> Result {
     let id = &row(&report, "database", "schema")["id"];
     let plan = json!({"reportId":report["reportId"],"items":[{"id":id,"action":"restore"}]});
     assert!(!h.run(&["ui-metadata", "plan"], Some(&plan))?.status.success());
-    let confirm = json!({"reportId":report["reportId"]});
+    let confirm = json!({"reportId":report["reportId"],"items":[]});
     assert!(!h.run(&["ui-metadata", "rebuild"], Some(&confirm))?.status.success());
     // 在预览阶段即说明暂停原因，不进入不可取消的发布阶段。
     assert_unchanged(&path, &before)?;
@@ -171,4 +177,38 @@ fn damaged_database_with_a_paused_task_refuses_replacement() -> Result {
     assert_eq!(saved, (task, 123));
     assert_eq!(h.check()?["pending"], false);
     Ok(())
+}
+
+#[test]
+fn empty_shell_reset_and_unreadable_original_can_be_preserved() -> Result {
+    // 三种磁盘形状共用同一用户行为：确认前不写库，发布后可读且保留旧字节。
+    ["shell", "reset", "unreadable"].into_iter().try_for_each(preserve_shape)
+}
+
+fn preserve_shape(mode: &str) -> Result {
+    let h = Home::new()?;
+    h.ok(&["storage-bootstrap"], None)?;
+    let path = db(&h);
+    let pristine = fs::read(&path)?;
+    let live = Connection::open(&path)?;
+    let seeded = live.execute("INSERT INTO game_launch_profiles VALUES('recoverable','{\"info\":{\"name\":\"preserved\"}}')", [])?;
+    assert_eq!(seeded, 1);
+    close_fixture(live)?;
+    h.ok(&[], None)?;
+    // 复用正常迁移生成的完整空库，区分逻辑重置和缺少 SQLite 文件头。
+    let bytes = match mode {
+        "shell" => &[][..],
+        "reset" => pristine.as_slice(),
+        _ => b"damaged SQLite header",
+    };
+    let damaged = fs::write(&path, bytes);
+    damaged?;
+    choose_schema_rebuild(&h, bytes, "recoverable")?;
+    let finished = h.json(&["ui-metadata", "apply"])?;
+    assert_eq!(finished["pending"], false, "{mode}: {finished}");
+    let new = Connection::open(&path)?;
+    let name: String = new.query_row("SELECT json_extract(profile,'$.info.name') FROM game_launch_profiles", [], |r| r.get(0))?;
+    assert_eq!(name, "preserved");
+    // 分别查替换库的业务值和旧原件，避免把“从未发布”误当保全成功。
+    assert_unchanged(&preserved_original(&path)?, bytes)
 }

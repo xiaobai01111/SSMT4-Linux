@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+// 夹具脱离标准流和原会话包装器后仍存活，进程组归属比窗口状态更可靠。
 const DETACH: &str = r#"#!/usr/bin/python3
 import os, signal, sys, time
 from pathlib import Path
@@ -155,7 +156,9 @@ fn detached_native_session_is_recoverable_and_force_stops_only_its_group() -> Te
     assert_eq!(serde_json::from_slice::<Value>(&reply.stdout)?, json!({"completed":true}));
     assert_launch_completed(game)?;
     assert_eq!(session(home, &id)?, json!({"phase":"idle"}));
-    let logs = find_log(home, &format!("{id}: detached-wrapper-exit"))?;
+    let logs = find_log(home, &format!(r#" "{id}""#))?;
+    assert!(logs.contains("INFO [application.stdout] [REDACTED]"), "{logs}");
+    assert!(!logs.contains("detached-wrapper-exit"), "{logs}");
     assert!(logs.contains("游戏命令已退出（exitCode=0）"), "{logs}");
 
     fixture_file(&home.join(format!("{other}.release")), b"")?;

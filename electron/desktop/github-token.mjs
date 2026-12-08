@@ -1,7 +1,6 @@
 import { executeNative } from '../shared/helper-error.mjs'
 import { helperPath } from '../shared/helper.mjs'
-import { authorizedFrame } from '../shared/ipc.mjs'
-import { operation } from '../shared/operation.mjs'
+import { bindOperation } from '../shared/business-ipc.mjs'
 
 async function githubToken(root, token, id) {
   const args = ['ui-preferences', 'github-token']
@@ -22,17 +21,18 @@ async function githubToken(root, token, id) {
 
 export function bindGithubToken(contents, page, { root }) {
   // 同一窗口的读取必须排在清除或保存之后，避免界面显示旧的配置状态。
-  let pending = Promise.resolve()
-  contents.ipc.handle('ssmt4:github-token', (event, ...args) => {
-    if (!authorizedFrame(contents, page, event) || args.length > 1) return null
+  bindOperation(contents, { page, channel: 'ssmt4:github-token', serial: true }, (_event, ...args) => {
+    if (args.length > 1) return null
     const [token] = args
     // 在启动助手前拒绝无效格式；令牌只经 stdin 交付，不参与事件字段。
     if (args.length && token !== null && !(typeof token === 'string' && token.length <= 256 && /^[A-Za-z0-9_-]+$/.test(token))) return null
     // 事件只区分动作，诊断不携带令牌或令牌长度。
     const action = token === undefined ? 'read' : token === null ? 'clear' : 'save'
-    const trace = operation(contents, { module: 'github_token', event: action, code: 'ELECTRON_PREFERENCES' }, !args.length)
-    pending = pending.then(async () => trace.success(await githubToken(root, token, trace.id), true))
-      .catch(error => trace.failure(error, { native: error.native, message: '读写 GitHub 令牌失败。' }))
-    return pending
+    return {
+      module: 'github_token', event: action, code: 'ELECTRON_PREFERENCES', polling: !args.length,
+      // 未配置令牌也是成功状态，不是取消；读取到 false 也能清除轮询故障。
+      skip: () => false, failure: '读写 GitHub 令牌失败。',
+      run: id => githubToken(root, token, id),
+    }
   })
 }

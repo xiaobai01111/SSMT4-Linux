@@ -30,6 +30,7 @@ const props = defineProps<{
   shaderFixesDirectory: string
   preferences: ModPreferences
   busy: boolean
+  blocked: boolean
 }>()
 
 const emit = defineEmits<{
@@ -53,7 +54,7 @@ const confirmation = shallowRef<{
 }>()
 
 const filterOptions = ['all', 'enabled', 'disabled'] as const
-const effectiveMods = computed(() => (props.mods.length ? props.mods : previewMode.value ? previewMods.value : []))
+const effectiveMods = computed(() => props.blocked ? [] : props.mods.length ? props.mods : previewMode.value ? previewMods.value : [])
 const filteredMods = computed(() => filterLocalMods(effectiveMods.value, {
   query: query.value,
   filter: statusFilter.value,
@@ -66,7 +67,7 @@ const selectable = computed(() => filteredMods.value.filter(entry => entry.actio
 const allFilteredSelected = computed(() => selectable.value.length > 0
   && selectable.value.every(entry => selectedSet.value.has(entry.id)))
 const hasLocalBridge = computed(() => props.available && Boolean(props.selectedEntry?.importer?.taskId))
-const canOperate = computed(() => !props.busy && (hasLocalBridge.value || previewMode.value))
+const canOperate = computed(() => !props.busy && !props.blocked && (hasLocalBridge.value || previewMode.value))
 const showNoticeStrip = computed(() => previewMode.value || !props.available || !props.selectedEntry?.importer?.taskId)
 const canOpenFolder = computed(() => !props.busy && hasLocalBridge.value)
 const canConfirm = computed(() => canOperate.value && (confirmation.value?.entries.every(target => {
@@ -172,9 +173,12 @@ function toggleSelection(modId: string) {
 </script>
 
 <template>
-  <section class="local-mods group-card" :aria-labelledby="`${id}-title`">
+  <section class="local-mods" :aria-labelledby="`${id}-title`">
     <header class="panel-head">
-      <h2 :id="`${id}-title`" class="group-title">{{ t('mods.local.title') }}</h2>
+      <div class="panel-title">
+        <h2 :id="`${id}-title`">{{ t('mods.local.title') }}</h2>
+        <span v-if="!blocked" class="badge badge-xs badge-ghost tabular-nums">{{ t('mods.local.listCount', { count: filteredMods.length }) }}</span>
+      </div>
       <div class="panel-actions">
         <button
           type="button"
@@ -286,7 +290,7 @@ function toggleSelection(modId: string) {
       </div>
     </div>
 
-    <div class="list-header">
+    <div class="list-header mod-grid">
       <label class="list-select-all">
         <input
           type="checkbox"
@@ -296,95 +300,94 @@ function toggleSelection(modId: string) {
           :aria-label="t('mods.local.selectAll')"
           @change="toggleAllVisible"
         />
-        <span>{{ t('mods.local.columns.name') }}</span>
       </label>
-      <div class="list-header__meta">
-        <span class="badge badge-xs badge-ghost tabular-nums">{{ t('mods.local.listCount', { count: filteredMods.length }) }}</span>
-        <span class="list-header__actions">{{ t('mods.local.columns.actions') }}</span>
-      </div>
+      <span class="list-header__name">{{ t('mods.local.columns.name') }}</span>
+      <span class="list-header__status">{{ t('mods.local.columns.status') }}</span>
+      <span class="list-header__actions">{{ t('mods.local.columns.actions') }}</span>
     </div>
 
     <ul v-if="filteredMods.length" class="list mod-list">
-      <li v-for="entry in filteredMods" :key="entry.id" class="list-row mod-row">
-        <input
-          type="checkbox"
-          class="checkbox checkbox-sm"
-          :checked="selectedSet.has(entry.id)"
-          :disabled="entry.actionable === false"
-          :aria-label="entry.name"
-          @change="toggleSelection(entry.id)"
-        />
-        <span class="mod-row__icon" :class="{ 'mod-row__icon--active': entry.enabled }" aria-hidden="true">
-          <AppIcon name="folder" />
-        </span>
-        <div class="list-col-grow mod-row__body">
-          <div class="mod-row__title">
-            <strong class="mod-name">{{ entry.name }}</strong>
+        <li v-for="entry in filteredMods" :key="entry.id" class="list-row mod-grid mod-row">
+          <input
+            type="checkbox"
+            class="checkbox checkbox-sm"
+            :checked="selectedSet.has(entry.id)"
+            :disabled="entry.actionable === false"
+            :aria-label="entry.name"
+            @change="toggleSelection(entry.id)"
+          />
+          <span class="mod-row__icon" :class="{ 'mod-row__icon--active': entry.enabled }" aria-hidden="true">
+            <AppIcon name="folder" />
+          </span>
+          <div class="list-col-grow mod-row__body">
+            <div class="mod-row__title">
+              <strong class="mod-name">{{ entry.name }}</strong>
+              <span v-if="entry.category" class="badge badge-xs badge-ghost">
+                {{ resolveModCategoryLabel(entry.category, t) }}
+              </span>
+              <span v-if="entry.version" class="badge badge-xs badge-ghost technical">{{ entry.version }}</span>
+              <span v-if="entry.actionable === false" class="badge badge-xs badge-soft badge-warning">
+                {{ t('mods.local.looseIni') }}
+              </span>
+            </div>
+            <div v-if="preferences.showModDetails" class="mod-row__meta">
+              <code class="mod-path technical" dir="ltr">{{ entry.relativePath }}</code>
+              <span v-if="entry.author">{{ entry.author }}</span>
+              <span v-if="entry.size">{{ formatBytes(entry.size) }}</span>
+              <span v-if="entry.updatedAt">{{ entry.updatedAt }}</span>
+            </div>
+          </div>
+          <div class="mod-row__status">
             <span class="badge badge-xs" :class="entry.enabled ? 'badge-soft badge-success' : 'badge-ghost'">
               {{ t(entry.enabled ? 'mods.local.statusEnabled' : 'mods.local.statusDisabled') }}
             </span>
-            <span v-if="entry.category" class="badge badge-xs badge-ghost">
-              {{ resolveModCategoryLabel(entry.category, t) }}
-            </span>
-            <span v-if="entry.version" class="badge badge-xs badge-ghost technical">{{ entry.version }}</span>
-            <span v-if="entry.actionable === false" class="badge badge-xs badge-soft badge-warning">
-              {{ t('mods.local.looseIni') }}
-            </span>
           </div>
-          <div v-if="preferences.showModDetails" class="mod-row__meta">
-            <code class="mod-path technical" dir="ltr">{{ entry.relativePath }}</code>
-            <span v-if="entry.author">{{ entry.author }}</span>
-            <span v-if="entry.size">{{ formatBytes(entry.size) }}</span>
-            <span v-if="entry.updatedAt">{{ entry.updatedAt }}</span>
+          <div class="row-actions">
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost"
+              :disabled="!canOperate || entry.actionable === false || entry.enabled"
+              @click="change('enable', [entry.id])"
+            >
+              {{ t('mods.local.actionEnable') }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost"
+              :disabled="!canOperate || entry.actionable === false || !entry.enabled"
+              @click="change('disable', [entry.id])"
+            >
+              {{ t('mods.local.actionDisable') }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost"
+              :disabled="!canOpenFolder || previewMode"
+              :title="folderTooltip(entry)"
+              @click="openEntryFolder(entry)"
+            >
+              {{ t('mods.local.actionOpenFolder') }}
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs btn-ghost"
+              :disabled="!canOperate || entry.actionable === false"
+              @click="requestConfirmation('uninstall', [entry.id])"
+            >
+              {{ t('mods.local.actionUninstall') }}
+            </button>
           </div>
-        </div>
-        <div class="row-actions">
-          <button
-            type="button"
-            class="btn btn-xs"
-            :disabled="!canOperate || entry.actionable === false || entry.enabled"
-            @click="change('enable', [entry.id])"
-          >
-            {{ t('mods.local.actionEnable') }}
-          </button>
-          <button
-            type="button"
-            class="btn btn-xs"
-            :disabled="!canOperate || entry.actionable === false || !entry.enabled"
-            @click="change('disable', [entry.id])"
-          >
-            {{ t('mods.local.actionDisable') }}
-          </button>
-          <button
-            type="button"
-            class="btn btn-xs"
-            :disabled="!canOpenFolder || previewMode"
-            :title="folderTooltip(entry)"
-            @click="openEntryFolder(entry)"
-          >
-            <AppIcon name="folder" />
-            {{ t('mods.local.actionOpenFolder') }}
-          </button>
-          <button
-            type="button"
-            class="btn btn-xs"
-            :disabled="!canOperate || entry.actionable === false"
-            @click="requestConfirmation('uninstall', [entry.id])"
-          >
-            {{ t('mods.local.actionUninstall') }}
-          </button>
-        </div>
-      </li>
-    </ul>
+        </li>
+      </ul>
 
     <div v-else class="empty-state">
       <AppIcon name="folder" class="empty-state__icon" aria-hidden="true" />
-      <h3>{{ t(effectiveMods.length ? 'mods.local.noMatches' : 'mods.local.emptyTitle') }}</h3>
-      <p v-if="!effectiveMods.length && hasLocalBridge && !previewMode">{{ t('mods.local.emptyHint') }}</p>
-      <div v-if="available && !effectiveMods.length && !previewMode" class="empty-actions">
+      <h3>{{ t(blocked ? 'mods.local.unavailable' : effectiveMods.length ? 'mods.local.noMatches' : 'mods.local.emptyTitle') }}</h3>
+      <p v-if="!blocked && !effectiveMods.length && hasLocalBridge && !previewMode">{{ t('mods.local.emptyHint') }}</p>
+      <div v-if="!blocked && available && !effectiveMods.length && !previewMode" class="empty-actions">
         <button type="button" class="btn btn-sm" @click="togglePreview">{{ t('mods.local.previewStart') }}</button>
       </div>
-      <div v-if="!effectiveMods.length && !previewMode && modsDirectory" class="path-grid">
+      <div v-if="!blocked && !effectiveMods.length && !previewMode && modsDirectory" class="path-grid">
         <div v-if="modsDirectory" class="path-tile">
           <span class="path-label">{{ t('migoto.paths.mods') }}</span>
           <code class="technical" dir="ltr">{{ modsDirectory }}</code>
@@ -441,8 +444,10 @@ function toggleSelection(modId: string) {
 </template>
 
 <style scoped>
-/* 参考 AppearanceGroup 与 CacheScanResults 的平铺组卡样式，避免多层嵌卡与装饰竖条。 */
-.group-card {
+/* 面板、工具条与列表共用同一套列宽变量：表头和每一行严格对齐，
+   不再出现表头两列、行内五列的错位。 */
+.local-mods {
+  --mod-cols: auto 1.5rem minmax(0, 1fr) 5.5rem 21rem;
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -453,29 +458,28 @@ function toggleSelection(modId: string) {
 }
 
 .panel-head,
+.panel-title,
 .panel-actions,
 .toolbar,
 .batch-actions,
-.row-actions,
-.list-header,
-.list-header__meta {
+.row-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 0.5rem;
 }
 
-.panel-head,
-.list-header {
-  justify-content: space-between;
-}
-
 .panel-head {
-  padding: 1rem var(--group-inset);
+  justify-content: space-between;
+  padding: 0.875rem var(--group-inset);
   border-block-end: 1px solid var(--appearance-border);
 }
 
-.group-title {
+.panel-title {
+  gap: 0.625rem;
+}
+
+.panel-title h2 {
   margin: 0;
   color: var(--appearance-accent);
   font-size: 1.0625rem;
@@ -484,7 +488,7 @@ function toggleSelection(modId: string) {
 }
 
 .toolbar {
-  padding: 0.75rem var(--group-inset);
+  padding: 0.625rem var(--group-inset);
   border-block-end: 1px solid var(--appearance-border);
   background: var(--color-base-200);
 }
@@ -500,8 +504,7 @@ function toggleSelection(modId: string) {
 }
 
 .toolbar-search svg,
-.panel-actions svg,
-.row-actions svg {
+.panel-actions svg {
   inline-size: 0.9375rem;
   block-size: 0.9375rem;
   flex: none;
@@ -552,24 +555,32 @@ function toggleSelection(modId: string) {
   border-block-end: 1px solid var(--appearance-border);
 }
 
+/* 表头与行复用同一组网格列，保证名称、状态、操作三列纵向对齐。 */
+.mod-grid {
+  display: grid;
+  grid-template-columns: var(--mod-cols);
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.625rem var(--group-inset);
+}
+
 .list-header {
-  padding: 0.5625rem var(--group-inset);
   border-block-end: 1px solid var(--appearance-border);
   background: var(--color-base-200);
   color: var(--appearance-muted);
-  font-size: 0.8125rem;
+  font-size: 0.75rem;
   font-weight: 600;
 }
 
+/* 表头与行使用同一组固定列宽：全选框跨过复选框与图标两列，名称、状态、操作依次对齐。 */
 .list-select-all {
   display: inline-flex;
+  grid-column: 1 / 3;
   align-items: center;
-  gap: 0.5625rem;
   cursor: pointer;
 }
 
 .list-header__actions {
-  min-inline-size: 6rem;
   text-align: end;
 }
 
@@ -579,10 +590,11 @@ function toggleSelection(modId: string) {
 }
 
 .mod-row {
-  align-items: center;
-  gap: 0.75rem;
-  padding: 0.75rem var(--group-inset);
   border-block-end: 1px solid color-mix(in srgb, var(--appearance-border) 60%, transparent);
+}
+
+.mod-row:last-child {
+  border-block-end: 0;
 }
 
 .mod-row:hover {
@@ -606,7 +618,12 @@ function toggleSelection(modId: string) {
   block-size: 1.125rem;
 }
 
-.mod-row__body,
+.mod-row__body {
+  display: grid;
+  gap: 0.25rem;
+  min-inline-size: 0;
+}
+
 .mod-row__title,
 .mod-row__meta {
   display: flex;
@@ -614,12 +631,6 @@ function toggleSelection(modId: string) {
   align-items: center;
   gap: 0.375rem 0.625rem;
   min-inline-size: 0;
-}
-
-.mod-row__body {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 0.25rem;
 }
 
 .mod-name {
@@ -634,6 +645,17 @@ function toggleSelection(modId: string) {
 
 .mod-path {
   overflow-wrap: anywhere;
+}
+
+.mod-row__status {
+  display: flex;
+  justify-content: flex-start;
+}
+
+.row-actions {
+  flex-wrap: nowrap;
+  justify-content: flex-end;
+  gap: 0.125rem;
 }
 
 .empty-state {
@@ -713,19 +735,38 @@ function toggleSelection(modId: string) {
   font-family: ui-monospace, monospace;
 }
 
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 窄宽度下收起状态列并让操作换到第二行，避免四个按钮把名称挤成竖排。 */
+@container (max-width: 60rem) {
+  .local-mods {
+    --mod-cols: auto 1.5rem minmax(0, 1fr) 21rem;
+  }
+
+  .list-header__status,
+  .mod-row__status {
+    display: none;
+  }
+}
+
 @container (max-width: 44rem) {
   .batch-actions {
     margin-inline-start: 0;
   }
 
-  .mod-row {
-    grid-auto-flow: row;
-    grid-template-columns: auto auto minmax(0, 1fr);
+  .local-mods {
+    --mod-cols: auto 1.5rem minmax(0, 1fr);
+  }
+
+  .list-header__actions {
+    display: none;
   }
 
   .row-actions {
     grid-column: 1 / -1;
-    justify-content: flex-end;
+    justify-content: flex-start;
   }
 }
 </style>

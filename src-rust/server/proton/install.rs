@@ -9,8 +9,8 @@ use super::{
     stage::{self, Stage},
 };
 use crate::server::{
-    download::{DownloadManager, DownloadSpec, TaskId, object_identity, transfer_binding},
-    filesystem::{descriptor, open_existing},
+    download::{DownloadManager, DownloadSpec, TaskId, transfer_binding},
+    filesystem::{descriptor, open_existing, storage_volume},
 };
 use rustix::fs::{AtFlags, Mode, OFlags, openat, unlinkat};
 use std::{
@@ -55,7 +55,7 @@ impl Private {
         // 清除正文之后才释放凭据，掉电重放仍能识别已经验证的那个 inode。
         let proof = stage::prior(self)?;
         if let Some(id) = archive.or_else(|| proof.as_ref().map(|p| p.archive)) {
-            remove_archive(&self.directory, &id)?;
+            remove_archive(&self.directory, id)?;
         }
         if let Some(proof) = proof {
             proof.finish(self)?;
@@ -82,8 +82,8 @@ impl Work<'_> {
             return Err(io::Error::other("归档缺少完成传输的发布凭据"));
         };
         if self.target.as_os_str() != target.as_os_str()
-            || object_identity(&self.private.directory)? != parent
-            || object_identity(file)? != id
+            || !storage_volume::matches_packed(&self.private.directory, parent)?
+            || !storage_volume::matches_packed(file, id)?
         {
             return Err(io::Error::other("已完成的任务归档或父目录被替换"));
         }
@@ -130,13 +130,13 @@ fn pinned_archive(directory: &File) -> io::Result<File> {
     Ok(File::from(openat(directory, "archive", flags, Mode::empty())?))
 }
 
-fn remove_archive(directory: &File, saved: &[u8; 16]) -> io::Result<()> {
+fn remove_archive(directory: &File, saved: [u8; 16]) -> io::Result<()> {
     // 改名后归档可能被手工归还或覆盖。只清除本次校验或原传输能够证明的那个 inode。
     let file = match pinned_archive(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
-    if object_identity(&file)? != *saved {
+    if !storage_volume::matches_packed(&file, saved)? {
         return Err(io::Error::other("归档已被其他条目替换"));
     }
     Ok(unlinkat(directory, "archive", AtFlags::empty())?)

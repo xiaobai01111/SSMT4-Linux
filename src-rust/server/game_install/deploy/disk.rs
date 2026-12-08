@@ -2,7 +2,11 @@
 //! 字符串路径只用于展示与空间查询。
 
 use super::conflict;
-use crate::server::{download::object_identity, filesystem::descriptor, task_cache};
+use crate::server::{
+    download::object_identity,
+    filesystem::{descriptor, storage_volume},
+    task_cache,
+};
 use rustix::fs::{Mode, OFlags, RenameFlags, ResolveFlags, openat2, renameat_with};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -19,7 +23,15 @@ pub(super) const STAGE: &str = ".game-stage-";
 
 pub(super) fn checked(at: Name<'_>, expected: Id) -> io::Result<File> {
     let dir = task_cache::local_child(at.0, at.1.as_ref())?;
-    if object_identity(&dir)? != expected {
+    if !storage_volume::matches_packed(&dir, expected)? {
+        return Err(conflict(at.1));
+    }
+    Ok(dir)
+}
+
+pub(super) fn checked_live(at: Name<'_>, held: &File) -> io::Result<File> {
+    let dir = task_cache::local_child(at.0, at.1.as_ref())?;
+    if object_identity(&dir)? != object_identity(held)? {
         return Err(conflict(at.1));
     }
     Ok(dir)
@@ -50,7 +62,7 @@ pub(in crate::server::game_install) fn relocate(src: Name<'_>, dst: Name<'_>, ex
         renameat_with(src.0, src.1, dst.0, dst.1, RenameFlags::NOREPLACE)
             .map_err(|e| io::Error::new(io::Error::from(e).kind(), format!("独占发布 {}：{e}", dst.1)))?;
         // held 活到二次验证之后，即使名称被换绑也不会因 inode 回收而错误匹配。
-        checked(dst, object_identity(&held)?)?
+        checked_live(dst, &held)?
     } else {
         checked(dst, expected)?
     };

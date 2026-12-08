@@ -44,6 +44,8 @@ async function storage(page, change, storageSession) {
   try {
     if (scheme === 'http') {
       // 开发 origin 可能注册了 Service Worker，维护轮次不得运行它的脚本。
+      // 先用不联网的空白页创建渲染进程，否则首个 Network 命令可能一直等到宿主超时。
+      await window.loadURL('about:blank')
       const protocol = window.webContents.debugger
       protocol.attach('1.3')
       await protocol.sendCommand('Network.enable')

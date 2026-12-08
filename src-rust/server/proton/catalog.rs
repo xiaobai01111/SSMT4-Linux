@@ -30,12 +30,18 @@ pub(super) fn family_id(kind: Kind, id: &str) -> Option<String> {
 }
 
 pub(super) fn is_source(kind: Kind, family: &str) -> bool {
-    // 这里只按活动清单识别旧源码；清单离线不应阻塞或取消已安装登记。
+    // 已安装登记仍可靠磁盘判型，兼容分类文件缺失不影响卸载。
+    matches!(source_policy(kind, family), Ok(Some(false)))
+}
+
+pub(super) fn source_policy(kind: Kind, family: &str) -> io::Result<Option<bool>> {
+    // 冻结任务可以离线恢复；但已登记来源的分类错误不能当作二进制授权。
     let path = format!("{}/sources.toml", kind.config());
     let config = crate::server::resource_updater::Store::for_user()
         .and_then(|store| store.contents(&path))
         .and_then(|data| sources::Config::load(&data));
-    matches!(config.and_then(|config| config.installable(family)), Ok(false))
+    let Ok(config) = config else { return Ok(None) };
+    config.listed_policy(family)
 }
 
 impl Family {

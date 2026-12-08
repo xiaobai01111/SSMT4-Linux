@@ -38,9 +38,9 @@ impl Deployment<'_> {
 
     // 已同步的下载正文与相邻安装介质共用此屏障；
     // 遍历生成封印之后仍须匹配传输证明。
-    fn verified_seal(&self, root: &File, input: Inputs<'_>) -> io::Result<seal::Seal> {
+    fn verified_seal(&self, (root, expected): (&File, disk::Id), input: Inputs<'_>) -> io::Result<seal::Seal> {
         self.with_proof(input, root, |proof| {
-            let seal = seal::tree(root, false)?;
+            let seal = seal::tree((root, Some(expected)), false)?;
             proof.check_tree(root, self.report)?;
             Ok(seal)
         })
@@ -48,7 +48,7 @@ impl Deployment<'_> {
 
     fn direct(&self, candidate: &File, j: &Journal, input: Inputs<'_>) -> io::Result<seal::Seal> {
         let dir = disk::relocate((&self.task, MEDIA), (candidate, &self.plan.folder), j.game)?;
-        self.verified_seal(&dir, input)
+        self.verified_seal((&dir, j.game), input)
     }
 
     fn volumes(&self, verified: &Verified, parts: &[String]) -> io::Result<Vec<archive::Volume>> {
@@ -97,7 +97,8 @@ impl Deployment<'_> {
             // 读取期间若有同一 inode 被原地修改，先前的传输凭据也不能沿用。
             verified.check_tree(&media, self.report)?;
             let mut meter = Meter::start(self.report, Stage::Syncing, (None, Some(bytes)));
-            let seal = seal::inspect(dest, true, |_, _, meta| {
+            let expected = if self.interactive() { j.media_identity() } else { j.game };
+            let seal = seal::inspect((dest, Some(expected)), true, |_, _, meta| {
                 meter.add(1, meta.len());
                 Ok(())
             })?;
@@ -159,7 +160,7 @@ impl Deployment<'_> {
             Install::Files {} => self.direct(&candidate, j, input)?,
             Install::Archive { .. } | Install::Blocks { .. } => self.unpack(&candidate, j, input)?,
             Install::PatcherPak { packs, unpacked_bytes } => self.unpack_patcher((&candidate, j), (packs, *unpacked_bytes), input)?,
-            Install::Installer { .. } => self.verified_seal(&j.media_root(self)?, input)?,
+            Install::Installer { .. } => self.verified_seal((&j.media_root(self)?, j.media_identity()), input)?,
             Install::Sophon { .. } => return Err(conflict("Sophon 索引尚未冻结")),
         };
         j.seal = Some(tree);
@@ -192,10 +193,10 @@ impl Deployment<'_> {
         let root = self.final_dir(j)?;
         self.empty_pair(&root, j)?;
         let media = j.media_root(self)?;
-        j.seal_matches(&media)?;
+        j.seal_matches((&media, j.media_identity()))?;
         // 先持久化 PE、来源及目录证据再允许服务进入等待用户确认；
         // 此处绝不运行 EXE。
-        let evidence = installer::prepare((self.id, self.sha), self.plan, (&media, &root));
+        let evidence = installer::prepare_at(&self.task, (self.sha, self.plan), ((&media, &root), j.wizard_roots()));
         evidence.map_err(|e| io::Error::new(e.kind(), format!("验证交互安装介质：{e}")))
     }
 

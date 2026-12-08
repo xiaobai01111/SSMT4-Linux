@@ -61,9 +61,24 @@ fn stored(db: &Connection, id: &str) -> io::Result<Option<Value>> {
         .transpose()
 }
 
+// 执行读取已保存的原值，不把迁移的准备或确认回执列入启动依赖。
+pub(super) fn load_for_launch(db: &Connection, id: &str) -> io::Result<Option<Value>> {
+    if let Some(current) = stored(db, id)? {
+        return Ok(Some(current));
+    }
+    read_legacy(id)
+}
+
+fn read_legacy(id: &str) -> io::Result<Option<Value>> {
+    Config::for_user()?.read_legacy_profile(id)?.map(|text| parse_record(text.as_bytes()).map(|(profile, _)| profile)).transpose()
+}
+
 pub(super) fn load(db: &Connection, id: &str) -> io::Result<Option<Value>> {
     if let Some(current) = stored(db, id)? {
         return Ok(Some(current));
+    }
+    if crate::server::metadata::initialized().is_err() {
+        return read_legacy(id);
     }
     // 新安装不生成 .conf；首次读取旧配置时，不覆盖已经由另一窗口保存的新值。
     Config::for_user()?.migrate_profile(id, |old| {
@@ -105,9 +120,8 @@ impl ProfileWrite<'_> {
             cleanup.prune()?;
         }
         // 来源提交之后才确认恢复点；失败不能重新跑带部署副作用的保存。
-        let committed = tx.commit();
-        committed.map_err(io::Error::other)?;
-        receipt.finish()
+        let committed = tx.commit().map_err(io::Error::other).and_then(|()| receipt.finish());
+        crate::server::migoto::Cleanup::after_prune(cleanup.as_ref(), committed)
     }
 
     fn persist(&self, db: &Connection, disable_bridge: bool) -> io::Result<()> {

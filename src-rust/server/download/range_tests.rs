@@ -46,3 +46,20 @@ fn bad_content_range_leaves_no_visible_output() -> Result<(), Box<dyn std::error
     assert!(!path.exists());
     Ok(())
 }
+
+#[test]
+fn fixed_source_rejects_unbounded_or_unauthenticated_members() {
+    let mut spec = DownloadSpec::new("https://example.test/pack", "/tmp/member");
+    spec.expected_length = Some(2);
+    spec.md5 = Some([0; 16]);
+    spec.source_range = Some(SourceRange { start: 8, total: 10 });
+    assert_eq!(spec.clone().validated().unwrap().connections, Some(1));
+    for (length, start, total) in [(None, 8, 10), (Some(0), 8, 10), (Some(2), 9, 10), (Some(2), u64::MAX, 10), (Some(2), 8, 1 << 63)] {
+        let mut bad = spec.clone();
+        bad.expected_length = length;
+        bad.source_range = Some(SourceRange { start, total });
+        assert!(bad.validated().is_err(), "{length:?} at {start}/{total}");
+    }
+    spec.md5 = None;
+    assert!(spec.validated().is_err());
+}

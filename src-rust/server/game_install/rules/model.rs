@@ -122,7 +122,27 @@ pub(super) enum Action {
     },
 }
 
+// 回执只保留用于展示的动作与路径，不保存下载地址或配置内容。
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub(super) enum FileAction {
+    Disable { path: String },
+    Install { path: String },
+    SetField { path: String },
+    ReplaceText { path: String },
+}
+
 impl Action {
+    pub(super) fn into_file_action(self) -> Option<FileAction> {
+        Some(match self {
+            Self::Disable { path } => FileAction::Disable { path },
+            Self::Install { path, .. } => FileAction::Install { path },
+            Self::SetField { path, .. } => FileAction::SetField { path },
+            Self::ReplaceText { path, .. } => FileAction::ReplaceText { path },
+            _ => return None,
+        })
+    }
+
     // 对被其他渠道筛掉的规则也检查路径和下载凭据。
     fn validate(&mut self) -> io::Result<()> {
         let path = match self {

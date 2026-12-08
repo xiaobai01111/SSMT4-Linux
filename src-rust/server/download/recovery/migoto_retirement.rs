@@ -3,10 +3,10 @@
 use super::{
     DownloadSpec, Generation, MemberPlan, Phase, Record, Slot, Stage, Stamp, TaskId, TransferJournal, cache,
     game_members::{Kind, check_request},
-    identity, index, invalid, ledger, reconcile, request, retry,
+    index, invalid, ledger, reconcile, request, retry,
 };
 use crate::server::{
-    filesystem::{descriptor, remove_held_dir},
+    filesystem::{descriptor, remove_held_dir, storage_volume},
     game_install::retire::candidate,
 };
 use rustix::fs::{AtFlags, unlinkat};
@@ -124,7 +124,7 @@ impl TransferJournal {
     fn retire_payload(&self, (frozen, member): (&dyn MemberPlan, usize), record: &Record, spec: &DownloadSpec) -> io::Result<()> {
         // 从冻结计划逐级定位目标，并核对登记时保存的父目录对象。
         let parent = frozen.destination(member, false)?;
-        if identity(&parent)? != record.location.0 {
+        if !storage_volume::matches(&parent, record.location.0)? {
             return Err(invalid("附件的原始目标目录已被替换"));
         }
         let target = reconcile::anchor(record)?;

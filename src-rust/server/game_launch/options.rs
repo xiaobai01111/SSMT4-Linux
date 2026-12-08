@@ -1,5 +1,6 @@
 //! 原生端校验启动字段能否交给操作系统；参数解析交由共用的 Electron 启动链路。
 
+pub(super) use crate::server::migoto::MigotoMode;
 use serde::Deserialize;
 use serde_json::Value;
 use std::{
@@ -18,6 +19,7 @@ pub(super) struct Launch {
     pub pre_script: PathBuf,
     pub post_script: PathBuf,
     pub migoto_enabled: bool,
+    pub migoto_mode: MigotoMode,
     env: Vec<Variable>,
 }
 
@@ -89,6 +91,27 @@ impl Variable {
         }
         if self.value.contains('\0') {
             return Err(io::Error::other("环境变量值不能包含 NUL 字符。"));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MigotoMode, Options};
+    use serde_json::json;
+
+    #[test]
+    fn migoto_mode_defaults_only_when_omitted() -> std::io::Result<()> {
+        let old = Options::new(&json!({"launch":{"migotoEnabled":true}}))?;
+        assert!(old.launch.migoto_mode == MigotoMode::Dx11);
+        for (value, mode) in [("dx12", MigotoMode::Dx12), ("zzmidx12", MigotoMode::Zzmidx12), ("wwmi-dx12", MigotoMode::WwmiDx12)] {
+            let selected = Options::new(&json!({"launch":{"migotoMode":value}}))?;
+            assert!(selected.launch.migoto_mode == mode);
+        }
+        // 拼写错误不能把明确选择改为默认的 DX11。
+        for mode in [json!("DX12"), json!("ZZMIDX12"), json!("wwmi-dx12-rt"), json!("efmi-vulkan"), json!("auto"), json!(null), json!(12)] {
+            assert!(Options::new(&json!({"launch":{"migotoMode":mode}})).is_err());
         }
         Ok(())
     }

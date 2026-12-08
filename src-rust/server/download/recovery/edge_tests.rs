@@ -50,6 +50,40 @@ fn changed_stage_directory_after_rename_is_a_local_conflict() -> io::Result<()> 
 }
 
 #[test]
+fn an_unproven_device_cannot_claim_a_renamed_file_with_the_original_inode() -> io::Result<()> {
+    let fixture = renamed_fixture()?;
+    // 文件内容与 inode 都未变化，只改夹具中的设备号；未经证明不能接管发布。
+    let dir = fixture.database.dir(fixture.key.task)?;
+    let mut record = checked_record(&dir, fixture.key)?;
+    record.stage.as_mut().unwrap().data.0 = u64::MAX;
+    cache::write_json(&dir, "transfer.json", &record)?;
+    let restored = reopen_store(fixture.root.path());
+    assert_eq!(restored.recover()?[0].phase, Phase::RecoveryConflict);
+    assert_file_bytes(fixture.target.path(), PAYLOAD)?;
+    assert!(fixture.staged().parent().unwrap().is_dir());
+    Ok(())
+}
+
+#[test]
+fn a_recovered_live_location_holds_and_releases_a_renamed_parent() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let dir = fixture.database.dir(fixture.key.task)?;
+    let mut record = checked_record(&dir, fixture.key)?;
+    let current = fixture.target.location()?;
+    record.location.0.0 = u64::MAX;
+    let mut index = Index::default();
+    index.hold(&record, current)?;
+    // 原路径已消失，新的路径仍指向同一父目录与叶名。
+    let moved = fixture.root.path().join("renamed");
+    move_fixture(fixture.target.path().parent().unwrap(), &moved)?;
+    let other = Target::anchor(&moved.join("payload"))?;
+    assert_eq!(index.owner(&other)?, Some(fixture.key.task));
+    index.release(&record);
+    assert_eq!(index.owner(&other)?, None);
+    Ok(())
+}
+
+#[test]
 fn replacing_the_destination_folder_never_redirects_publication() -> io::Result<()> {
     let fixture = Fixture::new()?;
     fixture.recorded_publication()?;
@@ -88,17 +122,18 @@ fn broken_request_and_manifest_do_not_block_a_healthy_task() -> io::Result<()> {
     let broken_manifest = add_pending(&fixture, "broken-manifest")?;
     let healthy = add_pending(&fixture, "healthy")?;
     let directory = fixture.database.dir(fixture.key.task)?;
-    let mut invalid = DownloadSpec::new("ftp://example.test/invalid", fixture.target.path());
-    request::save(&directory, fixture.key.task, &invalid)?;
-    // 地址恢复正常，但清单缺少覆盖正文的摘要，也应只挂起该任务。
-    invalid.sources = vec!["https://example.test/pending".into()];
-    invalid.chunks = Some(super::super::ChunkManifest { length: 4, chunk_size: 4, hashes: Vec::new() });
-    request::save(&fixture.database.dir(broken_manifest)?, broken_manifest, &invalid)?;
-    let rows = fixture.database.recover()?;
-    assert_eq!(rows[0].phase, Phase::RecoveryConflict);
-    assert_eq!(rows[1].phase, Phase::RecoveryConflict);
-    assert_eq!(rows[2].key.task, healthy);
-    assert_eq!(rows[2].phase, Phase::Queued);
+    let invalid_source = DownloadSpec::new("ftp://example.test/invalid", fixture.target.path());
+    request::save(&directory, fixture.key.task, &invalid_source)?;
+    // 另一条请求使用正常地址，但清单缺少覆盖正文的摘要。
+    let invalid_manifest = DownloadSpec {
+        chunks: Some(super::super::ChunkManifest { length: 4, chunk_size: 4, hashes: Vec::new() }),
+        ..DownloadSpec::new("https://example.test/pending", fixture.target.path().with_file_name("broken-manifest"))
+    };
+    request::save(&fixture.database.dir(broken_manifest)?, broken_manifest, &invalid_manifest)?;
+    let [bad_source, bad_manifest, survivor] = fixture.database.recover()?.try_into().ok().expect("三条受检任务");
+    assert_eq!((bad_source.key.task, bad_source.phase), (fixture.key.task, Phase::RecoveryConflict));
+    assert_eq!((bad_manifest.key.task, bad_manifest.phase), (broken_manifest, Phase::RecoveryConflict));
+    assert_eq!((survivor.key.task, survivor.phase), (healthy, Phase::Queued));
     Ok(())
 }
 
