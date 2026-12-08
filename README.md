@@ -67,6 +67,12 @@ SSMT4-Linux 是面向 Linux 的游戏启动器，可下载和校验游戏、导�
 
 </details>
 
+## 交流群
+
+用微信扫码加入 SSMT4-Linux 交流群。二维码在 12 月 15 日前有效。
+
+![SSMT4-Linux 微信交流群二维码](access/交流群.png)
+
 ## 安装
 
 从 [GitHub Releases](https://github.com/xiaobai01111/SSMT4-Linux/releases) 下载 `SSMT4-Linux-v<版本>-linux-x86_64.tar.gz`，解压后进入解压出的目录运行：
