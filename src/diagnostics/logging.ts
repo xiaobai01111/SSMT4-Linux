@@ -1,5 +1,4 @@
 import { boundLogFields, localLogLine } from '../shared/log-fields.ts'
-import { knownDiagnostic } from '../shared/diagnostics/events.ts'
 
 type DiagnosticLevel = 'WARNING' | 'ERROR'
 type LogLevel = 'INFO' | DiagnosticLevel
@@ -68,9 +67,6 @@ export const rendererErrors = {
   },
 } as const
 
-// 宿主不可用时只报告交付失败，不把可能已经写入的原文再打印一遍。
-const browserMessage = '前端诊断未能交给桌面宿主'
-
 const optionalContext = ['operationId','gameId','phase','target','channel','requestId','traceId','spanId','parentSpanId','fields','tags'] as const
 
 // 只有宿主能填写会话、来源和时间。显式选取跨进程字段，屏蔽调用方对象的额外属性。
@@ -80,11 +76,16 @@ function eventFor(level: LogLevel, entry: LogEntry): LogEvent {
   return boundLogFields({ ...context, level, module, event, message, code, cause, stack, file, line, taskId, durationMs })
 }
 
-function fallbackLine(event: LogEntry, level: DiagnosticLevel, operationId?: string) {
-  const known = knownDiagnostic(event.module, event.event) ??
-    Object.values(rendererErrors).find(item => item.module === event.module && item.event === event.event)
-  const suffix = operationId ? ` [诊断 ${operationId}]` : ''
-  return localLogLine(level, 'frontend', (known?.message ?? browserMessage) + suffix)
+function fallbackLine({ message, cause, stack }: LogEntry, level: DiagnosticLevel, operationId?: string) {
+  const text = message + (cause ? `：${cause}` : '') + (operationId ? ` [诊断 ${operationId}]` : '') + (stack ? ` | ${stack}` : '')
+  return localLogLine(level, 'frontend', text.replace(/[\p{Cc}\p{Cf}\u2028\u2029]/gu, char => {
+    switch (char) {
+      case '\r': return '\\r'
+      case '\n': return '\\n'
+      case '\t': return '\\t'
+      default: return `\\u{${char.codePointAt(0)!.toString(16)}}`
+    }
+  }))
 }
 
 async function deliver(event: LogEvent, bridge: LogBridge | undefined, onFailure: (event: LogEvent) => void) {

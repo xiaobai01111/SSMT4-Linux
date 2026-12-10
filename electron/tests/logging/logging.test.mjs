@@ -21,22 +21,21 @@ test('桌面前端显式提交 INFO、WARNING、ERROR，调用者不能替换来
   assert.deepEqual(sent, Object.values(levels).map(level => ({ ...entry, level })))
 })
 
-test('浏览器和 IPC 故障都回退为单行文本，且不回显用户数据', async () => {
+test('浏览器和 IPC 故障都保留原诊断，并将正文编码为单行', async () => {
   const lines = []
-  const secret = 'OpaqueCredentialValidAsIdentifier'
   const log = createLogger(undefined, line => lines.push(line))
-  // 交付失败提示不重放事件，也不把自定义事件名当作内置说明。
-  await log.warning({ module: secret, event: secret, code: secret, message: `内部\n${secret}` })
+  await log.warning({ ...entry, message: '启动环境不符\n无法执行', cause: 'token=fixture-value', stack: 'at launch\t\u001b' })
   await log.info(entry)
   const bridge = { async write() { throw new Error('TransportSecret') } }
   const operationId = 'aa2c81ec-c245-49cb-bd11-132a976c9704'
   const desktop = createLogger(bridge, line => lines.push(line), operationId)
-  await desktop.error({ ...rendererErrors.vue, message: 'PrivateMessage', code: 'PrivateCode' })
+  await desktop.error({ ...rendererErrors.vue, message: '组件加载失败', cause: '脚本缺失' })
   await desktop.info(entry)
-  assert.equal(lines.length, 2)
-  assert.match(lines[0], /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3} WARNING \[frontend\] 前端诊断未能交给桌面宿主$/)
-  assert.match(lines[1], / ERROR \[frontend\] Vue 组件执行失败 \[诊断 aa2c81ec-c245-49cb-bd11-132a976c9704\]$/)
-  assert.doesNotMatch(lines.join('\n'), /OpaqueCredential|TransportSecret|PrivateMessage|PrivateCode/)
+  // IPC 传输异常不是待写入的诊断；后备出口只显示事件原文。
+  assert.deepEqual(lines.map(line => line.slice(24)), [
+    String.raw`WARNING [frontend] 启动环境不符\n无法执行：token=fixture-value | at launch\t\u{1b}`,
+    `ERROR [frontend] 组件加载失败：脚本缺失 [诊断 ${operationId}]`,
+  ])
 })
 
 test('前端诊断保留原堆栈和有界的原因链', () => {

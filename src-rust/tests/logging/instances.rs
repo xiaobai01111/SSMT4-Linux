@@ -94,8 +94,7 @@ fn rust_unwind_uses_the_existing_global_file() -> TestResult {
     assert!(!result.status.success());
     let logs = fs::read_to_string(session_path(home.path())?)?;
     assert!(logs.contains("刚完成读取配置"));
-    assert!(logs.contains("ERROR [core.panic] Rust 线程发生 panic：[REDACTED]"));
-    assert!(!logs.contains("fixture-panic"));
+    assert!(logs.contains("ERROR [core.panic] Rust 线程发生 panic：password=fixture-panic"));
     assert!(!logs.contains("panicked at"));
     Ok(())
 }
@@ -106,6 +105,6 @@ fn panic_child() -> TestResult {
     let logger = Logger::for_user(Policy::default()).share();
     logger.rust(Event::new(Level::Info, ("launcher", "before_panic"), "刚完成读取配置"))?;
     logger.flush(std::time::Duration::from_secs(2))?;
-    // 正常展开让全局 Logger 排空，不另写报告或输出原始 panic 内容。
+    // 正常展开让全局 Logger 排空，panic 原因只进入统一会话。
     panic!("password=fixture-panic");
 }

@@ -2,7 +2,7 @@
 //! 桌面通过 stderr 取回对应诊断并交给会话写者。
 use ssmt4_linux::{
     UiIssue,
-    logging::{Event, Level, public_text, valid_operation},
+    logging::{Event, Level, strip_controls, valid_operation},
 };
 use std::{
     env,
@@ -75,14 +75,10 @@ pub(super) fn finish(result: io::Result<()>) -> ExitCode {
         }
         context(&error, id).record();
     } else {
-        // 直接运行的助手没有会话写者；仍报告已知安全的业务原因和错误类别。
-        let message = error.to_string();
-        let public = public_text(&message);
-        if public == message {
-            eprintln!("{public}");
-        } else {
-            eprintln!("原生助手操作失败 [NATIVE_HELPER, {:?}]：{public}", error.kind());
-        }
+        // 直接运行的助手没有会话写者，原始错误原因由 stderr 交付。
+        let mut message = error.to_string();
+        strip_controls(&mut message);
+        eprintln!("{message}");
     }
     ExitCode::FAILURE
 }

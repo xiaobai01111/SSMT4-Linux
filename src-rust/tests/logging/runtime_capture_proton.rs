@@ -15,14 +15,15 @@ assert os.environ['DXVK_LOG_LEVEL'] == 'info'
 assert os.environ['FIXTURE_TOKEN'] == 'test-private-env'
 assert os.environ['FIXTURE_MODE'] == '1'
 assert os.environ['FIXTURE_EMPTY'] == ''
+assert 'VKD3D_FEATURE_LEVEL' not in os.environ
 header = ['======================', 'Proton: 1794582524 Proton-11.0', 'SteamGameId: 42',
           'Command: ' + repr(args), 'Effective WINEDEBUG: ' + os.environ['WINEDEBUG'],
           'Effective WINEDLLOVERRIDES: ' + os.environ['WINEDLLOVERRIDES'], '======================']
 Path(os.environ['PROTON_LOG_DIR'], 'steam-42.log').write_text('\n'.join(header) + '\n')
 print('info:  DXVK: v3.1.1')
 print('170999.312:0a38:0a3c:info:vkd3d-proton:vkd3d_instance_init: vkd3d-proton - applicationVersion: 2.14.1.')
-print('Proton: Error: fixture diagnostic', file=sys.stderr)
-# 路径和组件的诊断是结构化证据；其它模拟回显应只保留来源和类别。
+print('Proton: Error: RuntimeError: fixture diagnostic', file=sys.stderr)
+# 组件自报与普通正文都必须保留。
 print('info:  DXVK: Loading /fixture/Shader Cache/dxvk.cache')
 print('[Vulkan Loader] INFO: Opening /fixture/Driver 1/gpu_icd.json')
 print(r'0a3c:warn:module:load Loaded C:\Windows\System32\dxgi.dll')
@@ -34,7 +35,7 @@ print('fixture-bare-runtime-value')
 "#;
 
 // 安装选择和组件回显是两份证据，故意让版本文件的名字不同于运行时自报。
-// 入参中空值、重复空格和敏感值仍要原样到达游戏，只有记录端可以归一化。
+// 显式空值、带空格的参数以及凭据形状的值都应原样到达游戏。
 fn profile(home: &Path, exe: &Path) -> Value {
     json!({"launch":{"executable":exe,"prefix":home,"args":"--token test-private-argv -windowed --title 'Shader Cache'",
         "env":[{"key":"DXVK_LOG_LEVEL","value":"info"},{"key":"FIXTURE_TOKEN","value":"test-private-env"},
@@ -77,52 +78,59 @@ fn proton_and_graphics_report_into_the_global_text_log() -> TestResult {
     let (_, db) = storage(home)?;
     create_game(home, &db)?;
     // PATH 中的 UMU 夹具自行验证 argv 与环境；非零退出不能被日志掩盖。
-    let result = app_with_umu(home)?.args(["ui-game-profile", "launch", GAME]).output()?;
+    let result = app_with_umu(home)?
+        .env_remove("VKD3D_FEATURE_LEVEL")
+        .env("FIXTURE_HOST_ONLY", "not-part-of-the-launch-snapshot")
+        .args(["ui-game-profile", "launch", GAME])
+        .output()?;
     assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
     let saved = find_log(home, "INFO [runtime.proton.launch] Proton: 1794582524 Proton-11.0")?;
     // 终端与落盘使用宿主发布的同一条单行文本。
     assert_eq!(saved.as_bytes(), result.stderr);
     for message in [
         "INFO [graphics.dxvk] info:  DXVK: v3.1.1",
-        "INFO [graphics.vkd3d]",
-        "2.14.1",
-        "ERROR [runtime.proton] [REDACTED]",
+        "INFO [graphics.vkd3d] 170999.312:0a38:0a3c:info:vkd3d-proton:vkd3d_instance_init: vkd3d-proton - applicationVersion: 2.14.1.",
+        "ERROR [runtime.proton] Proton: Error: RuntimeError: fixture diagnostic",
         "INFO [runtime.proton.launch] Proton: 1794582524 Proton-11.0",
-        "INFO [runtime.proton.launch] Proton 启动自报：command match",
-        "INFO [runtime.proton.launch] Proton 启动自报：WINEDEBUG match",
-        "INFO [runtime.proton.launch] Proton 启动自报：WINEDLLOVERRIDES match",
+        "INFO [application.native] SteamGameId: 42",
+        "INFO [runtime.proton.launch] Proton 启动自报：WINEDEBUG match：Effective WINEDEBUG: warn+seh",
+        "INFO [runtime.proton.launch] Proton 启动自报：WINEDLLOVERRIDES match：Effective WINEDLLOVERRIDES: sample=n,b",
         "INFO [graphics.dxvk] info:  DXVK: Loading /fixture/Shader Cache/dxvk.cache",
         "INFO [graphics.vulkan.loader] [Vulkan Loader] INFO: Opening /fixture/Driver 1/gpu_icd.json",
         r"WARNING [runtime.wine.dll] 0a3c:warn:module:load Loaded C:\Windows\System32\dxgi.dll",
         "INFO [graphics.vkd3d] 0a3c:info:vkd3d-proton:vkd3d_instance_init: Loaded /fixture/Vulkan Driver/libvulkan.so",
-        "INFO [runtime.proton] [REDACTED]",
-        "INFO [application.stdout] [REDACTED]",
+        "INFO [runtime.proton] Proton: Environment: HIDDEN_SETTING=fixture-env-dont-publish",
+        "INFO [runtime.proton] Proton: Cookie: game_session=fixture-cookie-dont-publish",
+        "INFO [runtime.proton] Proton: Actual token value was test-private-env",
+        "INFO [application.stdout] fixture-bare-runtime-value",
     ] {
         assert!(saved.contains(message), "缺少 {message}：{saved}");
     }
+    let mut commands = saved.lines().filter(|line| line.contains("Command: ["));
+    let command = commands.next().expect("缺少 Proton 命令自报");
+    assert!(commands.next().is_none(), "{saved}");
+    assert!(command.contains("INFO [runtime.proton.launch] Proton 启动自报：command match：Command: ["), "{command}");
+    assert!(command.ends_with(", '--token', 'test-private-argv', '-windowed', '--title', 'Shader Cache', '-dx12']"), "{command}");
     // 断言落盘正文，不依赖私有协议中不会展示的字段。
     assert!(
         saved.lines().any(|line| line.contains("INFO [application.launch] argv[")
-            && line.contains(r#"[REDACTED] [REDACTED] "-windowed" "--title" "Shader Cache" "-dx12""#)),
+            && line.contains(r#""--token" "test-private-argv" "-windowed" "--title" "Shader Cache" "-dx12""#)),
         "{saved}"
     );
     // 空值与未设置不同，启动快照必须保留显式赋空的环境变量。
-    for assignment in [r#"FIXTURE_MODE="1""#, r#"FIXTURE_EMPTY="""#, "[REDACTED]=[REDACTED]", r#"WINEDLLOVERRIDES="sample=n,b""#] {
+    for assignment in [
+        r#"FIXTURE_MODE="1""#,
+        r#"FIXTURE_EMPTY="""#,
+        r#"FIXTURE_TOKEN="test-private-env""#,
+        r#"WINEDLLOVERRIDES="sample=n,b""#,
+        "VKD3D_FEATURE_LEVEL=[MISSING]",
+    ] {
         assert!(
             saved.lines().any(|line| line.contains("INFO [application.launch] env[") && line.contains(assignment)),
             "缺少 {assignment}：{saved}"
         );
     }
-    for private in [
-        "test-private-argv",
-        "test-private-env",
-        "fixture-env-dont-publish",
-        "fixture-cookie-dont-publish",
-        "fixture-bare-runtime-value",
-        "fixture diagnostic",
-    ] {
-        assert!(!saved.contains(private), "{saved}");
-    }
+    assert!(!saved.contains("FIXTURE_HOST_ONLY"), "{saved}");
     Ok(())
 }
 

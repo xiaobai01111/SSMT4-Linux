@@ -1,4 +1,4 @@
-// 所有本地控制台说明都取自这里；操作名不能来自网址、配置内容或用户输入。
+// 界面操作使用固定诊断标识，不将用户输入用作事件名。
 const descriptions = {
   profile_read: '读取游戏配置失败', profile_save: '保存游戏配置失败',
   profile_import: '导入游戏配置失败', profile_copy: '复制游戏配置失败',
@@ -31,11 +31,7 @@ const descriptions = {
 export type DiagnosticAction = keyof typeof descriptions
 
 // 同一操作在宿主文件和无桌面桥的开发控制台使用一致的事件和错误码。
+// 错误码由动作名派生，修改或翻译正文不会改变检索键。
 export function diagnosticEvent(event: DiagnosticAction) {
   return { module: 'ui', event, code: 'UI_' + event.toUpperCase(), message: descriptions[event] }
-}
-
-// 外部插件可使用自己的事件；只有这些预定义说明可直接写入无宿主的控制台。
-export function knownDiagnostic(module: string, event: string) {
-  if (module === 'ui' && Object.hasOwn(descriptions, event)) return diagnosticEvent(event as DiagnosticAction)
 }

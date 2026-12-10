@@ -49,6 +49,18 @@ async function reachEnvironment(root: HTMLElement, advance: () => Promise<void>)
   await advance()
 }
 
+function wizardNavigation(root: HTMLElement) {
+  const next = () => root.querySelector<HTMLButtonElement>('.onboarding-actions .btn-primary')!
+  // 等待当前页面完成读取或保存，再用用户可见的底栏推进。
+  const advance = async () => {
+    await nextTick()
+    await vi.waitFor(() => expect(next()?.disabled).toBe(false))
+    next().click()
+    await nextTick()
+  }
+  return { next, advance }
+}
+
 test('完成前保留真实检测和延期结果，保存失败不放行；收到提交回执才加载菜单', async () => {
   const fixture = makeDesktop()
   const { desktop, dependencies, startupReport } = fixture
@@ -60,14 +72,7 @@ test('完成前保留真实检测和延期结果，保存失败不放行；收�
       ssmt4Diagnostics: { storagePolicy: async () => logPolicy, setStoragePolicy },
     },
   })
-  const next = () => root.querySelector<HTMLButtonElement>('.onboarding-actions .btn-primary')!
-  // 读取目录和保存偏好都是异步的，等实际底栏允许前进。
-  const advance = async () => {
-    await nextTick()
-    await vi.waitFor(() => expect(next()?.disabled).toBe(false))
-    next().click()
-    await nextTick()
-  }
+  const { next, advance } = wizardNavigation(root)
   const button = (label: string) => Array.from(root.querySelectorAll('button')).find(node => node.textContent?.trim() === label)!
   await reachEnvironment(root, advance)
   await vi.waitFor(() => expect(next().disabled).toBe(true))
@@ -92,6 +97,25 @@ test('完成前保留真实检测和延期结果，保存失败不放行；收�
   root.querySelector<HTMLInputElement>('#setup-update')!.click()
   await advance()
 
+  // Alpha 风险必须单独接受，不能随上一步的偏好确认一起跳过。
+  expect(root.querySelector('.compact-step')?.textContent).toContain('第 8 / 9 步')
+  expect(next().textContent?.trim()).toBe(t('onboarding.alpha.accept'))
+  button(t('onboarding.alpha.document.read')).click()
+  const notice = await vi.waitFor(() => {
+    const dialog = document.querySelector('.onboarding-document')
+    expect(dialog?.querySelector('.el-dialog__title')?.textContent).toBe(t('onboarding.alpha.document.title'))
+    return dialog!
+  })
+  expect(notice.textContent).toContain('存档、前缀与备份')
+  expect(notice.textContent).toContain('游戏账号、反作弊与在线服务')
+  // 关闭文档只返回风险确认页，不应被当作同意或拒绝。
+  notice.querySelector<HTMLButtonElement>('.el-dialog__headerbtn')!.click()
+  await vi.waitFor(() => expect(document.querySelector('.onboarding-document')).toBeNull())
+  expect(root.querySelector('#alpha-heading')).not.toBeNull()
+  expect(desktop.completeOnboarding).not.toHaveBeenCalled()
+  await advance()
+  expect(root.querySelector('.compact-step')?.textContent).toContain('第 9 / 9 步')
+
   // 初始化报告包含延期与迁移，而不是统一标为“已就绪”。
   await vi.waitFor(() => expect(root.querySelector('#setup-report')).not.toBeNull())
   expect(root.querySelector('.report')?.textContent).toContain(resource)
@@ -101,6 +125,7 @@ test('完成前保留真实检测和延期结果，保存失败不放行；收�
   expect(desktop.proton.remote).not.toHaveBeenCalled()
   expect(desktop.versionCheck).not.toHaveBeenCalled()
 
+  // 第一次完成请求收到了 started 回执，证明不能仅凭请求成功解锁。
   await advance()
   await vi.waitFor(() => expect(root.textContent).toContain('未能确认初始化已保存'))
   await advance()
@@ -116,6 +141,31 @@ test('完成前保留真实检测和延期结果，保存失败不放行；收�
   expect(root.querySelector('.onboarding-dialog')).toBeNull()
   expect(desktop.versionCheck.mock.calls).toEqual([['check']])
   expect(desktop.completeOnboarding).toHaveBeenCalledTimes(2)
+})
+
+test('拒绝 Alpha 风险请求退出，不保存初始化或解锁业务页面', async () => {
+  const declineOnboarding = vi.fn()
+  const completeOnboarding = vi.fn(async () => ({ status: 'completed', version }))
+  const { root, router } = await mountSurface(App, {
+    globals: { ssmt4Desktop: {
+      onboarding: async () => ({ status: 'started', version }), declineOnboarding, completeOnboarding,
+    } },
+  })
+  const { advance } = wizardNavigation(root)
+  await reachEnvironment(root, advance)
+  await advance()
+  await advance()
+  button(root, 'onboarding.runtime.later').click()
+  await advance()
+  await advance()
+
+  button(root, 'onboarding.alpha.decline').click()
+  // 发出退出信号后主动尝试打开深链，检查等待退出期间也不会放行。
+  await router.push('/library')
+  expect(declineOnboarding).toHaveBeenCalledOnce()
+  expect(completeOnboarding).not.toHaveBeenCalled()
+  expect(router.currentRoute.value.fullPath).toBe('/')
+  expect(root.querySelector('#setup-report')).toBeNull()
 })
 
 test('向导不把已发布但未能读回的日志设置报告为关闭', async () => {

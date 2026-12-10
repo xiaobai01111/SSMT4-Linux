@@ -51,7 +51,6 @@ async function inspect(view, expected, absent = []) {
 
 const logName = /^\d{4}-\d{2}-\d{2}-\[[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}\]\.log$/
 const canonicalLine = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3} (DEBUG|INFO|WARNING|ERROR) \[[^\]]+\] .+$/u
-const privateValues = /gui-test-private-value|gui-private-env-value/
 
 async function diskLog(logs, marker) {
   // 写者可以按需创建目录；只有目录尚未出现才允许下一轮探测。
@@ -112,8 +111,7 @@ async function inspectHistory(view, saved, ...expected) {
     })`)
     return history.name === saved.name && expected.every(line => history.lines.includes(line)) && history.lines
   }, '规范文件名与历史日志')
-  assert.doesNotMatch(lines.join('\n'), privateValues, '受管历史不能显示合成凭据')
-  assert.match(await view.run(`document.querySelector('#live-log-policy').innerText`), /旧日志文件未被修改/)
+  assert.match(await view.run(`document.querySelector('#live-log-policy').innerText`), /不修改原文件/)
   for (const marker of ['gui_before_watch', 'probe_while_closed', 'probe_second_window']) {
     assert.ok(lines.some(value => value.includes(marker)), `同一历史文件应保留 ${marker}`)
   }
@@ -176,12 +174,11 @@ async function exercise(cdp, page, { logs }, terminal) {
   const repeated = await inspect(second.view, 'gui_watch_ready', absent)
   assert.match(repeated, /INFO \[graphics\.vulkan\.loader\] .*gui_watch_ready\.json \*2$/)
   await signalGame('release')
-  const credential = await inspect(second.view, 'ERROR [application.stderr]', absent)
+  const credential = await inspect(second.view, 'ERROR [application.stderr] error: --token=gui-test-private-value', absent)
   const game = await inspect(second.view, 'gui_after_watch', absent)
   assert.match(game, /INFO \[graphics\.vulkan\.loader\] .*gui_after_watch\.json$/)
   assert.match(game, canonicalLine)
-  // 不能靠丢弃整条错误通过隐私断言：真实 stderr 的错误等级仍须可见。
-  assert.doesNotMatch(await second.view.run(`document.querySelector('#live-log-events').textContent`), privateValues)
+  assert.match(credential, /probe_frame \(\/fixture\/gui-private-env-value\.js:1:1\)/)
   // 游戏在设置页退出时也要收到一条公共错误通知；诊断号不依赖首页状态。
   const diagnosis = await gameFailure(page)
   // 游戏命令非零退出时仍须独立显示具体的采集异常，不能在业务错误里吞掉。
@@ -195,20 +192,18 @@ async function exercise(cdp, page, { logs }, terminal) {
   assert.ok(saved.lines.includes(frontend))
   assert.ok(saved.lines.includes(game))
   const args = saved.lines.find(line => line.includes('INFO [application.launch] argv[')
-    && line.includes('"-windowed"'))
-  const environment = saved.lines.find(line => line.includes('INFO [application.launch] env[') && line.includes('PROBE_MODE'))
-  assert.ok(args, '会话文件应保留安全启动参数')
-  assert.ok(environment, '会话文件应保留环境诊断')
-  assert.doesNotMatch(saved.lines.join('\n'), privateValues, '会话文件不能保存合成凭据')
+    && line.includes('"-windowed" "--token=gui-test-private-value"'))
+  const environment = ['PROBE_MODE="1"', 'GUI_SESSION_TOKEN="gui-private-env-value"'].map(value =>
+    saved.lines.find(line => line.includes('INFO [application.launch] env[') && line.includes(value)))
+  assert.ok(args, '会话文件应保留实际启动参数')
+  assert.ok(environment.every(Boolean), '会话文件应保留实际环境值')
   assert.ok(saved.lines.includes(repeated))
   await until(() => {
     const lines = terminal().split('\n')
-    return [frontend, game, repeated, credential, args, environment].every(line => lines.includes(line))
+    return [frontend, game, repeated, credential, args, ...environment].every(line => lines.includes(line))
   }, '终端中的同一批规范日志行')
-  assert.doesNotMatch(terminal(), privateValues, '终端不能显示合成凭据')
 
-  // 历史缺少本次启动上下文，旧命令页可比实时更保守；普通诊断和驱动路径仍可排查。
-  await inspectHistory(second.view, saved, frontend, game, repeated)
+  await inspectHistory(second.view, saved, frontend, game, repeated, credential, args, ...environment)
   // 返回 Dock 后不得再渲染同一次失败，通知消失也不影响按诊断号查日志。
   await page.click('.titlebar__nav a:first-child')
   await until(() => page.run(`Boolean(document.querySelector('.home .launch-bar'))`), '返回游戏首页')
@@ -218,7 +213,8 @@ async function exercise(cdp, page, { logs }, terminal) {
   await page.click(launchButton)
   await gameFailure(page, diagnosis)
   const burst = await until(() => diskLog(logs, 'gui_after_capture_disabled'), '关闭原始捕获后仍交付统一日志')
-  assert.doesNotMatch(burst.lines.join('\n'), privateValues, '关闭原始捕获不能放宽普通日志的保护')
+  assert.ok(burst.lines.some(line => line.endsWith('INFO [application.stdout] gui-private-env-value')),
+    '关闭原始捕获后，统一日志仍显示实际输出')
   const numbers = burst.lines.flatMap(line => line.match(/INFO \[graphics\.vulkan\.loader\] .*\/gui_game_burst_(\d+)\.json$/)?.slice(1).map(Number) ?? [])
   assert.deepEqual(numbers, Array.from({ length: 96 }, (_, i) => i + 1), '实际游戏突发输出逐条落盘，不缺号、不重号且同级有序')
   await verifyRawLogs(logs)
@@ -279,7 +275,7 @@ try {
   await capture(page, process.argv[3])
   if (fixture) {
     await exercise(cdp, page, fixture, () => tail)
-    console.log('通过：实际游戏收到原参数和环境；终端、实时、会话文件和受管历史不含夹具凭据，私有原始输出逐字一致。')
+    console.log('通过：实际游戏收到原参数和环境；终端、实时、会话文件和受管历史显示真实日志，私有原始输出逐字一致。')
   } else {
     console.log('通过：真实日志设置页显示默认值，自定义设置可保存并重读。')
   }

@@ -1,6 +1,6 @@
-//! 分发线程过滤公开字段，只编码一次单行文本供所有输出使用。
+//! 分发线程移除终端控制字符，只编码一次单行文本供所有输出使用。
 
-use super::{Event, Level, Source, profile, public_text::scrub_owned, valid_operation};
+use super::{Event, Level, Source, controls, profile, valid_operation};
 use std::{fmt::Write, io, time::Instant};
 use time::{OffsetDateTime, UtcOffset, format_description::well_known::Rfc3339};
 
@@ -78,10 +78,9 @@ pub(super) fn normalize_received(
     mut event: Event,
     (received_at, queued_at): (OffsetDateTime, Instant),
 ) -> io::Result<LogEvent> {
-    // 只处理可见副本；接收协议和业务回执不使用这些显示字段。
-    scrub_owned(&mut event.message);
+    controls::strip(&mut event.message);
     for value in [&mut event.cause, &mut event.stack].into_iter().flatten() {
-        scrub_owned(value);
+        controls::strip(value);
     }
     event.validate()?;
     let target = canonical_target(source, &event);

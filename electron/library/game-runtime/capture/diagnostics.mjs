@@ -5,7 +5,6 @@ import { lineCapture } from './line-capture.mjs'
 import { nativeSettings } from './native-settings.mjs'
 import { captureRawOutput } from './raw-output.mjs'
 import { redirectedFiles } from './redirected-files.mjs'
-import { hidden } from './public-values.mjs'
 
 const priorityText = /(?:\berr(?:or)?\b|\bfatal\b|VK_ERROR_DEVICE_LOST|wine: Unhandled)/i
 const severe = new Set(['ERROR', 'FATAL'])
@@ -22,9 +21,8 @@ class FrameTransport {
   priority = 0
 
   // 同一个传输实例同时服务于管道和受管文件，避免它们分别耗完一份配额。
-  constructor(output, isPrivate) {
+  constructor(output) {
     this.output = output
-    this.isPrivate = isPrivate
     output.on('error', () => { this.lost = true })
     output.on('drain', () => { this.blocked = false })
   }
@@ -78,14 +76,14 @@ async function captureInputs(plan, settings, output) {
   const native = capture ? await nativeSettings(plan, settings).catch(() => ({ env: plan.env, fields: { nativeSettingsUnavailable: true } }))
     : { env: plan.env, fields: { captureUnavailable: true } }
   const snapshot = launchSnapshot(plan, native.env, native.fields.requested ?? [])
-  const sink = new FrameTransport(output, snapshot.isPrivate)
+  const sink = new FrameTransport(output)
   // 受管文件和快照使用同一个最终环境，不能回退到启动前的旧值。
   const tail = capture ? await redirectedFiles({ ...plan, env: native.env }, sink).catch(() => { sink.gap() }) : undefined
   return { capture, native, sink, tail, snapshot }
 }
 
-function graphicsFields({ files, config }, env, isPrivate) {
-  const fields = { protonDirectoryName: programName(files.proton, isPrivate), stagedProton: env.PROTONPATH !== files.proton }
+function graphicsFields({ files, config }, env) {
+  const fields = { protonDirectoryName: programName(files.proton), stagedProton: env.PROTONPATH !== files.proton }
   const disabled = config.runtime.dxvk.version === 'disabled'
   // 这是启动选择而不是加载证据；部分架构可能仍使用 Proton 自带 DLL。
   for (const kind of ['dxvk', 'vkd3d']) {
@@ -93,7 +91,7 @@ function graphicsFields({ files, config }, env, isPrivate) {
     fields[kind + 'Mode'] = disabled || config.runtime[kind].version === 'disabled'
       || (kind === 'vkd3d' && config.runtime.proton.disableD3d12) ? 'disabled'
       : files.graphics[kind] ? 'selected' : 'bundled'
-    if (selection) fields[kind + 'Selection'] = isPrivate(selection) ? hidden : selection
+    if (selection) fields[kind + 'Selection'] = selection
   }
   return fields
 }
@@ -103,19 +101,16 @@ function prefixKind({ files, config }) {
   return !files.entryInPrefix && config.launch.prefix ? 'custom' : 'managed'
 }
 
-function launchFields(plan, { native, snapshot }, target) {
-  const { isPrivate } = snapshot
-  const kernel = release()
-  const fields = { ...native.fields, runtime: plan.config.runtime.mode, kernelRelease: isPrivate(kernel) ? hidden : kernel, architecture: process.arch,
-    executableName: programName(plan.files.executable, isPrivate),
+function launchFields(plan, { native }, target) {
+  const fields = { ...native.fields, runtime: plan.config.runtime.mode, kernelRelease: release(), architecture: process.arch,
+    executableName: programName(plan.files.executable),
     argumentCount: plan.command.length - 1, customEnvironmentCount: plan.config.launch.env.length,
     prefixKind: prefixKind(plan),
     // 有包装器时 PID 仅指向实际 spawn 的命令，不代表容器内 Win32 游戏进程。
     commandRole: plan.commandRole }
-  if (fields.protonBuild && isPrivate(fields.protonBuild)) delete fields.protonBuild
-  if (plan.proton) Object.assign(fields, graphicsFields(plan, native.env, isPrivate))
+  if (plan.proton) Object.assign(fields, graphicsFields(plan, native.env))
   if (target?.version && (plan.files.entryInPrefix || !plan.config.launch.executable)) {
-    fields.applicationVersion = isPrivate(target.version) ? hidden : target.version
+    fields.applicationVersion = target.version
   }
   return fields
 }

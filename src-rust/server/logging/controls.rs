@@ -9,12 +9,12 @@ enum State {
     String { osc: bool, escaped: bool },
 }
 
-pub(super) fn has_controls(value: &str) -> bool {
+fn has_controls(value: &str) -> bool {
     value.chars().any(|ch| !visible(ch))
 }
 
-// 没有控制字符的常见路径不修改原始分配。
-pub(super) fn strip(value: &mut String) {
+/// 原地移除终端控制序列，保留换行、回车和制表符。
+pub fn strip(value: &mut String) {
     if !has_controls(value) {
         return;
     }

@@ -112,7 +112,7 @@ fn inspect_live_and_history(writer: &mut Control) -> io::Result<String> {
     // 开窗边界也排除已经接收、尚未分发的旧消息。
     writer.submit(&[entry("ERROR", "before_viewer")])?;
     let after: u64 = writer.accepted("liveStart", json!({}))?;
-    // 合成凭据在公开字段隐去，其余内容、关联号和重复计数三端一致。
+    // 原始原因、关联号和重复计数在三端一致。
     let mut visible = entry("WARNING", "after_viewer");
     visible["cause"] = json!("Cookie: fixture-session");
     visible["operationId"] = json!("01234567-89ab-4def-8123-456789abcdef");
@@ -125,8 +125,10 @@ fn inspect_live_and_history(writer: &mut Control) -> io::Result<String> {
         .events
         .try_into()
         .map_err(|events: Vec<String>| io::Error::new(io::ErrorKind::InvalidData, format!("实时窗口应仅有一行：{events:?}")))?;
-    assert!(line.ends_with(r"WARNING [frontend] after_viewer：[REDACTED] [诊断 01234567-89ab-4def-8123-456789abcdef] | a\nb *3"), "{line}");
-    assert!(!line.contains("fixture-session"), "{line}");
+    assert!(
+        line.ends_with(r"WARNING [frontend] after_viewer：Cookie: fixture-session [诊断 01234567-89ab-4def-8123-456789abcdef] | a\nb *3"),
+        "{line}"
+    );
     // 关闭再打开只重置可见队列，不重置同一写者的游标。
     writer.accepted::<()>("liveStop", json!({}))?;
     let reopened_at: u64 = writer.accepted("liveStart", json!({}))?;

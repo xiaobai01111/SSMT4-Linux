@@ -257,6 +257,7 @@ declare global {
       readonly startupIssue: boolean
       onboarding?: () => Promise<OnboardingSnapshot | IpcFailure | null>
       completeOnboarding?: () => Promise<OnboardingSnapshot | IpcFailure | null>
+      declineOnboarding?: () => void
       readonly metadata: MetadataBridge
       readonly resourceMissing: boolean
       readonly rendererSandboxed: boolean

@@ -130,7 +130,7 @@ export function createMainWindow({ session, initial, logger, downloads, restart,
   bindDiagnosticReport(window, page, { root, dialog })
   bindPortableSettings(window, page, { root, dialog })
   // 缺库时没有可完成的开发引导，不能让它挡住应用与异常处理。
-  if (develop && session.databaseReady) bindOnboarding(contents, page, root)
+  if (develop && session.databaseReady) bindOnboarding(contents, page, { root, quit })
   // 此监听在关窗策略之后：隐藏到托盘或取消退出时，不要求页面封存。
   window.on('close', event => {
     if (event.defaultPrevented || diagnostics.quitting()) return

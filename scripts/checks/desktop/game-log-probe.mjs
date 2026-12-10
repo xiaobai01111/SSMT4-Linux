@@ -47,7 +47,7 @@ with socket.socket(socket.AF_UNIX) as s:
 // 程序只在观察到 release 后退出；同步点分别验证开窗边界与最后一页排空。
 // 第二次运行超过单批上限、低于采集器容量，磁盘核对可定位转发缺号。
 const script = `#!/bin/sh
-# 日志可以隐藏值，实际进程仍须原样收到凭据，包括关闭原始捕获后的第二次启动。
+# 包括关闭原始捕获后的第二次启动，实际进程都应收到原参数和环境。
 [ "$#" -eq 2 ] && [ "$1" = -windowed ] && [ "$2" = --token=gui-test-private-value ] && [ "$GUI_SESSION_TOKEN" = gui-private-env-value ] || exit 49
 # 第二次启动有自己的标记，避免让正在测试的实时查看器把新记录当成回放。
 if [ -f release ]; then

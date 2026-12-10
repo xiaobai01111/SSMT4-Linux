@@ -51,13 +51,13 @@ fn dev_collects_frontend_warnings_and_chromium_without_frontend_debug() -> TestR
         "WARNING [electron.chromium] Chromium 运行时诊断：driver warning",
         "ERROR [electron] ELECTRON_DESKTOP_BOOTSTRAP 初始化桌面运行环境失败",
         "Nuxt 开发服务器诊断：■ Failed to compile /home/test-user/dev project/src/App.vue",
-        "ERROR [frontend] Nuxt 开发服务器诊断：[REDACTED]",
+        // 授权头和后续原因属于同一条 Nuxt 错误，不能丢掉整段诊断。
+        r"ERROR [frontend] Nuxt 开发服务器诊断：[error] HTTP request rejected\n  Authorization: Bearer synthetic-http-bearer\n  Upstream detail:\tconnection reset",
         r"\n  at compile (/home/test-user/dev project/src/App.vue:9:4)",
         "Nuxt 开发服务器诊断：Error: compiler shutdown diagnostic",
     ] {
         assert!(logs.contains(message), "缺少 {message}：{logs}");
     }
-    assert!(!logs.contains("synthetic-http-bearer"), "{logs}");
     Ok(())
 }
 
@@ -94,11 +94,12 @@ fn explicit_devtools_auth_keeps_the_code_outside_session_logging() -> TestResult
 }
 
 #[test]
-fn direct_helper_stderr_redacts_credentials_and_preserves_failure_status() -> TestResult {
+fn direct_helper_stderr_reports_real_error_and_preserves_failure_status() -> TestResult {
     let project = tempfile::tempdir()?;
-    // 伪凭据位于路径中，用于核对短命助手也使用同一脱敏边界。
+    // 凭据形状的合成路径仍是实际 IO 错误的一部分。
     let path = project.path().join("checkout --token=helper-cli-secret");
     fs::create_dir(&path)?;
+    let resource = fs::canonicalize(&path)?.join("resource");
     // 缺少开发资源会在创建写者前让真实入口回退到短命助手的 stderr。
     let output = Command::new(APP)
         .args(["dev", "cargo", "run"])
@@ -108,18 +109,12 @@ fn direct_helper_stderr_redacts_credentials_and_preserves_failure_status() -> Te
         .env_remove("SSMT4_NATIVE_LOG_PIPE")
         .env_remove("SSMT4_OPERATION_ID")
         .output()?;
-    assert_native_failure(&output)?;
-    assert!(!project.path().join(".SSMT4-Linux").exists());
-    Ok(())
-}
-
-fn assert_native_failure(output: &Output) -> TestResult {
-    // 脱敏只作用于显示文本，不能把原本的失败改判为成功或改写退出码。
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(output.stdout.is_empty(), "{output:?}");
     let stderr = std::str::from_utf8(&output.stderr)?;
-    assert!(stderr.contains("NATIVE_HELPER") && stderr.contains("NotFound"), "{stderr}");
-    assert!(!stderr.contains("helper-cli-secret"), "{stderr}");
+    let cause = io::Error::from_raw_os_error(libc::ENOENT);
+    assert_eq!(stderr, format!("无法打开开发资源目录 {}：{cause}\n", resource.display()));
+    assert!(!project.path().join(".SSMT4-Linux").exists());
     Ok(())
 }
 

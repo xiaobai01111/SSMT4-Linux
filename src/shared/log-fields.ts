@@ -36,7 +36,7 @@ export function publicLogSource(source?: string | null) {
   return path.replace(/^((?:[a-z][a-z\d+.-]*:)?\/\/)[^/]*@/i, '$1') || undefined
 }
 
-// 仅供宿主不可达时输出已知安全的固定提示，不打印原始异常。
+// 宿主不可达时，调用方先把诊断正文编码为单行。
 export function localLogLine(level: 'WARNING' | 'ERROR', target: string, message: string) {
   const timestamp = new Date().toISOString().replace('T', ' ').slice(0, 23)
   return `${timestamp} ${level} [${target}] ${message}`

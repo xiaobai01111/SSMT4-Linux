@@ -32,18 +32,18 @@ fn unclassified_game_stderr_is_info_not_error() -> io::Result<()> {
 }
 
 #[test]
-fn diagnostic_text_hides_credentials_but_keeps_safe_fields() -> io::Result<()> {
-    // 未注册的前端来源不取得日志分类权限；安全路径与诊断 ID 仍可见。
+fn diagnostic_text_keeps_original_fields_without_terminal_controls() -> io::Result<()> {
+    // 未注册的前端后缀不能改变分类，正文、原因和回溯仍原样显示。
     let event = Event {
         target: Some("frontend.render.unregistered-fixture-target".into()),
-        cause: Some("打开 /home/fixture/Driver 1/driver.json 失败\r\n连接已重置".into()),
+        cause: Some("打开 /home/fixture/Driver 1/driver.json 失败\r\nAuthorization: Bearer fixture-token".into()),
         stack: Some("at https://example.test/config?to%6Ben=stack-private-fixture".into()),
         operation_id: Some("01234567-89ab-4def-8123-456789abcdef".into()),
         ..Event::unlocated(Level::Warning, ("nuxt", "console_message"), "pa\u{1b}[37mssword=fixture-value")
     };
     assert!(normalized(Source::Nuxt, event)?.text_line(1).ends_with(concat!(
-        r"WARNING [frontend.render] [REDACTED]：打开 /home/fixture/Driver 1/driver.json 失败\r\n连接已重置",
-        " [诊断 01234567-89ab-4def-8123-456789abcdef] | [REDACTED]\n"
+        r"WARNING [frontend.render] password=fixture-value：打开 /home/fixture/Driver 1/driver.json 失败\r\nAuthorization: Bearer fixture-token",
+        " [诊断 01234567-89ab-4def-8123-456789abcdef] | at https://example.test/config?to%6Ben=stack-private-fixture\n"
     )));
     Ok(())
 }
@@ -65,25 +65,6 @@ fn invalid_diagnostic_id_does_not_hide_vulkan_path_or_reason() -> io::Result<()>
         "INFO [graphics.vulkan.loader] [Vulkan Loader] INFO: Opening /fixture/Driver 1/gpu_icd.json：驱动启用检查失败 | at /home/fixture/driver.ts\n"
     ));
     Ok(())
-}
-
-#[test]
-fn shared_public_text_hides_auth_values_in_diagnostics() {
-    // 键名可能编码，凭据也可能不带字段名；普通路径和无认证 URL 作为反例。
-    for text in [
-        "请求失败\r\nAuthorization: Bearer fixture-token",
-        "git --api-key separate-fixture",
-        "https://fixture-user:fixture-pass@example.test/file",
-        "https://example.test/file#%73ig=fixture-signature",
-        "JSON {\"fixture_token\": \"named-fixture\"}",
-        "Proton: Actual token value was bare-fixture",
-        "Authorization code: bare-fixture",
-    ] {
-        assert_eq!(public_text(text), "[REDACTED]", "{text}");
-    }
-    for text in ["/usr/share/Driver 1/driver.json: 权限不足", "访问 https://example.test/download?mode=retry 失败"] {
-        assert_eq!(public_text(text), text);
-    }
 }
 
 #[test]

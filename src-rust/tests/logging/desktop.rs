@@ -30,17 +30,14 @@ fn desktop_child_and_download_host_write_one_session_until_shutdown() -> TestRes
         assert!(!project.path().join(path).try_exists()?);
     }
     // 窗口告警与 Rust 下载服务写在同一文件；生产入口不放行调试记录。
-    assert!(records.contains("WARNING [frontend] 已重新载入视图：[REDACTED]"), "{records}");
+    assert!(records.contains("WARNING [frontend] 已重新载入视图：Cookie: private-value"), "{records}");
     assert!(records.contains("INFO [core"));
     assert!(!records.contains(" DEBUG "));
-    // 凭据告警不应抹去同级、不含凭据的独立诊断。
+    // 两条渲染诊断各保留自己的正文，不会被合并。
     let renderer: Vec<_> = records.lines().filter(|line| line.contains("WARNING [frontend.render]")).collect();
     assert_eq!(renderer.len(), 2, "{records}");
     assert!(renderer.iter().any(|line| line.ends_with("src/First.vue: fetch failed")), "{records}");
-    assert!(renderer.iter().any(|line| line.ends_with("[REDACTED]")), "{records}");
-    for private in ["private-value", "fixture-render"] {
-        assert!(!records.contains(private), "{records}");
-    }
+    assert!(renderer.iter().any(|line| line.ends_with("https://example.test/view?token=fixture-render")), "{records}");
     Ok(())
 }
 

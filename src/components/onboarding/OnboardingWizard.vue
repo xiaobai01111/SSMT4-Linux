@@ -4,6 +4,7 @@ import 'daisyui/components/steps.css'
 import { ElDialog } from 'element-plus/es/components/dialog/index'
 import 'element-plus/es/components/dialog/style/css'
 import AgreementsStep from './AgreementsStep.vue'
+import AlphaStep from './AlphaStep.vue'
 import EnvironmentStep from './EnvironmentStep.vue'
 import ExperienceStep from './ExperienceStep.vue'
 import ReadyStep from './ReadyStep.vue'
@@ -21,13 +22,15 @@ const t = useUiText()
 const steps = [
   'onboarding.steps.welcome', 'onboarding.steps.privacy', 'onboarding.steps.risks',
   'onboarding.steps.system', 'onboarding.steps.storage', 'onboarding.steps.runtime',
-  'onboarding.steps.preferences', 'onboarding.steps.ready',
+  'onboarding.steps.preferences', 'onboarding.steps.alpha', 'onboarding.steps.ready',
 ] as const
+const lastStep = steps.length - 1
 // 页码只控制弹窗内的正文，宿主数据库只保存引导开始或完成。
 const current = ref(0)
+const atAlpha = computed(() => steps[current.value] === 'onboarding.steps.alpha')
 const furthest = ref(0)
 const headings = ['welcome-heading', 'agreements-heading', 'risks-heading', 'environment-heading',
-  'storage-heading', 'runtime-heading', 'experience-heading', 'ready-heading']
+  'storage-heading', 'runtime-heading', 'experience-heading', 'alpha-heading', 'ready-heading']
 // 阅读确认只在本次向导内跨页保留，不写入宿主。
 const termsAccepted = ref(false)
 const privacyRead = ref(false)
@@ -50,7 +53,7 @@ const blocked = computed(() => {
     case 3: return environment.value.state === 'idle' && Boolean(desktop?.systemInfo || desktop?.systemDependencies)
     case 4: return Boolean(desktop?.storage && !storage.snapshot)
     case 5: return !['ready', 'deferred'].includes(runtime.value.state)
-    case 7: return !props.canComplete
+    case lastStep: return !props.canComplete
     default: return false
   }
 })
@@ -78,6 +81,7 @@ const rows = computed(() => [
   { label: 'onboarding.experience.updates', text: preferences.unconfirmed ? unverified() : enabled(preferences.values.checkUpdatesOnStart) },
   { label: 'onboarding.experience.telemetry', text: enabled(false) },
   { label: 'settings.logs.writeFiles', text: logsEnabled.value === undefined ? unverified() : enabled(logsEnabled.value) },
+  { label: 'onboarding.steps.alpha', text: confirmed() },
 ])
 
 const warnings = computed(() => {
@@ -105,7 +109,7 @@ async function showStep(index: number) {
 
 function advance() {
   if (busy.value || blocked.value) return
-  if (current.value === steps.length - 1) emit('complete')
+  if (current.value === lastStep) emit('complete')
   else void showStep(current.value + 1)
 }
 </script>
@@ -136,12 +140,16 @@ function advance() {
           <StorageStep v-if="furthest >= 4" v-show="current === 4" v-model="resourcePath" v-model:busy="resourceBusy" />
           <RuntimeStep v-if="furthest >= 5" v-show="current === 5" @report="runtime = $event" />
           <ExperienceStep v-if="furthest >= 6" v-show="current === 6" v-model:log-enabled="logsEnabled" v-model:busy="logsBusy" />
-          <ReadyStep v-if="current === 7" :rows="rows" :warnings="warnings" :can-finish="canComplete" :saving="saving" :error="completionError" />
+          <AlphaStep v-if="atAlpha" />
+          <ReadyStep v-else-if="current === lastStep" :rows="rows" :warnings="warnings" :can-finish="canComplete" :saving="saving" :error="completionError" />
         </section>
         <footer class="onboarding-actions">
           <button v-if="current !== 0" type="button" class="btn" :disabled="busy" @click="showStep(current - 1)">{{ t('onboarding.back') }}</button>
+          <button v-if="atAlpha && desktop?.declineOnboarding" type="button" class="btn" @click="desktop.declineOnboarding()">
+            {{ t('onboarding.alpha.decline') }}
+          </button>
           <button type="button" class="btn btn-primary" :disabled="busy || blocked" @click="advance">
-            {{ t(current === steps.length - 1 ? 'onboarding.finish' : 'onboarding.next') }}
+            {{ t(atAlpha ? 'onboarding.alpha.accept' : current === lastStep ? 'onboarding.finish' : 'onboarding.next') }}
           </button>
         </footer>
       </div>
@@ -221,7 +229,7 @@ function advance() {
 .wizard-page:focus-visible { outline: 2px solid var(--focus); outline-offset: -2px; }
 
 /* 正文过长时只滚动右侧；空间不足时把目录收成一行当前步骤。 */
-@container onboarding (max-width: 44rem) or (max-height: 31.5rem) {
+@container onboarding (max-width: 44rem) or (max-height: 34.5rem) {
   .wizard-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
   .outline { padding: 0.75rem 1.25rem; border: 0; border-block-end: 1px solid var(--surface-border); }
   .outline h2, .steps { display: none; }

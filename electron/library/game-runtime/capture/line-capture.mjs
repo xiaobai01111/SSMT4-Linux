@@ -1,4 +1,4 @@
-import { nativeEvent, publicStackFrame } from './native-events.mjs'
+import { cleanDiagnosticText, nativeEvent } from './native-events.mjs'
 
 const maximum = 2048
 const stackLine = /^\s+(?:at\s|File\s)|^\s*#\d+\s|^\s+\d+:\s0x/i
@@ -28,11 +28,11 @@ export function lineCapture(origin, sink, inspect) {
     return true
   }
   function inspectHeader(line, visible, terminated) {
-    // 文件头部解析器区分已消费的头部与可交给普通分类器的正文。
+    // 只有可信的启动自报使用专用事件；其余行走普通分类路径。
     const event = inspect?.(line, visible, terminated)
-    if (event === undefined) return false
+    if (!event) return false
     if (!visible) sink.drop()
-    if (event) deliver(event)
+    deliver(event)
     return true
   }
   function deliver(event) {
@@ -43,7 +43,7 @@ export function lineCapture(origin, sink, inspect) {
     // 新的编号零与独立 Backtrace 属于当前来源，不附到相邻的异常或另一进程。
     if (wine && beginsWineStack(pending, line)) enqueue(nativeEvent('Backtrace:', origin))
     if (!sink.ready(line)) { sink.gap(); return }
-    appendStack(visible ? publicStackFrame(line, sink.isPrivate) : '[DISCARDED]')
+    appendStack(visible ? cleanDiagnosticText(line) : '[DISCARDED]')
   }
   function completeLine(terminated = true) {
     if (skipping) { skipping = false; return }
@@ -56,7 +56,7 @@ export function lineCapture(origin, sink, inspect) {
   }
   function captureOutput(line, visible) {
     if (!visible || !sink.ready(line)) { publish(); sink.drop(); return }
-    const event = nativeEvent(line, origin, sink.isPrivate)
+    const event = nativeEvent(line, origin)
     if (event) enqueue(event)
     else publish()
   }

@@ -61,38 +61,39 @@ function nativePlan(cwd) {
     command: [process.execPath], commandRole: 'application', files: { executable: process.execPath, cwd } }
 }
 
-test('字节块跨 UTF-8 字符和栈帧；任意正文隐藏，终端控制串和超长行不进入协议', () => {
+test('字节块跨 UTF-8 字符和栈帧；可见正文保留，控制串、二进制和超长行不进入协议', () => {
   const sink = receiver(), source = lineCapture('application.stdout', sink)
   const driver = '[Vulkan Loader] INFO: Opening /usr/share/驱动/gpu.json'
-  const text = Buffer.from(`\x1b[31m${driver}\x1b[0m\n  at main\nfixture-private-demo\n-----BEGIN PRIVATE KEY-----\nsynthetic-key-body\n-----END PRIVATE KEY-----\n`)
+  const text = Buffer.from(`\x1b[31m${driver}\x1b[0m\n  at main (launcher.js:12:3)\n  Profile loaded: /game/user settings.ini\n`)
   // 切分落在驱动目录的 UTF-8 字符中间；完整语法仍应识别。
   const split = text.indexOf(Buffer.from('驱')) + 1
   source.chunk(text.subarray(0, split)); source.chunk(text.subarray(split))
   source.chunk(Buffer.from('\x1b]8;;https://terminal.invalid\nterminal payload\n\x07\n'))
-  source.chunk(Buffer.from([0, 1, 2, 10, 0xff, 10])); source.chunk(Buffer.alloc(8192, 120)); source.chunk(Buffer.from('\nlast partial'))
+  source.chunk(Buffer.from([0, 1, 2, 10, 0xff, 10, 0xff, 0xff, 0xff, 0xff, 10]))
+  source.chunk(Buffer.alloc(8192, 120)); source.chunk(Buffer.from('\nlast partial'))
   // EOF 只发布未完尾行，不能把超长内容残余作为下一条新事件。
   source.finish()
-  assert.equal(sink.records[0].message, driver); assert.equal(sink.records[0].stack, '[REDACTED]')
-  assert.deepEqual(sink.records.slice(1).map(row => row.message), Array(6).fill('[REDACTED]'))
-  const evidence = JSON.stringify(sink.records)
-  assert.doesNotMatch(evidence, /fixture-private-demo|synthetic-key-body|terminal payload|last partial/, '解码和截断不能令私有正文进入日志')
-  assert.equal(sink.discarded, 5)
+  assert.equal(sink.records[0].message, driver)
+  assert.equal(sink.records[0].stack, '  at main (launcher.js:12:3)')
+  assert.deepEqual(sink.records.slice(1).map(row => row.message), ['  Profile loaded: /game/user settings.ini', '�', 'last partial'])
+  assert.equal(sink.discarded, 6)
 })
 
 // 调试器可能在异常之后另起报告；读者不应把跨流帧附给该异常。
-test('WineDbg 保留可辨识的栈帧，隐藏其他正文且不与另一管道拼接', () => {
+test('WineDbg 保留可见栈帧，不与另一管道拼接，显示坏帧已舍弃', () => {
   const sink = receiver()
   const stdout = lineCapture('application.stdout', sink), stderr = lineCapture('application.stderr', sink)
   stderr.chunk(Buffer.from('wine: Unhandled page fault\nRegister dump:\n'))
   stdout.chunk(Buffer.from('Backtrace:\n=>0 0x121c in safe.dll (+0x121c)\n  1 0x2222 in /home/player/private.dll\n'))
-  stdout.chunk(Buffer.from('  2 0x3333 in fixture-private-demo\n  3 0x4444 in other.dll\n  4 0x5555 invalid\x01frame\n'))
+  stdout.chunk(Buffer.from('  2 0x3333 in engine!RenderFrame\n  3 0x4444 in other.dll\n  4 0x5555 invalid\x01frame\n'))
+  stdout.chunk(Buffer.from('  5 0x6666 ' + 'x'.repeat(2048) + '\n'))
   stderr.finish(); stdout.finish()
   const fault = sink.records.find(record => record.event === 'runtime_crash')
   const stack = sink.records.find(record => record.event === 'stack_reported')
   assert.equal(fault.stack, undefined)
   assert.equal(stack.fields.stream, 'application.stdout')
   assert.equal(stack.stack,
-    '=>0 0x121c in safe.dll (+0x121c)\n1 0x2222 in /home/player/private.dll\n[REDACTED]\n3 0x4444 in other.dll\n[DISCARDED]')
+    '=>0 0x121c in safe.dll (+0x121c)\n  1 0x2222 in /home/player/private.dll\n  2 0x3333 in engine!RenderFrame\n  3 0x4444 in other.dll\n[DISCARDED]\n[DISCARDED]')
 })
 
 test('真实子进程的管道和重定向文件同会话交付；退出信号不由文本决定', async t => {
@@ -100,14 +101,14 @@ test('真实子进程的管道和重定向文件同会话交付；退出信号�
   const { frames, out } = protocolReceiver()
   const plan = nativePlan(root)
   plan.windowsArgv = ['game.exe']
-  // 配置中的旧值与实际环境值不同；后者原样交付子进程，但不出现在普通诊断。
+  // 配置旧值与实际环境不同，快照应记录真正交付子进程的值。
   plan.config.launch.env.push({ key: 'DXVK_ASYNC', value: '1' }, { key: 'GAME_API_KEY', value: 'stale-config-value' })
   Object.assign(plan.env, { GAMEID: 'umu-42', PROTON_LOG: '1', PROTON_LOG_DIR: '.', DXVK_ASYNC: '1', GAME_API_KEY: 'merged-opaque-value' })
   const d = await diagnostics(plan, {}, { version: 'merged-opaque-value' }, out)
   assert.equal(d.env.GAME_API_KEY, 'merged-opaque-value')
   // 子进程故意回报不同入口名；比对不是读取配置再声称匹配。
   const commandHeader = "Command: ['other.exe', '--token=fixture-file-option']"
-  const fileLine = 'Proton: API_TOKEN=fixture-file-body'
+  const fileLine = 'Proton: Error: unable to use parent for game drive, /mnt/games'
   const log = protonStart + commandHeader + '\n' + protonEnd + fileLine + '\n'
   const loader = 'INFO | DRIVER: loading /usr/share/vulkan/icd.d/radeon_icd.x86_64.json'
   const lines = `tail\n${loader}\n00a1:info:vkd3d_get_vk_version: vkd3d-proton - applicationVersion: 2.14.1.\n` +
@@ -121,23 +122,27 @@ test('真实子进程的管道和重定向文件同会话交付；退出信号�
   // 只有系统信号生成退出控制帧；子进程写的同名 JSON 仍是应用消息。
   assert.deepEqual(frames.filter(r => r.kind === 'exit'), [{ kind: 'exit', code: null, signal: 15 }])
   assert.equal(frames.find(r => r.kind === 'start').pid, child.pid)
-  assert.equal(frames.find(r => r.kind === 'start').fields.applicationVersion, '[REDACTED]')
-  // 假控制帧仍是 stdout 记录，正文和凭据都不能冒充协议，也不交付给普通诊断。
-  assert.ok(frames.some(r => r.kind === 'record' && r.event?.module === 'application.stdout' && r.event.message === '[REDACTED]'))
-  assert.ok(frames.some(r => r.event?.module === 'application.stderr' && r.event.level === 'UNKNOWN'))
+  assert.equal(frames.find(r => r.kind === 'start').fields.applicationVersion, 'merged-opaque-value')
+  const fake = frames.find(r => r.kind === 'record' && r.event?.module === 'application.stdout').event
+  assert.deepEqual([fake.event, fake.message, fake.rawMessage], ['output', '{"kind":"exit","code":0}', undefined])
+  assert.ok(frames.some(r => r.event?.module === 'application.stderr' && r.event.level === 'UNKNOWN' && r.event.message === 'tail'))
   assert.ok(frames.some(r => r.event?.message === loader))
-  const proton = frames.filter(r => r.event?.module === 'runtime.proton')
-  assert.deepEqual(proton.map(r => r.event.message), Array(5).fill('[REDACTED]'))
-  assert.ok(frames.some(r => r.kind === 'launch' && r.event.message.includes('[REDACTED]=[REDACTED]')))
-  const evidence = JSON.stringify(frames)
-  assert.doesNotMatch(evidence, /stale-config-value|merged-opaque-value|untrusted-command-header|untrusted-env-header|fixture-file-(?:option|body)/,
-    '管道和重定向文件均不得披露凭据、命令或环境头部')
+  const proton = frames.filter(r => r.event?.module === 'runtime.proton').map(r => r.event)
+  assert.deepEqual(proton.filter(r => r.fields.stream === 'application.stderr').map(r => r.message), [
+    'Proton: previous stale-config-value', 'Proton: current merged-opaque-value',
+    'Proton: Command: untrusted-command-header', 'Proton: Environment: BAD_CONFIG=untrusted-env-header',
+  ])
+  assert.deepEqual(proton.filter(r => r.fields.stream === 'runtime.proton').map(r => [r.message, r.level]), [[fileLine, 'ERROR']])
+  const envPage = frames.find(r => r.kind === 'launch' && r.event.message.includes('GAME_API_KEY=')).event.message
+  assert.match(envPage, /GAME_API_KEY="merged-opaque-value"/)
+  assert.doesNotMatch(envPage, /stale-config-value/)
   const { fields } = frames.find(r => r.event?.module === 'graphics.vkd3d').event
   assert.deepEqual([fields.reportedVersion, fields.wineThreadId], ['2.14.1', '00a1'])
-  assert.equal(frames.find(r => r.event?.event === 'stack_reported').event.stack, '=>0 0x121c in one.dll\n1 0x1111 in two.dll')
-  const reported = frames.find(r => r.event?.fields?.item === 'command').event
-  assert.equal(reported.message, 'Proton 启动自报：command different')
-  assert.deepEqual(reported.fields, { item: 'command', comparison: 'different' })
+  assert.equal(frames.find(r => r.event?.event === 'stack_reported').event.stack, '=>0 0x121c in one.dll\n  1 0x1111 in two.dll')
+  const reports = frames.filter(r => r.event?.event === 'proton_report' && r.event.fields.item !== 'build')
+  assert.deepEqual(reports.map(({ event }) => [event.message, event.cause, event.fields]), [
+    ['Proton 启动自报：command different', commandHeader, { item: 'command', comparison: 'different' }],
+  ])
   // counts 必须等到文件与两个管道的证据交付之后才出现。
   const final = frames.at(-1)
   assert.equal(final.kind, 'counts')
@@ -153,9 +158,8 @@ test('普通非零退出没有原生原因或栈时不伪造证据', async () =>
   const child = spawn(process.execPath, ['-e', 'process.exitCode = 3; process.stderr.end("ordinary exit\\n")'], { stdio: ['ignore', 'pipe', 'pipe'] })
   assert.equal(await processStatus(child, d), 3)
   assert.equal(frames.find(r => r.kind === 'exit').code, 3)
-  assert.ok(frames.some(r => r.event?.module === 'application.stderr' && r.event.message === '[REDACTED]'))
-  const evidence = JSON.stringify(frames)
-  assert.doesNotMatch(evidence, /ordinary exit/, '非零退出不能使普通 stderr 正文变成已验证的故障原因')
+  const { event } = frames.find(r => r.event?.module === 'application.stderr')
+  assert.deepEqual([event.event, event.level, event.message], ['output', 'UNKNOWN', 'ordinary exit'])
   assert.ok(frames.every(r => !r.event?.stack && r.event?.event !== 'runtime_crash'))
 })
 
@@ -168,7 +172,7 @@ test('只读本次固定重定向的新增数据，不读旧文件、硬件或�
   const finish = await redirectedFiles(plan, sink)
   await fixtureFile(path, '\nnow visible\n', { flag: 'a' })
   assert.deepEqual(await finish(), { gstreamer: 'collected' })
-  assert.deepEqual(sink.records.map(r => [r.module, r.message]), [['runtime.gstreamer', '[REDACTED]']])
+  assert.deepEqual(sink.records.map(r => [r.module, r.message]), [['runtime.gstreamer', 'now visible']])
   // 替换成同目录链接也不能让采集跨进目标；受保护的是 inode，不只是后缀。
   await rm(path); await symlink(join(root, 'secret-file'), path); await fixtureFile(join(root, 'secret-file'), 'not for diagnostics')
   const stop = await redirectedFiles(plan, sink)
@@ -191,14 +195,14 @@ test('轮换先排空旧句柄；旧末尾 LF 不吞掉第一条完整追加行'
   assert.deepEqual(await finish(), { gstreamer: 'collected' })
   // 旧句柄累积的栈不吸收来自替换 inode 的帧。
   assert.deepEqual(sink.records.map(r => [r.message, r.stack]), [
-    ['[REDACTED]', undefined], ['Backtrace:', '=>0 0x1111 in old.dll'], ['Backtrace:', '1 0x2222 in new.dll'],
+    ['first append', undefined], ['Backtrace:', '=>0 0x1111 in old.dll'], ['Backtrace:', '  1 0x2222 in new.dll'],
   ])
 })
 
 const protonStart = '======================\nProton: 1730000000 proton-9.0-4\n'
 const protonEnd = '======================\n'
 
-test('本次 Proton 聚合头部只报告构建和比对结果；超额保留首次开头和文件尾', async t => {
+test('本次 Proton 聚合保留头部正文和比对结果；超额保留首次开头和文件尾', async t => {
   const root = await fixtureDirectory(t, 'proton')
   const external = await fixtureDirectory(t, 'external')
   const plan = nativePlan(root), sink = receiver(), path = join(root, 'steam-42.log')
@@ -218,22 +222,25 @@ test('本次 Proton 聚合头部只报告构建和比对结果；超额保留首
     'info:  DXVK: v3.1.1\n' + 'x'.repeat(96 * 1024) + '\nProton: Error: late failure\n')
   assert.deepEqual(await finish(), { proton: 'collected', vkd3d: 'notGenerated', gstreamer: 'unsupportedPath' })
   const reports = sink.records.filter(r => r.event === 'proton_report')
-  assert.deepEqual(reports.map(r => [r.message, r.fields]), [
-    ['Proton: 1730000000 proton-9.0-4', { item: 'build', reportedBuild: '1730000000 proton-9.0-4' }],
-    ['Proton 启动自报：command match', { item: 'command', comparison: 'match' }],
-    ['Proton 启动自报：WINEDEBUG match', { item: 'WINEDEBUG', comparison: 'match' }],
-    ['Proton 启动自报：WINEDLLOVERRIDES different', { item: 'WINEDLLOVERRIDES', comparison: 'different' }],
+  assert.deepEqual(reports.map(r => [r.message, r.cause, r.fields]), [
+    ['Proton: 1730000000 proton-9.0-4', undefined, { item: 'build', reportedBuild: '1730000000 proton-9.0-4' }],
+    ['Proton 启动自报：command match', `Command: ${command}`, { item: 'command', comparison: 'match' }],
+    ['Proton 启动自报：WINEDEBUG match', 'Effective WINEDEBUG: fixture-wine-debug', { item: 'WINEDEBUG', comparison: 'match' }],
+    ['Proton 启动自报：WINEDLLOVERRIDES different', 'Effective WINEDLLOVERRIDES: fixture-dll-override', { item: 'WINEDLLOVERRIDES', comparison: 'different' }],
+  ])
+  // 重复或未识别的头部行也可查看原文，但不能生成新的比对结果。
+  assert.deepEqual(sink.records.filter(r => r.module === 'application.native').map(r => r.message), [
+    protonEnd.trimEnd(), 'SteamGameId: 42', 'Options: unused-option', "Command: ['ignored-duplicate.exe']",
+    'Effective WINEDEBUG: ignored-duplicate-debug', protonEnd.trimEnd(),
   ])
   assert.ok(sink.records.some(r => r.fields.reportedVersion === '3.1.1' && r.fields.stream === 'runtime.proton'))
-  assert.ok(sink.records.some(r => r.module === 'runtime.proton' && r.level === 'ERROR' && r.message === '[REDACTED]'))
+  assert.ok(sink.records.some(r => r.module === 'runtime.proton' && r.level === 'ERROR' && r.message === 'Proton: Error: late failure'))
   assert.equal(sink.incomplete, true)
   assert.equal(sink.discarded, 0, '任意字节区段的缺口不能被计作一条记录')
-  const evidence = JSON.stringify(sink.records)
-  assert.doesNotMatch(evidence, /ignored-duplicate|unused-option|outside private file|fixture-command-value|fixture-wine-debug|fixture-dll-override|late failure/,
-    'Proton 报告只能交付允许的头部及比对结果，不能包含原始值或外部文件正文')
+  assert.ok(sink.records.every(record => !record.message.includes('outside private file')), '不得采集授权目录外的正文')
 })
 
-test('Proton 头部标记 EOF 尾行未知，不显示未终止的字段值', async t => {
+test('Proton 头部 EOF 尾行原样显示，比对结果仍为未知', async t => {
   const root = await fixtureDirectory(t, 'proton-eof')
   // EOF 不是完整的换行边界，不能声称比对成功。
   const plan = nativePlan(root), sink = receiver()
@@ -244,7 +251,7 @@ test('Proton 头部标记 EOF 尾行未知，不显示未终止的字段值', as
   assert.deepEqual(await finish(), { proton: 'collected' })
   assert.deepEqual(sink.records.at(-1), {
     module: 'runtime.proton.launch', event: 'proton_report', level: 'INFO', message: 'Proton 启动自报：WINEDEBUG unknown',
-    fields: { item: 'WINEDEBUG', comparison: 'unknown' },
+    cause: message, fields: { item: 'WINEDEBUG', comparison: 'unknown' },
   })
 })
 
@@ -266,20 +273,20 @@ test('同 inode 重写不回读旧区段；观察到归零后允许新头部', a
   await fixtureFile(join(root, 'gstreamer.log'), 'sample completed\n')
   // 一个轮询会先检查 Proton，再发布 GStreamer 标记。
   for (let i = 0; i < 80 && !fresh.records.length; i++) await delay(25)
-  const observed = fresh.records.some(r => r.module === 'runtime.gstreamer' && r.message === '[REDACTED]')
+  const observed = fresh.records.some(r => r.module === 'runtime.gstreamer' && r.message === 'sample completed')
   // 正文里的第二份命令不是头部，也不能覆写无法比较的结果。
   await fixtureFile(path, protonStart + "Command: ['unterminated]\n" + protonEnd +
     "Command: ['game.exe']\nEffective WINEDEBUG: fixture-outside-header\nProton: Warning: real output\n")
   assert.deepEqual(await second(), { proton: 'collected', gstreamer: 'collected' })
   assert.equal(observed, true)
-  assert.deepEqual(fresh.records.filter(r => r.event === 'proton_report' && r.fields.item === 'command').map(r => [r.message, r.fields]), [
-    ['Proton 启动自报：command unknown', { item: 'command', comparison: 'unknown' }],
+  assert.deepEqual(fresh.records.filter(r => r.event === 'proton_report' && r.fields.item === 'command').map(r => [r.message, r.cause, r.fields]), [
+    ['Proton 启动自报：command unknown', "Command: ['unterminated]", { item: 'command', comparison: 'unknown' }],
   ])
-  assert.ok(fresh.records.some(r => r.level === 'WARN'))
+  assert.ok(fresh.records.some(r => r.level === 'WARN' && r.message === 'Proton: Warning: real output'))
   const body = fresh.records.filter(r => r.module === 'application.native' && r.event === 'output')
-  assert.deepEqual(body.map(r => r.message), ['[REDACTED]', '[REDACTED]'])
-  const evidence = JSON.stringify(fresh.records)
-  assert.doesNotMatch(evidence, /unterminated|game\.exe|fixture-outside-header|sample completed/, '换代后不完整或非头部内容不能原样进入诊断')
+  assert.deepEqual(body.map(r => r.message), [
+    protonEnd.trimEnd(), protonEnd.trimEnd(), "Command: ['game.exe']", 'Effective WINEDEBUG: fixture-outside-header',
+  ])
 })
 
 test('长期 TRACE 不自动开启昂贵原生追踪；保存的用户配置优先', async t => {

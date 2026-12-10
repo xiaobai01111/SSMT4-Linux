@@ -149,5 +149,87 @@
         "Acknowledging this notice does not authorize downloads, experimental features, file deletion, or file changes, or accept third-party terms. File and system changes still require separate confirmation. Nothing here excludes or limits liability that cannot lawfully be excluded or limited, including liability for personal injury or for property loss caused by intent or gross negligence where applicable law prohibits exclusion. Your statutory rights remain unaffected."
       ]
     }
+  ],
+  "alpha": [
+    {
+      "heading": "Alpha scope and release changes",
+      "paragraphs": [
+        "SSMT4-Linux is in alpha pre-release. Whether the launcher’s features work as intended, and which Linux distributions, games, and mods are compatible, remain unconfirmed. Success on one device does not establish compatibility in other environments or future releases.",
+        "Features may be added, changed, suspended, or removed. Setup may stall, the interface may freeze or crash, settings may fail to save, and background tasks may finish only in part. If an operation is interrupted or its outcome cannot be confirmed, check the current state and error message before retrying an installation, save, or deletion.",
+        "Testing, updating, and migrating can cause data loss. Test in an environment you can recover. Do not experiment on your only copy of a game installation, saved game, or custom mod."
+      ]
+    },
+    {
+      "heading": "Linux distributions, drivers, and directory permissions",
+      "paragraphs": [
+        "Distributions differ in system libraries, kernels, runtime components, and support for user namespaces. Missing dependencies can stop the launcher or runner from opening. A sandboxed package may not see the same drives, devices, and directories as your terminal.",
+        "Wayland, X11, multiple monitors, and graphics drivers can affect window rendering, input, and fullscreen switching. Loading the Vulkan interface does not verify the selected GPU, its driver, or the 32-bit Vulkan support a game may need.",
+        "An unmounted drive, a read-only filesystem, or different permissions or file attributes can prevent a game from being read, a prefix from being written, or a mod from being deployed. Verify the actual drive and directory and grant only the access needed. Do not run the launcher as an administrator or give broad write access to your home directory just to make a test work."
+      ]
+    },
+    {
+      "heading": "Game launch, runtime behavior, and performance",
+      "paragraphs": [
+        "The same game may have different entry points across distribution channels and patches. Opening a publisher’s launcher, seeing a game process, or reaching its title screen does not verify the game, cutscenes, input, audio, or saves. Possible symptoms include black screens, freezes, crashes, missing audio, and unresponsive controllers.",
+        "Proton, Wine, UMU, DXVK, VKD3D, and graphics drivers have version and interface requirements. Updating any one of them can change rendering, frame rate, or memory use, or break a game that worked before. A launch preview shows the intended paths and arguments; it does not prove the game runs.",
+        "Keep the previous runner and launch configuration. Change one setting at a time in a separate prefix or copy. If a game fails, record the stage at which it stops and whether it also fails when launched without mods."
+      ]
+    },
+    {
+      "heading": "Game accounts, anti-cheat, and online services",
+      "paragraphs": [
+        "Sign-in, verification, updates, matchmaking, and online play also depend on third-party services. An offline session or successful launch does not mean online play works or that the operator permits the compatibility layer, mod, overlay, or bridge. Rules may vary by region, game version, and mode.",
+        "The game operator, platform, or anti-cheat service may deny access, restrict features, suspend or permanently ban an account, restrict a device, or remove progress and entitlements. Prior success does not establish that the same setup will remain unrestricted.",
+        "Check the operator’s current rules before playing online. If you cannot confirm that a setup is permitted, do not use it online. If an account or device is restricted, keep the notice and use the operator’s official support or appeal channel. The launcher cannot lift their restrictions."
+      ]
+    },
+    {
+      "heading": "Mod loading, bridges, and conflicts",
+      "paragraphs": [
+        "3DMigoto, bridges, graphics plugins, and mods must match the game version, rendering API, and deployment mode. After a game update, material, model, or shader mappings may stop working. You may see missing mods, incorrect textures, flicker, black screens, lower frame rates, or crashes.",
+        "Multiple mods may change the same asset or configuration. Downloaded does not mean deployed, and turning off managed mods does not uninstall manually installed plugins. If a deployment or removal cannot verify ownership, finds a name conflict, or cannot clean up files after a disk move, keep the files and check the deployment status rather than clearing the directory.",
+        "Where the game’s rules allow it, compare against a normal launch without mods and enable mods one at a time. Exit the game before changing or removing a deployment. Keep independent copies of original mods, custom shaders, and settings."
+      ]
+    },
+    {
+      "heading": "Downloads, verification, installation, and updates",
+      "paragraphs": [
+        "An unavailable mirror, expired link, network outage, or rate limit can leave resource lists out of date or pause downloads. Reaching 100% marks the end of the reported stage. It does not establish that files were verified, extracted, installed, or registered.",
+        "Archives, temporary files, and final files may occupy disk space at the same time. A full disk, write denial, or unexpected shutdown can interrupt the operation and leave unfinished files or task records. Check available space and the task’s current stage. Do not manually delete the cache or records of an unfinished task.",
+        "Do not bypass certificate, signature, or integrity errors to extract or run a file. Before updating, repairing, or uninstalling, verify the channel, version, destination, and listed replacements. An update can overwrite local changes to files marked for replacement. Uninstalling a game directory also removes any saves and mods stored inside it."
+      ]
+    },
+    {
+      "heading": "Data directories, release upgrades, and recovery",
+      "paragraphs": [
+        "Launcher settings, install registrations, game files, mod workspaces, and prefixes may live in different locations. Data that becomes inaccessible after a drive goes offline, a mount point changes, or a directory is replaced is not necessarily deleted. Verify the original drive and path before relinking, reinstalling, or overwriting files.",
+        "An upgrade may migrate settings and databases. Older versions may not be able to read or write the newer format. After an interruption, a window opening does not prove migration finished. Before downgrading, check what the older version supports and keep a readable copy from before the upgrade.",
+        "Repairing an install registration, replacing missing game files, and recovering user data are separate operations. Manifests, offline verification results, and install receipts are not backups of saves or mods. Check what a recovery operation affects and which version it restores. Do not erase a database or profile just to clear a warning."
+      ]
+    },
+    {
+      "heading": "Game saves, prefixes, and backups",
+      "paragraphs": [
+        "A Wine or Proton prefix may contain registry data, settings, sign-in state, and local saves. Switching or recreating a prefix can make old saves inaccessible. Deleting a prefix is more than clearing a cache. Saves may also live in the game directory or publisher client’s data directory, and cloud sync can overwrite current progress with an older save.",
+        "Exit the game and back up saves, launcher settings, prefixes you want to keep, and custom mods separately. Store the copies outside the directory being changed, and use a different drive to protect against drive failure. Check that the copies are readable, and try restoring into a separate directory if needed. A settings export or an on-disk restore point does not replace these backups.",
+        "If you suspect data loss, stop overwriting, cleaning, or syncing files. Preserve the original directories, restore points, and error messages. Check whether the game is using another save location, profile, or prefix before concluding that files were deleted."
+      ]
+    },
+    {
+      "heading": "Third-party code, permissions, and diagnostic privacy",
+      "paragraphs": [
+        "Runtimes, installers, plugins, and scripts can read and write accessible files and make network requests with your user permissions once they run. A Wine or Proton prefix is not a security sandbox. Do not run unverified programs as an administrator or grant access to directories they do not need.",
+        "Use trusted release channels and check the publisher, exact version, and any published signature or checksum. A matching checksum is not proof that the contents are safe or permitted by the game. Stop if you cannot verify the source or the access it requires.",
+        "Logs, screenshots, crash dumps, and exported launch settings may contain account names, personal paths, launch arguments, tokens, API keys, or raw environment values. Share only the relevant excerpts after redacting sensitive values. If you expose a valid credential, revoke and replace it through the service that issued it."
+      ]
+    },
+    {
+      "heading": "Testing and reporting problems",
+      "paragraphs": [
+        "The project needs results from users on different Linux distributions, GPUs, desktop sessions, and game setups. Report what works as well as what fails. One successful run does not verify every environment.",
+        "Include the launcher version, distribution and kernel, GPU and driver, Wayland or X11 session, game channel and version, and relevant runtime and mod versions. Describe the steps, expected and actual results, how often it happens, and what recently changed. Include the error, diagnostic ID, or redacted log if available. Do not repeat an operation that could overwrite or delete data merely to reproduce a problem.",
+        "Opening or closing this notice does not advance setup. Accepting these risks only moves to the next step; it is not permission to run installers, overwrite files, uninstall software, or accept third-party terms. If you do not accept the risks, choose Decline and quit."
+      ]
+    }
   ]
 }

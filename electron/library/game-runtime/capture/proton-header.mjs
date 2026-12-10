@@ -1,4 +1,4 @@
-import { hasCredential } from './public-values.mjs'
+import { cleanDiagnosticText } from './native-events.mjs'
 
 const separator = '======================'
 const buildName = /^(?:\d{9,12} +)?(?:(?:GE|UMU|ULWGL|Wine)-Proton|dwproton|Proton(?:-CachyOS)?)[ -]*(?:experimental|hotfix|v?\d{1,6}(?:[.-]\d{1,6}){0,4}(?:[-+]g[a-f\d]{7,40})?)$/i
@@ -43,11 +43,11 @@ function report(item, message, fields) {
     message, fields: { item, ...fields } }
 }
 
-function reportBuild(line, isPrivate) {
+function reportBuild(line) {
   const build = line.slice(8)
   // 只有可辨认的构建标记才是版本证据。
-  if (!isProtonBuild(build) || isPrivate(build)) return null
-  return report('build', `Proton: ${build}`, { reportedBuild: build })
+  if (!isProtonBuild(build)) return
+  return report('build', line, { reportedBuild: build })
 }
 
 function compareCommand(value, windowsArgv) {
@@ -75,7 +75,7 @@ function readField(line, seen) {
 }
 
 // 只识别受管聚合文件可确定为本次的新头部，不搜索正文或任何后续分隔符。
-export function protonHeader(plan, isPrivate = hasCredential) {
+export function protonHeader(plan) {
   let lineNumber = 0, ended = false
   const seen = new Set()
   return (line, visible, terminated) => {
@@ -83,20 +83,22 @@ export function protonHeader(plan, isPrivate = hasCredential) {
     const number = ++lineNumber
     if (number === 1) {
       ended = !visible || !terminated || line !== separator
-      return ended ? undefined : null
+      return
     }
     if (number === 2) {
       ended = !line.startsWith('Proton: ')
-      if (ended) return
-      return visible && terminated ? reportBuild(line, isPrivate) : null
+      if (!ended && visible && terminated) return reportBuild(line)
+      return
     }
     // 两道边界缺一不可：只允许从文件开头进入头部，也不给异常头部无限行数。
-    if (line === separator) { ended = true; return null }
+    if (line === separator) { ended = true; return }
     if (number > 32) { ended = true; return }
     const field = readField(line, seen)
-    if (!field) return null
+    if (!field) return
     const [item, value] = field
     const comparison = visible && terminated && !line.includes('\ufffd') ? compareField(item, value, plan) : 'unknown'
-    return report(item, `Proton 启动自报：${item} ${comparison}`, { comparison })
+    const event = report(item, `Proton 启动自报：${item} ${comparison}`, { comparison })
+    if (visible) event.cause = cleanDiagnosticText(line)
+    return event
   }
 }

@@ -1,8 +1,9 @@
 import { executeNative, parseNativeReply } from '../shared/helper-error.mjs'
 import { helperPath } from '../shared/helper.mjs'
 import { bindOperation } from '../shared/business-ipc.mjs'
+import { authorizedFrame } from '../shared/ipc.mjs'
 
-export function bindOnboarding(contents, page, root) {
+export function bindOnboarding(contents, page, { root, quit }) {
   function bind(channel, complete) {
     const action = complete ? 'complete' : 'read'
     const command = complete ? ['ui-onboarding', 'complete'] : ['ui-onboarding']
@@ -27,4 +28,8 @@ export function bindOnboarding(contents, page, root) {
   // 首次加载和回读共用只读通道，只有结束按钮才显式请求写入。
   bind('ssmt4:onboarding', false)
   bind('ssmt4:onboarding-complete', true)
+  // 「拒绝并退出」已是明确的退出选择；不提交引导状态，也不再弹窗询问。
+  contents.ipc.on('ssmt4:onboarding-decline', event => {
+    if (authorizedFrame(contents, page, event)) quit()
+  })
 }

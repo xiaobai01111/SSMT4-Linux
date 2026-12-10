@@ -1,7 +1,10 @@
 //! 历史把普通文件、旧 gzip 和 ZIP 中的成员映射到同一组分片名。
 
-use super::{archive, bundle, history_projection, log_stem, managed, open_private, plain_name, private_metadata};
-use crate::server::filesystem::{descriptor, open_fixed_logs_dir};
+use super::{archive, bundle, log_stem, managed, open_private, plain_name, private_metadata};
+use crate::server::{
+    filesystem::{descriptor, open_fixed_logs_dir},
+    logging::controls,
+};
 use rustix::fs::{FlockOperation, flock};
 use std::{
     fs::{self, File, Metadata},
@@ -219,7 +222,12 @@ pub(super) fn history_lines(mut rows: &[u8], truncated: bool) -> io::Result<Vec<
         .rsplit(|&b| b == b'\n')
         .skip(1)
         .take(WINDOW_LINES)
-        .map(|row| str::from_utf8(row).map(history_projection::preview).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)))
+        .map(|row| {
+            let mut line = str::from_utf8(row).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?.to_owned();
+            // 旧写者留下的终端指令不能随历史文本进入查看器。
+            controls::strip(&mut line);
+            Ok(line)
+        })
         .collect::<io::Result<Vec<_>>>()?;
     lines.reverse();
     Ok(lines)

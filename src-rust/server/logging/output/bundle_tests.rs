@@ -60,7 +60,6 @@ fn zip_preserves_all_names_and_history_windows() -> io::Result<()> {
     let sources = sources(&dir, path)?;
     let first = &sources[0].name;
     let expected = tail(&dir, first)?;
-    assert_windowed_tail(&expected);
     let mut reserved = 0;
     bundle::publish(&dir, &sources, |bytes| {
         reserved = bytes;
@@ -82,7 +81,7 @@ fn zip_preserves_all_names_and_history_windows() -> io::Result<()> {
     assert!(sources.iter().all(|source| zip.index_for_name(&source.name).is_some() && !path.join(&source.name).exists()));
     let mut raw = String::new();
     io::Read::read_to_string(&mut zip.by_name(first)?, &mut raw)?;
-    assert!(raw.contains("fixture-legacy-nuxt-bare") && raw.contains("fixture-legacy-argv"));
+    assert_windowed_tail(&expected, &raw);
     // 空分片保留目录项；旧的 gzip 查询名也能映射到 ZIP 成员。
     assert_eq!(tail(&dir, first)?, expected);
     let readback = fs::read(&packs[0])?;

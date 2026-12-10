@@ -40,7 +40,6 @@ fn registry_accepts_trusted_children() -> io::Result<()> {
     sources.register("core.plugin.registry_test", Source::Rust)?;
     assert!(sources.register("runtime.wine", Source::Nuxt).is_err());
     assert!(sources.register("frontend..router", Source::Nuxt).is_err());
-    assert!(sources.register("core.plugin.ghp_abcdefghijklmnop", Source::Rust).is_err());
     let mut item = Event::unlocated(Level::Info, ("unmapped", "started"), "已启动");
     item.target = Some("core::plugin::registry_test".into());
     assert_eq!(sources.resolve(Source::Rust, &item), "core.plugin.registry_test");

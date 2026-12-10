@@ -29,7 +29,7 @@ pub(super) fn history_record(body: &str) -> String {
 }
 
 pub(super) fn windowed_log() -> String {
-    // 令牌选项在字节窗口外；后续页和游戏回显里的裸值也不能显示。
+    // 让参数选项落在窗口之外，仍须返回窗口内的原始记录。
     let first = "2026-11-27 10:20:30.123 INFO [application.launch] argv[0..7] (total=9): \"--token\"\n";
     let row = format!("{}\n", history_record("较早行"));
     let old = row.repeat(WINDOW_BYTES / row.len() + WINDOW_LINES + 1);
@@ -56,19 +56,10 @@ pub(super) fn windowed_log() -> String {
     )
 }
 
-pub(super) fn assert_windowed_tail(lines: &[String]) {
+pub(super) fn assert_windowed_tail(lines: &[String], original: &str) {
     assert_eq!(lines.len(), WINDOW_LINES);
     assert_eq!(lines.last(), Some(&history_record("结尾")));
-    assert!(lines.iter().all(|line| !line.contains("fixture-legacy-") && !line.contains("--token")));
-    for safe in [
-        "[graphics.vulkan.loader] [Vulkan Loader] INFO: Opening /fixture/Driver 1/driver.json *2",
-        "[runtime.proton.launch] Proton 启动自报：command match",
-        "[core] Nuxt DevTools 请求授权",
-        "[core.launcher] 启动失败：驱动不可用 [诊断 01234567-89ab-4def-8123-456789abcdef]",
-        "[core.launcher] 读取失败",
-    ] {
-        assert!(lines.iter().any(|line| line.ends_with(safe)), "缺少 {safe}");
-    }
+    assert!(lines.iter().rev().map(String::as_str).eq(original.lines().rev().skip(1).take(WINDOW_LINES)));
 }
 
 pub(super) fn private_fixture(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
@@ -101,7 +92,7 @@ fn preserves_one_private_file_and_repairs_short_writes() -> io::Result<()> {
     writer.file.write_all_at(b"incomplete", writer.complete)?;
     writer.needs_repair = true;
     // 即使正等下一次写入修复，历史也不能显示不完整的尾部。
-    assert_eq!(tail(&directory, &name)?, ["[REDACTED]"]);
+    assert_eq!(tail(&directory, &name)?, ["complete"]);
     writer.append_batch(&directory, b"new\n")?;
     writer.flush(&directory)?;
     let saved = fs::read(tmp.path().join(name))?;
@@ -116,7 +107,8 @@ fn history_is_bounded_sorted_and_refuses_links() -> io::Result<()> {
     // 链接也用合法的会话文件名，确保拒绝是由文件类型触发。
     let [old, recent, sym, hard] = ["2026-11-26", "2026-11-27", "2026-11-28", "2026-11-29"].map(|date| format!("{date}-[{}].log", id()));
     let files = |name: &str| tmp.path().join(name);
-    private_fixture(&files(&old), "old\n")?;
+    private_fixture(&files(&old), "旧日志\t\u{1b}[33mAuthorization: Bearer fixture-old\u{1b}[0m\n")?;
+    assert_eq!(tail(&dir, &old)?, ["旧日志\tAuthorization: Bearer fixture-old"]);
     // 超过窗口的旧数据被舍弃，最新一条完整记录必须仍可见。
     let body = history_record("line");
     let end = history_record("tail");
@@ -160,7 +152,7 @@ fn archived_tail_matches_plain_tail_exactly() -> io::Result<()> {
     let text = windowed_log();
     dated(&path, text.as_bytes(), timestamp)?;
     let expected = tail(&dir, &name)?;
-    assert_windowed_tail(&expected);
+    assert_windowed_tail(&expected, &text);
     let plain = fs::read(&path)?;
     assert_eq!(plain, text.as_bytes());
     let compressed = tmp.path().join(&gzip);

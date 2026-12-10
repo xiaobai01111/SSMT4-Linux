@@ -19,30 +19,22 @@ test('原生格式按可证实的频道归类；普通 stderr 没有虚构严重
     ['debug: Compiling shader cs.49bdd3dfa076d2b9990574659cc40dee extra', 'application.stderr', 'DEBUG'],
   ]) {
     const event = nativeEvent(line, 'application.stderr')
-    assert.deepEqual([event.module, event.level], [module, level], `原生输出归类不符：${line}`)
+    assert.deepEqual([event.module, event.level, event.message], [module, level, line], `原生输出归类不符：${line}`)
   }
 })
 
-test('DXVK 只认完整着色器哈希；只展示语法明确的驱动路径', () => {
+test('DXVK 只从完整着色器哈希识别编译行；驱动附注原样显示', () => {
   const record = line => nativeEvent(line, 'application.stderr')
   for (const stage of ['cs', 'fs', 'vs']) {
     const line = `debug: Compiling shader ${stage}.19bdd3dfa076d2b9990574659cc40dee`
     const { module, level, message } = record(line)
     assert.deepEqual([module, level, message], ['graphics.dxvk', 'DEBUG', line])
   }
-  // 组件路径里的凭据字样不代表它是凭据；任意的后缀则不能随路径进入日志。
-  const local = String.raw`info: DXVK: cache 32/64 at Z:\game\token_cache.dll`
-  const loader = '[Vulkan Loader] INFO: found /home/player/implicit_layer.d/token_layer.json'
-  for (const line of [local, loader, 'DEBUG | LAYER: reading /usr/share/vulkan/implicit_layer.d/32-bit.json',
-    'INFO | DRIVER: Found ICD manifest file /usr/share/vulkan/icd.d/radeon.json, version "1.0.0"']) {
-    assert.equal(record(line).message, line)
-  }
-  assert.equal(record(loader).module, 'graphics.vulkan.loader')
-  // 后缀即使以受信任扩展名结尾，也不应被解释为另一条驱动路径。
-  for (const line of ['debug: wrote token_cache.dll', `${loader} opaque-body`, `${loader} opaque-body.json`,
-    'Proton: loaded ordinary-cache-label in ordinary-mode with fixme+seh and d3d12=n']) {
-    assert.equal(record(line).message, '[REDACTED]', `未识别的原生格式必须隐藏正文：${line}`)
-  }
+  // 驱动加载行可含附注，组件归类不能以截去附注为代价。
+  const loader = '[Vulkan Loader] INFO: Found ICD manifest file /usr/share/vulkan/icd.d/radeon.json, version "1.0.0"; ignoring duplicate'
+  assert.deepEqual([record(loader).module, record(loader).message], ['graphics.vulkan.loader', loader])
+  const dll = String.raw`info: DXVK: loading Z:\game\token_cache.dll`
+  assert.deepEqual([record(dll).module, record(dll).message], ['graphics.dxvk', dll])
 })
 
 // 版本行、构建名和初始化信息即使紧挨着输出，也分别提供不同性质的证据。
@@ -66,9 +58,21 @@ test('版本、构建及初始化行各自作为证据', () => {
   assert.equal(init.fields.initializationObserved, true)
   assert.equal(init.fields.reportedVersion, undefined)
   assert.equal(event('vkd3d-proton - applicationVersion: 9.9.9.').fields.reportedVersion, undefined)
-  // 适配器识别仅公开厂商，附加正文不能留在任何诊断字段。
-  const adapter = event('info: NVIDIA opaque-adapter-body:')
-  assert.equal(adapter.message, '已报告图形适配器：NVIDIA')
-  const evidence = JSON.stringify(adapter)
-  assert.doesNotMatch(evidence, /opaque-adapter-body/, '适配器诊断不得携带厂商行的原始正文')
+  // 保留完整设备行；结构化适配器证据仍只表示已识别的厂商。
+  const line = 'info: NVIDIA GeForce RTX 4070:'
+  const adapter = event(line)
+  assert.equal(adapter.message, line)
+  assert.equal(adapter.fields.reportedAdapter, 'NVIDIA')
+})
+
+test('识别的故障保留原始描述与结构化代码', () => {
+  // 图形设备丢失与 Wine 异常使用不同故障码，正文仍保留定位信息。
+  for (const [message, module, event, code] of [
+    ['err: DxvkDevice: submission failed: VK_ERROR_DEVICE_LOST', 'graphics.gpu.device', 'device_lost_reported', 'VK_ERROR_DEVICE_LOST'],
+    ['wine: Unhandled page fault on read access to 0000000000000028', 'application.crash', 'runtime_crash', 'WINE_UNHANDLED_EXCEPTION'],
+  ]) {
+    const record = nativeEvent(message, 'application.stderr')
+    assert.deepEqual([record.message, record.module, record.event, record.code, record.fields.stream],
+      [message, module, event, code, 'application.stderr'])
+  }
 })

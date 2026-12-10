@@ -103,7 +103,7 @@ fn active_path<'a>(layout: &'a Value, kind: &str) -> io::Result<&'a Path> {
 }
 
 #[test]
-fn concurrent_native_apps_keep_real_exit_codes_and_protect_output() -> TestResult {
+fn concurrent_native_apps_keep_real_exit_codes_and_output() -> TestResult {
     if !supports_user_sessions() {
         return Ok(());
     }
@@ -125,12 +125,11 @@ fn concurrent_native_apps_keep_real_exit_codes_and_protect_output() -> TestResul
     let second = find_log(home, r#" "second-app""#)?;
     assert!(first.contains("INFO [application.exit] 游戏命令已退出（exitCode=0）"));
     assert!(second.contains("WARNING [application.exit] 游戏命令已退出（exitCode=17）"));
-    for logs in [&first, &second] {
-        assert!(logs.contains("WARNING [application.stderr] [REDACTED]"));
-        assert!(logs.contains("INFO [application.stdout] [REDACTED]"));
-        for private in ["first-app-output", "second-app-output", "warning: sample", "private-demo-value"] {
-            assert!(!logs.contains(private), "{logs}");
-        }
+    for (logs, id, other) in [(&first, "first-app", "second-app"), (&second, "second-app", "first-app")] {
+        assert!(logs.contains("WARNING [application.stderr] warning: sample"), "{logs}");
+        assert!(logs.contains("INFO [application.stdout] token=private-demo-value"), "{logs}");
+        assert!(logs.contains(&format!("INFO [application.stdout] {id}-output")), "{logs}");
+        assert!(!logs.contains(&format!("{other}-output")), "{logs}");
     }
     Ok(())
 }
@@ -250,10 +249,10 @@ fn post_script_failure_does_not_replace_actual_game_status() -> TestResult {
     assert!(errors.contains("游戏启动命令非正常退出（17）。"), "{errors}");
     assert!(errors.contains("启动后脚本失败"), "{errors}");
     let logs = find_log(home, "游戏命令已退出（exitCode=17）")?;
-    assert!(logs.contains("INFO [application.stdout] [REDACTED]"));
+    assert!(logs.contains("INFO [application.stdout] ordinary-exit"));
     assert!(logs.contains("游戏启动阶段失败：启动后脚本"));
     assert!(logs.contains("游戏命令已退出（exitCode=17）"));
-    assert!(!logs.contains("must-not-be-in-session") && !logs.contains("ordinary-exit"));
+    assert!(!logs.contains("must-not-be-in-session"));
     Ok(())
 }
 #[test]

@@ -23,8 +23,8 @@ fn run(home: &Path, raw: Option<&str>) -> Result<Value, Box<dyn std::error::Erro
     let output = command.args(["ui-game-profile", "launch", GAME]).output()?;
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let logs = String::from_utf8_lossy(&output.stderr);
-    assert!(logs.contains("INFO [application.stderr] [REDACTED]"), "{logs}");
-    assert!(!logs.contains("fixture-bare-raw-value"), "{logs}");
+    assert!(logs.contains("INFO [application.stderr] raw-stderr"), "{logs}");
+    assert!(logs.contains("INFO [application.stderr] fixture-bare-raw-value"), "{logs}");
     Ok(serde_json::from_slice(&output.stdout)?)
 }
 

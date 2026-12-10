@@ -1,4 +1,4 @@
-import { cleanDiagnosticText, hasCredential, hidden } from './public-values.mjs'
+import { stripVTControlCharacters } from 'node:util'
 
 const levels = { fatal: 'FATAL', critical: 'FATAL', error: 'ERROR', err: 'ERROR', warn: 'WARN', warning: 'WARN', info: 'INFO', notice: 'INFO', debug: 'DEBUG', fixme: 'DEBUG', trace: 'TRACE', log: 'TRACE', memdump: 'TRACE' }
 const wineTargets = { loaddll: 'runtime.wine.dll', module: 'runtime.wine.dll', seh: 'runtime.wine.seh', unwind: 'runtime.wine.seh', thread: 'runtime.wine.thread', process: 'runtime.wine.process', reg: 'runtime.wine.registry', sync: 'runtime.wine.sync', heap: 'runtime.wine.memory', mmdevapi: 'runtime.wine.audio', dinput: 'runtime.wine.input', winsock: 'runtime.wine.network', mscoree: 'runtime.wine.mono', mshtml: 'runtime.wine.gecko', server: 'runtime.wine.server', debugstr: 'application.debugstr', wined3d: 'graphics.wined3d' }
@@ -10,18 +10,8 @@ const dxvkShader = /^debug:\s+Compiling shader (?:cs|fs|vs)\.[a-f\d]{32}$/i
 const vkd3dInit = /^(?:vkd3d_instance_init|d3d12_device_(?:init|caps_init_\w+))$/i
 const backtrace = /^\s*Backtrace:\s*$/i
 const protonLevel = /^Proton:\s*(Error|Warning):/i
-const wineCrash = /^wine: Unhandled (page fault|exception)\b/i
-const path = String.raw`(?:/|[a-z]:[\\/])(?:[\p{L}\p{N} ._+@()\[\]-]+[\\/])*[\p{L}\p{N}._+@()\[\]-]+`
-// 只保留整行语法能确定的路径字段，不转发路径后面的附注或其它组件正文。
-const loaderHeader = String.raw`(?:\[Vulkan Loader\]\s+(?:INFO|WARNING|DEBUG|ERROR):|(?:INFO|WARNING|DEBUG|ERROR)\s*\|\s*(?:DRIVER|LAYER|LOADER):)`
-const loaderPath = new RegExp(String.raw`^${loaderHeader}\s+(?:(?:opening|found|reading|loading)\s+${path}\.(?:json|so(?:\.\d+)*)|Found (?:ICD |layer )?manifest file ${path}\.json, version "\d{1,3}\.\d{1,3}\.\d{1,3}")$`, 'iu')
-const dxvkPath = new RegExp(String.raw`^(?:info|debug):\s+DXVK:\s+(?:loading |cache \d{1,9}/\d{1,9} at )${path}\.(?:cache|dll)$`, 'iu')
-const vkd3dPath = new RegExp(String.raw`^Loaded ${path}\.so(?:\.\d+)*$`, 'iu')
-const vkd3dPublicHeader = /^(?:\d+\.\d+:)?(?:[a-f\d]{1,8}:){1,2}info:(?:vkd3d-proton:)?(?:vkd3d_instance_init|d3d12_device_caps_init_shader_model):/i
-const wineDll = new RegExp(String.raw`^(?:\d+\.\d+:)?(?:[a-f\d]{1,8}:){1,2}(?:err|warn|fixme|trace):(?:module|loaddll):load Loaded ${path}\.dll$`, 'iu')
-const wineStack = new RegExp(String.raw`^(?:=>)?\d{1,4} 0x[a-f\d]{1,16} in (?:${path}|[\w.+-]+)\.(?:dll|exe|so(?:\.\d+)*)(?: \(\+0x[a-f\d]{1,16}\))?$`, 'iu')
-const shaderModel = /^Enabling support for SM \d{1,2}\.\d{1,2}\.$/
-const emittingFields = ['wineThreadId', 'wineProcessId', 'emittingPid']
+const wineCrash = /^wine: Unhandled (?:page fault|exception)\b/i
+const invisible = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u00ad\u061c\u200b-\u200f\u2028-\u202e\u2060-\u2069\ufeff]/gu
 const prefixes = [
   [/^Proton:/i, 'runtime.proton'], [/^(?:umu-launcher|umu-run|pressure-vessel)(?:\[|:|\s)/i, 'runtime.container'],
   [/^(?:\w+:\s*)?DXVK[- ]NVAPI\b/i, 'graphics.dxvk.nvapi'], [/^(?:\w+:\s*)?DXVK\b/i, 'graphics.dxvk'],
@@ -36,7 +26,7 @@ const prefixes = [
 function wineApi(text) {
   const api = /^(?:\d+\.\d+:)?(?:([a-f\d]{1,8}):)?([a-f\d]{1,8}):(err|error|warn|fixme|trace|info):(vkd3d-proton|vkd3d_\w+|d3d12_\w+|nvapi(?:64)?|nvofapi64):(?:(vkd3d_\w+|d3d12_\w+):)?/i.exec(text)
   if (!api) return
-  // 函数名和正文仍是分类输入，不直接转成结构化公开字段。
+  // 函数名和正文用于识别图形证据，不直接转成结构化字段。
   return [...windowsFields(api, /^nv/i.test(api[4]) ? 'graphics.dxvk.nvapi' : 'graphics.vkd3d'),
     text.slice(api[0].length).trimStart(), api[5] ?? api[4]]
 }
@@ -76,57 +66,34 @@ function plainHeader(text, origin) {
   return [target, severity, null, {}]
 }
 
-function redactEmitter(fields, isPrivate) {
-  // 从可信格式提取的数字也可能恰好回显本次启动的私有值。
-  for (const key of emittingFields) {
-    if (fields[key] !== undefined && isPrivate(String(fields[key]))) delete fields[key]
-  }
+export function cleanDiagnosticText(text) {
+  return stripVTControlCharacters(text).replace(invisible, '')
 }
 
 // 识别来自正文的证据，不凭 stderr、非零退出或 SIGKILL 推导原因。
-export function nativeEvent(text, origin, isPrivate = hasCredential) {
-  const raw = cleanDiagnosticText(text).trim()
+export function nativeEvent(text, origin) {
+  const message = cleanDiagnosticText(text)
+  // 只在识别格式时忽略首尾空白，显示正文保留原缩进。
+  const raw = message.trim()
   if (!raw) return null
   const header = identify(raw, origin)
   const [module, nativeLevel, channel, fields] = header
-  redactEmitter(fields, isPrivate)
   fields.stream = origin
   const record = { module, event: 'output',
     level: levels[nativeLevel?.toLowerCase()] ?? 'UNKNOWN', nativeLevel: nativeLevel ?? undefined, channel: channel ?? undefined,
-    message: hidden, fields }
-  // 第三方任意正文只提供来源和类型；raw 文件另在读入字节处保存。
-  if (backtrace.test(raw)) return Object.assign(record, { event: 'stack_reported', message: 'Backtrace:' })
-  if (reportedFault(raw, record)) return record
-  const evidence = graphicsEvidence(raw, record, header)
-  if (!evidence || isPrivate(raw)) return record
-  record.message = evidence.message
-  Object.assign(fields, evidence.fields)
-  if (evidence.initialized) fields.initializationObserved = true
+    message, fields }
+  if (backtrace.test(raw)) record.event = 'stack_reported'
+  else if (!reportedFault(raw, record)) addGraphicsEvidence(raw, record, header)
   return record
 }
 
-export function publicStackFrame(line, isPrivate = hasCredential) {
-  const frame = cleanDiagnosticText(line).trim()
-  return wineStack.test(frame) && !isPrivate(frame) ? frame : hidden
-}
-
-function graphicsEvidence(raw, { module, level }, [, , , , body, nativeFunction]) {
-  const version = reportedVersions(raw)
+function addGraphicsEvidence(raw, { module, level, fields }, [, , , , body, nativeFunction]) {
   const vkd3d = module === 'graphics.vkd3d' && reportedVkd3d(body)
-  const directInit = dxvkInit.test(raw)
-  const initialized = directInit || (module === 'graphics.vkd3d' && level === 'INFO' && !vkd3d && vkd3dInit.test(nativeFunction))
-  const showVkd3d = initialized && vkd3dPublicHeader.test(raw) && (vkd3dPath.test(body) || shaderModel.test(body))
-  const knownText = (version && !version.reportedAdapter) || showVkd3d || directInit || dxvkShader.test(raw)
-    || loaderPath.test(raw) || dxvkPath.test(raw) || wineDll.test(raw)
-  // 适配器和构建证据只显示允许的摘要，不公开这类标头的任意尾部。
-  if (!knownText && !version && !vkd3d && !initialized) return
-  return { message: knownText ? raw : graphicsMessage(version, vkd3d), fields: version || vkd3d || undefined, initialized }
-}
-
-function graphicsMessage(version, vkd3d) {
-  if (version?.reportedAdapter) return `已报告图形适配器：${version.reportedAdapter}`
-  if (vkd3d) return 'VKD3D-Proton: ' + (vkd3d.reportedVersion ?? vkd3d.reportedBuild)
-  return '已报告图形设备初始化'
+  const evidence = reportedVersions(raw) || vkd3d
+  if (evidence) Object.assign(fields, evidence)
+  if (dxvkInit.test(raw) || (module === 'graphics.vkd3d' && level === 'INFO' && !vkd3d && vkd3dInit.test(nativeFunction))) {
+    fields.initializationObserved = true
+  }
 }
 
 function reportedVkd3d(body) {
@@ -150,13 +117,11 @@ function reportedVersions(raw) {
 function reportedFault(raw, record) {
   if (deviceLost(raw, record.level)) {
     // 报告 API 返回码不等于应用崩溃，保留原始等级及实际来源。
-    Object.assign(record, { module: 'graphics.gpu.device', event: 'device_lost_reported', code: 'VK_ERROR_DEVICE_LOST', level: 'ERROR', message: 'VK_ERROR_DEVICE_LOST' })
+    Object.assign(record, { module: 'graphics.gpu.device', event: 'device_lost_reported', code: 'VK_ERROR_DEVICE_LOST', level: 'ERROR' })
     return true
   }
-  const crash = wineCrash.exec(raw)
-  if (!crash) return false
-  Object.assign(record, { module: 'application.crash', event: 'runtime_crash', code: 'WINE_UNHANDLED_EXCEPTION', level: 'ERROR',
-    message: 'wine: Unhandled ' + crash[1].toLowerCase() })
+  if (!wineCrash.test(raw)) return false
+  Object.assign(record, { module: 'application.crash', event: 'runtime_crash', code: 'WINE_UNHANDLED_EXCEPTION', level: 'ERROR' })
   return true
 }
 

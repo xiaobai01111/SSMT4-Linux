@@ -15,15 +15,15 @@ pub(crate) use output::{cache_release, cache_scan};
 mod pipeline;
 pub mod profile;
 mod protocol;
-mod public_text;
 mod repeat;
 mod sinks;
 pub(super) mod storage_policy;
 
+#[doc(hidden)]
+pub use controls::strip as strip_controls;
 pub use event::{Event, valid_operation};
 pub use level::{Level, Policy, Source};
 use pipeline::Pipeline;
-pub use public_text::public_text;
 use serde_json::Value;
 use sinks::Location;
 use std::{io, time::Duration};

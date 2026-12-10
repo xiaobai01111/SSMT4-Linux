@@ -117,6 +117,7 @@ contextBridge.exposeInMainWorld('ssmt4Desktop', {
   ...(develop && databaseReady ? {
     onboarding: () => ipcRenderer.invoke('ssmt4:onboarding'),
     completeOnboarding: async (...args) => args.length ? null : ipcRenderer.invoke('ssmt4:onboarding-complete'),
+    declineOnboarding: () => ipcRenderer.send('ssmt4:onboarding-decline'),
   } : {}),
   // 仅是打开窗口时的提示；页面重载时重新读取资源状态，不用它授权恢复。
   resourceMissing: process.argv.includes('--ssmt4-resource-missing'),
