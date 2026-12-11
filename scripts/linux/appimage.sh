@@ -13,9 +13,16 @@ releases=$(build_source 'def release:
     | {asset: $asset, metadata_url: (.metadata_url | https_url), download_url: (.asset_url | asset_url($asset))};
     .appimage | {tool: (.tool | release), runtime: (.runtime | release)}' -c)
 
-# 在 Debian 12 中检查实际 ELF 依赖，避免继承构建机的 glibc 或共享库。
-image=$(docker build --platform linux/amd64 --quiet --build-arg "BASE_IMAGE=$base_image" \
-    --build-arg "APPIMAGE_RELEASES=$releases" "$scripts/appimage")
+# 宿主机用自己的网络下载并校验附件；Debian 镜像只负责工具运行环境。
+image=$(
+    # 命令替换默认不继承 errexit，下载或校验失败时不能继续调用 Docker。
+    set -e
+    context=$(mktemp -d)
+    trap 'rm -rf -- "$context"' EXIT
+    cp -- "$scripts/appimage/Dockerfile" "$context/"
+    APPIMAGE_RELEASES=$releases sh "$scripts/appimage/fetch-tools.sh" "$context" >&2
+    docker build --platform linux/amd64 --quiet --build-arg "BASE_IMAGE=$base_image" "$context"
+)
 exec docker run --rm --platform linux/amd64 --network none --user "${SSMT4_BUILD_UID:-$(id -u):$(id -g)}" \
     --mount "$(mount_bind "$payload" /payload readonly)" \
     --mount "$(mount_bind "$output" /output)" \

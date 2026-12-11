@@ -14,52 +14,83 @@ reject() {
 mkdir bin payload output pack
 # 从另一个目录调用打包器，确认清单按脚本位置而非当前目录查找。
 cp -a "$scripts"/{appimage,appimage.sh,build-sources.sh,docker-mount.sh} pack/
-# 用隔离清单验证上下文与模板参数，不依赖或拉取当前正式发行。
+# 用隔离清单和附件夹具验证两种来源，不读取当前正式发行。
+asset=verified.AppImage
+runtime=runtime-x86_64
+origin=https://packages.example.org/current
 jq '.images.debian = "registry.example.org/build/debian:12"
     | .appimage.tool.asset = "verified.AppImage"
     | .appimage.tool.asset_url = "https://packages.example.org/current/{asset}"
-    | .appimage.tool.metadata_url = "https://packages.example.org/current/metadata"' \
+    | .appimage.tool.metadata_url = "https://packages.example.org/current/metadata"
+    | .appimage.runtime.asset = "runtime-x86_64"
+    | .appimage.runtime.asset_url = "https://packages.example.org/current/{asset}"
+    | .appimage.runtime.metadata_url = "https://packages.example.org/current/runtime-metadata"' \
     "$scripts/build-sources.json" > pack/build-sources.json
-# 即使宿主安装了 Docker，离线检查也只捕获参数，不启动容器。
-export PATH="$work/bin:$PATH"
+printf 'appimagetool fixture\n' > "$asset"
+printf 'Type 2 runtime fixture\n' > "$runtime"
+release() {
+    local name=$1 digest
+    digest=$(sha256sum -- "$name" | cut -d ' ' -f 1)
+    jq -n --arg name "$name" --arg url "$origin/$name" --arg digest "sha256:$digest" \
+        '{assets: [{name: "other.AppImage"}, {name: $name, browser_download_url: $url, digest: $digest}]}'
+}
+release "$asset" > tool-metadata
+release "$runtime" > runtime-metadata
+# 使用单独的缓存，避免真实附件命中缓存后绕过错误分支。
+export PATH="$work/bin:$PATH" XDG_CACHE_HOME="$work/cache"
+cat > bin/curl <<'BASH'
+#!/usr/bin/env bash
+set -eu
+case "${*: -1}" in
+    https://packages.example.org/current/metadata) cat tool-metadata; exit ;;
+    https://packages.example.org/current/runtime-metadata) cat runtime-metadata; exit ;;
+    https://packages.example.org/current/verified.AppImage)
+        [[ ${FETCH_FAULT:-} != refetch-tool ]] || exit 99
+        file=verified.AppImage ;;
+    https://packages.example.org/current/runtime-x86_64)
+        [[ ${FETCH_FAULT:-} != reset-runtime ]] || exit 35
+        file=runtime-x86_64 ;;
+    *) exit 1 ;;
+esac
+while [[ $1 != -o ]]; do shift; done
+if [[ $file = runtime-x86_64 && ${FETCH_FAULT:-} = corrupt-runtime ]]; then
+    printf '错误内容\n' > "$2"
+else
+    cp -- "$file" "$2"
+fi
+BASH
+# 即使宿主安装了 Docker，也只核对送往构建器的文件和离线运行命令。
+# 先登记构建调用；即使夹具拒绝不完整的上下文，失败用例也能发现误调用。
+# COPY 保留文件模式，切换到普通打包用户后仍须能读取运行时。
 cat > bin/docker <<'BASH'
 #!/usr/bin/env bash
 set -eu
 if [[ $1 = build ]]; then
-    printf '%s\0' "$@" > build-args
+    context=${*: -1}
+    printf '%s\n' "$context" > build-context
+    [[ " $* " = *' --build-arg BASE_IMAGE=registry.example.org/build/debian:12 '* ]]
+    cmp -- verified.AppImage "$context/appimagetool"
+    cmp -- runtime-x86_64 "$context/appimage-runtime-x86_64"
+    [[ -x $context/appimagetool && $(stat -c %a "$context/appimage-runtime-x86_64") = 644 ]]
     printf 'fixture-image\n'
 else
-    [[ $1 = run && ${*: -4} = 'fixture-image bash /pack/appimage/build.sh 1.2.3' ]]
+    [[ $1 = run && " $* " = *' --network none '* && ${*: -4} = 'fixture-image bash /pack/appimage/build.sh 1.2.3' ]]
 fi
 BASH
-chmod +x bin/docker
-bash pack/appimage.sh payload output 1.2.3
-mapfile -d '' -t args < build-args
-# Docker 只看到 AppImage 原有上下文，镜像和解析后的远端参数经 build args 传入。
-[[ ${args[-1]} = "$work/pack/appimage" ]]
-releases=
-base=
-for ((i = 0; i < ${#args[@]} - 1; i++)); do
-    [[ ${args[i]} = --build-arg ]] || continue
-    arg=${args[i+1]}
-    if [[ $arg = APPIMAGE_RELEASES=* ]]; then
-        releases=${arg#*=}
-    elif [[ $arg = BASE_IMAGE=* ]]; then
-        base=${arg#*=}
-    fi
-done
-[[ $base = registry.example.org/build/debian:12 ]]
-asset=verified.AppImage
-url=https://packages.example.org/current/$asset
-jq -e --arg asset "$asset" --arg url "$url" '.tool == {
-    asset: $asset, download_url: $url, metadata_url: "https://packages.example.org/current/metadata"
-}' <<< "$releases" >/dev/null
-
+chmod +x bin/curl bin/docker
+# 第二个附件下载中断或校验失败时，不能让 Docker 接收部分文件。
+status=0
+FETCH_FAULT=reset-runtime bash pack/appimage.sh payload output 1.2.3 || status=$?
+[[ $status = 35 && ! -e build-context ]]
+reject env FETCH_FAULT=corrupt-runtime bash pack/appimage.sh payload output 1.2.3
+[[ ! -e build-context ]]
+# 重试复用第一次已核验的工具，无需再次下载它。
+FETCH_FAULT=refetch-tool bash pack/appimage.sh payload output 1.2.3
+[[ ! -e $(< build-context) ]]
 # 唯一附件才可提供摘要；同名异址及重复附件都不能授权下载。
-digest=sha256:$(printf 'fixture data' | sha256sum | cut -d ' ' -f 1)
-metadata=$(jq -n --arg name "$asset" --arg url "$url" --arg digest "$digest" \
-    '{assets: [{name: "other.AppImage"}, {name: $name, browser_download_url: $url, digest: $digest}]}')
-extract=(jq -er --arg asset "$asset" --arg url "$url" -f pack/appimage/release-digest.jq)
+metadata=$(< tool-metadata)
+digest=$(jq -r '.assets[1].digest' <<< "$metadata")
+extract=(jq -er --arg asset "$asset" --arg url "$origin/$asset" -f pack/appimage/release-digest.jq)
 [[ $("${extract[@]}" <<< "$metadata") = "$digest" ]]
 for mutation in '.assets[1].browser_download_url += ".wrong"' '.assets += [.assets[1]]'; do
     invalid=$(jq "$mutation" <<< "$metadata")

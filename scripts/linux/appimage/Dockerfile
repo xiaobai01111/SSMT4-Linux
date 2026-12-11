@@ -5,7 +5,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libnss3 libnspr4 libasound2 libgbm1 libxkbcommon0 libvulkan1 libegl1 libgl1 \
     && rm -rf /var/lib/apt/lists/*
 
-# 以官方发布元数据中的 SHA-256 校验工具和静态 type-2 runtime。
-ARG APPIMAGE_RELEASES
-COPY fetch-tools.sh release-digest.jq /tmp/
-RUN sh /tmp/fetch-tools.sh && rm /tmp/fetch-tools.sh /tmp/release-digest.jq
+# 附件已在宿主机按官方发布摘要校验，保留旧版 Docker 构建器可用的文件权限。
+COPY appimagetool /usr/local/bin/appimagetool
+COPY appimage-runtime-x86_64 /usr/local/share/appimage-runtime-x86_64
