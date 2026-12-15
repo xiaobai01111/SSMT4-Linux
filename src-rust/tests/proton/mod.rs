@@ -2,11 +2,13 @@
 //! 小写树迁入和业务库重建是两种不同操作：只有迁入能搬目录，两者都不得补造任务历史。
 
 mod cache;
+mod declarations;
 mod discovery;
 mod dxvk;
 mod imports;
 mod install_host;
 mod recovery;
+mod version_library;
 
 use rusqlite::Connection;
 use serde_json::Value;
@@ -29,7 +31,7 @@ fn isolated(mut command: Command, home: &Path, cwd: &Path) -> Command {
         .env_remove("STEAM_COMPAT_CLIENT_INSTALL_PATH")
         .env_remove("STEAM_COMPAT_LIBRARY_PATHS")
         .env_remove("UMU_FOLDERS_PATH")
-        .env_remove("SSMT4_PROTON_SOCKET")
+        .env_remove("SSMT4_DOWNLOAD_SOCKET")
         .current_dir(cwd);
     command
 }

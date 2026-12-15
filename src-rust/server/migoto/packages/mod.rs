@@ -1,15 +1,16 @@
 //! 发行附件由活动来源选择；下载中心管理传输，部署只读取已发布版本。
 
-mod archive;
+pub(super) mod archive;
 mod cache;
 mod github;
 mod plan;
+mod runtime;
 
 pub(crate) use super::sources::PackageSource;
 pub(crate) use cache::publish;
 pub(crate) use plan::PackagePlan;
 
-use super::{invalid, sources};
+use super::{artifacts, invalid, sources};
 use crate::server::{filesystem::UserDirs, game_install::manifest::valid_id};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -17,9 +18,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const LIBRARY: &str = "xxmi-libs";
-const MANIFEST: &str = "Manifest.json";
-const RESHADE_LIBRARY: &str = "ReShade64.dll";
+// 共享运行库身份属于导入器声明。仅历史收据测试固定旧版来源名。
+#[cfg(test)]
+pub(super) const LIBRARY: &str = "xxmi-libs";
+pub(super) const MANIFEST: &str = "Manifest.json";
 // 来源清单只选择附件，传输预算不由上游元数据放宽。
 pub(super) const ZIP_LIMIT: u64 = 64 * 1024 * 1024;
 const MANIFEST_LIMIT: u64 = 1024 * 1024;
@@ -77,7 +79,7 @@ pub(super) fn package_action(action: &str, input: impl Read, out: impl Write) ->
 }
 
 fn package_rows(data: &Path, action: &str, request: Request) -> io::Result<Vec<PackageRow>> {
-    // 离线列表不依赖活动清单；ReShade 还按随包凭据复核发布的 DLL。
+    // 离线列表不依赖活动清单，直接附件还按随包凭据复核发布的 DLL。
     match (action, request.version.as_deref()) {
         ("local", None) if valid_id(&request.source) => cache::list(data, &request.source),
         ("releases", None) => releases(data, &request.source),
@@ -87,6 +89,7 @@ fn package_rows(data: &Path, action: &str, request: Request) -> io::Result<Vec<P
 
 fn releases(data: &Path, id: &str) -> io::Result<Vec<PackageRow>> {
     let source = sources::package(data, id)?;
+    source.require_download()?;
     if let Some(pin) = source.pinned {
         let version = Version { version: pin.version, size: pin.size, published_at: pin.published_at };
         // 此来源只发布活动清单指定的固定附件，不查询其他发行。
@@ -109,7 +112,23 @@ fn request_source(data: &Path, source: &str, version: &str) -> io::Result<source
 /// 提交前只核对本地来源配置、发行标签和收据，不查询 GitHub。
 pub(crate) fn requested_install(data: &Path, source: &str, version: &str) -> io::Result<(bool, PackageSource)> {
     let source = request_source(data, source, version)?;
-    Ok((selected_installed(data, &source, version)?, source))
+    // 旧版缓存登记只补历史，不因在线接口尚未配置而强制重下。
+    let installed = selected_installed(data, &source, version)?;
+    if !installed {
+        source.require_download()?;
+    }
+    Ok((installed, source))
+}
+
+// 直接附件的正文、缓存和发布入口共用这份映射。缺失声明必须报错，不能改用普通 ZIP。
+fn direct_library(source: &str) -> io::Result<Option<&'static str>> {
+    if source == artifacts::compiler()? {
+        return artifacts::compiler_library().map(Some);
+    }
+    if source == artifacts::installer()? {
+        return artifacts::installer_library().map(Some);
+    }
+    Ok(None)
 }
 
 /// 使用入队时的选择重新对账，不重新读取可能已切换的活动清单。
@@ -122,18 +141,33 @@ pub(crate) fn receipt_present(data: &Path, key: (&str, &str)) -> io::Result<bool
     cache::present(data, key)
 }
 
-fn resolve(source: PackageSource, version: &str) -> io::Result<PackagePlan> {
-    let Some(pin) = source.pinned else { return github::release(source, version) };
+fn resolve(mut source: PackageSource, version: &str) -> io::Result<PackagePlan> {
+    if source.id == artifacts::native()? {
+        source.check(&source.id, version)?;
+        return PackagePlan::overtone(version);
+    }
+    let Some(pin) = source.pinned.take() else { return github::release(source, version) };
+    let plan = pinned_plan(source, pin)?;
+    plan.validate(&plan.source, version)?;
+    Ok(plan)
+}
+
+// 活动来源和恢复的编译器计划使用同一个构造器，避免遗漏冻结字段。
+fn pinned_plan(source: PackageSource, pin: sources::PinnedRelease) -> io::Result<PackagePlan> {
     // 附件名来自已核准的直接地址或单一发行模式。
     let (name, download_url, runtime_sha256) = match pin.direct {
         Some(direct) => (sources::direct_name(&direct.url)?.to_owned(), direct.url, Some(direct.runtime_sha256)),
         None => {
-            let name = source.patterns[0].replace(sources::marker(&source.id), sources::zip_tag(&source.id, &pin.version));
-            (name, source.urls.download_url, None)
+            let name = source
+                .patterns
+                .first()
+                .and_then(|p| sources::asset_name(p, &pin.version))
+                .ok_or_else(|| invalid("固定 ZIP 附件模板无效。"))?;
+            (name, source.github()?.download_url.clone(), None)
         }
     };
     let zip = plan::Attachment { name, size: pin.size, sha256: Some(pin.sha256) };
-    let plan = PackagePlan {
+    Ok(PackagePlan {
         source: source.id,
         repo: source.repo,
         version: pin.version,
@@ -142,9 +176,8 @@ fn resolve(source: PackageSource, version: &str) -> io::Result<PackagePlan> {
         manifest: None,
         download_url: Some(download_url),
         runtime_sha256,
-    };
-    plan.validate(&plan.source, version)?;
-    Ok(plan)
+        asset_pattern: None,
+    })
 }
 
 /// 已排队的版本使用自己的来源快照，不随清单更新或恢复重启而改选附件。
@@ -155,7 +188,8 @@ pub(crate) fn resolve_unless_cached(
 ) -> io::Result<Option<PackagePlan>> {
     let Some(selected) = selected else {
         // 旧记录只有 ID 和标签。可核对已发布缓存，但不能猜测未曾记录的仓库和附件。
-        let (installed, _) = requested_install(data, source, version)?;
+        let current = request_source(data, source, version)?;
+        let installed = selected_installed(data, &current, version)?;
         return if installed { Ok(None) } else { Err(invalid("旧排队任务未记录发行来源或附件，请重新提交下载。")) };
     };
     selected.check(source, version)?;
@@ -190,13 +224,14 @@ pub(super) fn pinned_files(data: &Path, id: &str, version: &str) -> io::Result<P
 }
 
 // 以启动快照中的固定 ZIP 对账，不重新读取可能已更新的活动资源清单。
-pub(super) fn wwmi_dx12_files(data: &Path, version: &str, expected: (u64, &[u8; 32])) -> io::Result<PathBuf> {
-    cache::downloaded(data, (sources::WWMI_DX12, version), Some(expected))
+pub(super) fn addon_files(data: &Path, (source, version): (&str, &str), expected: (u64, &[u8; 32])) -> io::Result<PathBuf> {
+    cache::downloaded(data, (source, version), Some(expected))
 }
 
 // 缓存仅返回正文目录；直接安装器最终只向会话提供固定的 64 位 DLL。
 pub(super) fn reshade_library(data: &Path, version: &str, expected: (u64, &[u8; 32])) -> io::Result<PathBuf> {
-    cache::downloaded(data, (sources::RESHADE_ADDON, version), Some(expected)).map(|files| files.join(RESHADE_LIBRARY))
+    let files = cache::downloaded(data, (artifacts::installer()?, version), Some(expected))?;
+    Ok(files.join(artifacts::installer_library()?))
 }
 
 #[cfg(test)]

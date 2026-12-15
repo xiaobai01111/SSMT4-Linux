@@ -37,7 +37,7 @@ jobs:
           persist-credentials: false
 
       - name: Test build source configuration offline
-        run: bash scripts/linux/test-build-sources.sh
+        run: bash tests/packaging/test-build-sources.sh
 
       # 后端门禁包含 release 构建，与正式发布使用同一个资源快照。
       - uses: ./.github/actions/checkout-release-resource
@@ -57,7 +57,7 @@ jobs:
           fi
           "$@" bash -e -o pipefail <<'BASH'
           export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
-          source scripts/linux/build-sources.sh
+          source scripts/build/linux/resources/build-sources.sh
           RUSTUP_DIST_SERVER=$(build_source '.rustup.dist_server | https_url')
           export RUSTUP_DIST_SERVER
           if ! command -v rustup >/dev/null; then
@@ -75,7 +75,7 @@ jobs:
           fi
           rustup toolchain install stable --profile minimal --no-self-update --component rustfmt --component clippy
           rustup default stable
-          node scripts/check-backend.mjs
+          node tests/check-backend.mjs
           BASH
 
       - name: Upload backend reports

@@ -70,7 +70,7 @@ impl Command<'_> {
     pub(super) fn checked_args(&self) -> io::Result<Value> {
         let args: Value = serde_json::from_str(self.args.get())?;
         // 禁止无参操作静默吞掉字段，避免调用方误以为筛选条件已经生效。
-        let no_args = ["logFiles", "flush", "liveStart", "liveStop", "storagePolicy"].contains(&self.action.as_str());
+        let no_args = ["logFiles", "flush", "liveStart", "liveStop", "storagePolicy", "storagePolicyForm"].contains(&self.action.as_str());
         if no_args && args.as_object().is_some_and(|object| !object.is_empty()) {
             return Err(invalid("无参诊断操作不能携带其他字段"));
         }
@@ -141,9 +141,14 @@ impl Logger {
 
 // 写者继续使用启动时的磁盘策略；新游戏会话可读取刚保存的开关。
 fn storage_action(action: &str, args: Value) -> io::Result<Value> {
+    if action == "setStoragePolicy" {
+        let policy: StoragePolicy = serde_json::from_value(args)?;
+        return Ok(policy.save()?.control_value());
+    }
     match action {
+        // 普通读取保持旧回执，设置表单额外取得本次写者的限制。
         "storagePolicy" => Ok(StoragePolicy::load()?.control_value()),
-        "setStoragePolicy" => Ok(serde_json::from_value::<StoragePolicy>(args)?.save()?.control_value()),
+        "storagePolicyForm" => Ok(StoragePolicy::load()?.form()),
         _ => history(action, args),
     }
 }

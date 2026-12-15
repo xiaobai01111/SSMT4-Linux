@@ -24,6 +24,7 @@ use url::Url;
 
 pub(super) use catalog::catalog;
 pub(super) use config::Config;
+pub(super) use config::check_game as validate_game;
 pub(super) use download::{DownloadRequest, download};
 pub(super) use files::details;
 

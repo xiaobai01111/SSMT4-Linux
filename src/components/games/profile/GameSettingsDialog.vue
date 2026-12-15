@@ -12,7 +12,8 @@ import AppIcon from '@/components/icons/AppIcon.vue'
 import type { GameInstallStatus, GameResource } from '@/desktop/bridge'
 import { showMessage, type FeedbackHandle } from '@/features/feedback/notifications'
 import GameProfilePortrait from '@/components/games/profile/GameProfilePortrait.vue'
-import { describeInstalledVersion } from '@/features/games/install-version'
+import GameEntryConflict from '@/components/games/GameEntryConflict.vue'
+import { describeInstalledVersion } from '@/features/games/installVersion'
 import type { GameProfile } from '@/features/games/profile'
 
 const t = useUiText()
@@ -49,8 +50,23 @@ const sections = [
   { id: 'install', label: 'game.settings.installTab' },
 ] as const
 const active = ref<(typeof sections)[number]['id']>(props.initialSection)
-const { draft, synchronized, readNotice, loading, saving, saveBlocked, loadFailed, load, save, reset, importFile, copy, download } =
+const { draft, synchronized, readNotice, loading, saving, saveBlocked, saveConflict, loadFailed, load, save, reset, importFile, copy, download, bindEntry } =
   useGameProfile(props.game, showReceipt)
+// 导入、重新关联和更正入口都以刷新后的登记为准。游戏配置页已有自己的路径查询。
+const { conflict } = useGameLaunchPaths(() => {
+  const { game, status } = props
+  if (active.value !== 'install' || !game || status?.gameId !== game.id || status.installed || props.readError) return
+  return { gameId: game.id, imported: status.imported, executable: draft.value.launch.executable,
+    mode: draft.value.runtime.mode, compareOnly: true }
+})
+
+function restoreEntry() {
+  // 只更新草稿。用户仍可检查其他未保存编辑，或取消并保留原来的自定义主程序。
+  draft.value.launch.executable = ''
+  active.value = 'launch'
+  showReceipt('game.import.autoEntryDraft', 'info')
+}
+
 watch(saving, pending => {
   if (!pending) return
   saveReceipt?.close()
@@ -73,6 +89,11 @@ const installation = computed(() => {
 const resetScope = ref<keyof GameProfile | 'all' | null>(null)
 const profileSection = computed(() => active.value === 'install' ? null : active.value)
 const importing = ref(false)
+// 保存冲突时仍允许导出草稿，只有明确放弃当前编辑才会重新加载。
+useFeedbackNotice(() => active.value !== 'install' && saveConflict.value ? {
+  type: 'warning', title: t('game.settings.title'), text: t('game.profile.conflict'), persistent: true, dismissible: false,
+  action: { label: t('game.profile.reload'), run: load, disabled: () => loading.value || importing.value },
+} : undefined)
 // 安装管理独立于配置草稿；切换分类也要丢弃原分类的恢复确认。
 watch(active, () => { resetScope.value = null })
 
@@ -121,13 +142,19 @@ onMounted(() => dialog.value?.showModal())
       </header>
       <section :key="active" class="editor-content" aria-labelledby="editor-chapter" :inert="saving">
         <GameInstallSettings v-if="active === 'install'" :game-id="game?.id" :game-name="draft.info.displayName.trim() || game?.name"
-          :status="status" :read-error="readError" :reading="reading" :refresh="refresh" :start-launcher="startLauncher" :launcher-busy="launcherBusy" />
+          :bind-entry="bindEntry" :entry-conflict="!!conflict"
+          :status="status" :read-error="readError" :reading="reading" :refresh="refresh" :start-launcher="startLauncher" :launcher-busy="launcherBusy">
+          <template #entry>
+            <GameEntryConflict v-if="conflict" :conflict="conflict" @restore="restoreEntry" />
+          </template>
+        </GameInstallSettings>
         <p v-else-if="loading" role="status">{{ t('game.common.loading') }}</p>
         <template v-else-if="!loadFailed">
           <GameInfoSettings v-if="active === 'info'" v-model="draft.info" :game="game"
             :install-label="installation.label" :install-text="installation.text" :launcher-status="installation.launcher" />
           <GameLaunchSettings v-else-if="active === 'launch'" v-model="draft.launch" :game-id="game?.id"
-            :info="draft.info" :runtime="draft.runtime" :synchronized="synchronized" :installation="status?.installed" :imported="status?.imported" @receipt="showReceipt" />
+            :info="draft.info" :runtime="draft.runtime" :synchronized="synchronized" :installation="status?.installed" :imported="status?.imported"
+            @restore-entry="restoreEntry" @receipt="showReceipt" />
           <GameRuntimeSettings v-else v-model="draft.runtime" />
         </template>
       </section>
@@ -145,8 +172,8 @@ onMounted(() => dialog.value?.showModal())
           <details v-if="!loading && !loadFailed" ref="tools" class="editor-tools" :inert="saving">
             <summary class="btn btn-sm">{{ t('game.settings.tools') }} ▴</summary>
             <div class="tool-menu" @click="tools?.removeAttribute('open')">
-              <button type="button" :disabled="importing" @click="picker?.click()">{{ t('game.settings.importJson') }}</button>
-              <button type="button" @click="download">{{ t('game.settings.exportJson') }}</button>
+              <button type="button" :disabled="importing" @click="picker?.click()">{{ t('game.settings.importProfile') }}</button>
+              <button type="button" @click="download">{{ t('game.settings.exportProfile') }}</button>
               <button type="button" @click="copy">{{ t('game.settings.copyProfile') }}</button>
               <hr />
               <button type="button" @click="resetScope = profileSection">{{ t('game.settings.resetSection') }}</button>
@@ -154,7 +181,7 @@ onMounted(() => dialog.value?.showModal())
               <small>{{ t('game.settings.sharingHint') }}</small>
             </div>
           </details>
-          <input ref="picker" type="file" hidden accept=".json,application/json" :aria-label="t('game.settings.importJson')" @change="importSelection" />
+          <input ref="picker" type="file" hidden accept=".toml,application/toml,.json,application/json" :aria-label="t('game.settings.importProfile')" @change="importSelection" />
           <span class="editor-message">{{ t('game.settings.localOnly') }}</span>
           <form method="dialog"><button class="btn btn-sm" :disabled="saving">{{ t('game.common.cancel') }}</button></form>
           <button v-if="!loadFailed" type="button" class="btn btn-sm btn-primary" :disabled="importing || loading || saving || saveBlocked" @click="save">{{ t(saving ? 'game.settings.saving' : 'game.settings.save') }}</button>

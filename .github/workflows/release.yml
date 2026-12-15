@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends build-essential gcc-multilib libvulkan-dev pkg-config
-          source scripts/linux/build-sources.sh
+          source scripts/build/linux/resources/build-sources.sh
           RUSTUP_DIST_SERVER=$(build_source '.rustup.dist_server | https_url')
           export RUSTUP_DIST_SERVER
           rustup toolchain install stable --profile minimal --no-self-update
@@ -72,14 +72,14 @@ jobs:
           npm install --global "$(node -p 'require("./package.json").packageManager')"
           pnpm install --frozen-lockfile
           pnpm generate
-          archive=$(bash scripts/linux/package-release.sh "$RUNNER_TEMP")
+          archive=$(bash scripts/build/release/package-release.sh "$RUNNER_TEMP")
           smoke=$(mktemp -d)
           trap 'rm -rf -- "$smoke"' EXIT
           tar -xzf "$archive" -C "$smoke"
-          bash scripts/linux/check-launcher.sh "$smoke"/*/SSMT4-Linux "${SSMT4_RELEASE_TAG#v}"
+          bash tests/packaging/check-launcher.sh "$smoke"/*/SSMT4-Linux "${SSMT4_RELEASE_TAG#v}"
           printf 'archive=%s\n' "$archive" >> "$GITHUB_OUTPUT"
 
-      - name: Publish GitHub Release
+      - name: Create draft for verified local release assets
         env:
           GH_TOKEN: ${{ github.token }}
           ARCHIVE: ${{ steps.package.outputs.archive }}
@@ -90,5 +90,6 @@ jobs:
           if [[ ${SSMT4_RELEASE_TAG%%+*} == *-* ]]; then
             options+=(--prerelease)
           fi
-          gh release create "$SSMT4_RELEASE_TAG" "$ARCHIVE" --repo "$GITHUB_REPOSITORY" \
+          # 轻量桌面包先进入草稿。维护者补齐本地验签后的附件并核对清单后再决定公开。
+          gh release create "$SSMT4_RELEASE_TAG" "$ARCHIVE" --draft --repo "$GITHUB_REPOSITORY" \
             --title "$SSMT4_RELEASE_TAG" --verify-tag --notes-file "$NOTES" "${options[@]}"

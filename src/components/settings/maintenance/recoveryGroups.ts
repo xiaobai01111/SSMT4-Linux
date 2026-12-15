@@ -1,11 +1,11 @@
 import type { MetadataItem, MetadataStatus } from '@/desktop/bridge'
 import type { MetadataBrowserOfflineResult } from '@/desktop/metadata'
-import { isResourceBusy } from '@/shared/metadata-status'
-import { browserSourceDigest, isBrowserSourceWaiting } from './recoveryBrowserSource'
+import { isResourceBusy } from '@/shared/metadataStatus'
+import { isBrowserSourceWaiting } from './recoveryBrowserSource'
 
 export type RecoveryGroupId = 'core' | 'config' | 'games' | 'components' | 'browser' | 'other'
 export type RecoveryIcon = 'shield' | 'settings' | 'grid' | 'cpu' | 'link' | 'box'
-export type ConsistencyState = 'healthy' | 'attention' | 'waiting' | 'pendingPlan' | 'partialPrivate' | 'empty'
+export type ConsistencyState = NonNullable<MetadataStatus['consistency']>
 
 export interface RecoveryHealthSummary {
   totalCount: number
@@ -176,15 +176,9 @@ function clusterByKind(items: MetadataItem[]): RecoveryKindCluster[] {
   return [...buckets.values()].sort((left, right) => Number(right.attentionCount > 0) - Number(left.attentionCount > 0))
 }
 
-// 来源级缺测没有逐项身份；保留来源标识诊断，不混入可同步清单。
-function isUnobservedBrowserSource(item: MetadataItem) {
-  return item.kind === 'browser' && item.state === 'runtime-pending' && item.generation === 0
-    && !item.receiptState && !item.receiptGroup && !item.actions.length
-}
-
 function addWaitingSource(sources: Map<string, Set<string>>, item: MetadataItem) {
   if (item.state !== 'runtime-pending') return
-  const digest = browserSourceDigest(item)
+  const digest = item.browserSource
   if (!digest) return
   // 同一来源的不同 Chromium 记录共用一次读回，但技术详情仍展示各角色。
   const kinds = sources.get(digest)
@@ -210,16 +204,13 @@ export function buildRecoveryGroups(items: MetadataItem[]) {
     core: [], config: [], games: [], components: [], browser: [], other: [],
   }
   for (const item of items) {
-    if (isUnobservedBrowserSource(item)) {
+    // 未观测来源只有等待提示，没有可展示的逐项明细。
+    if (item.unobservedBrowser) {
       pendingBrowserSources.push(item.key)
       continue
     }
     addWaitingSource(browserSources, item)
-    // 启动后尚未复查时，缓存报告仍可能把凭据写成「无法校验」。
-    const displayed = item.kind === 'credential' && item.state !== 'excluded'
-      ? { ...item, state: 'excluded', reason: 'dataRecovery.reason.credentialExcluded' }
-      : item
-    partitioned[resolveGroupId(item.kind)].push(displayed)
+    partitioned[resolveGroupId(item.kind)].push(item)
   }
   const groups: RecoveryGroup[] = []
   for (const spec of groupSpecs) {
@@ -276,20 +267,8 @@ function resolveLatestCheck(report: MetadataStatus): Pick<RecoveryHealthSummary,
   return { latestCheckAt: null, latestCheckSource: null }
 }
 
-// 待办、重建预览与异常条目都会降低数据健康度，不能仅凭普通运行模式判定一致。
-function resolveConsistency(
-  report: MetadataStatus,
-  metrics: { protectedCount: number, attentionCount: number, waitingCount: number, settledPartial: boolean },
-): ConsistencyState {
-  if (report.pending) return 'pendingPlan'
-  if (metrics.attentionCount > 0 || report.rebuild || report.browserProfileRebuild || report.mode === 'recovery') return 'attention'
-  if (metrics.waitingCount > 0) return 'waiting'
-  if (metrics.settledPartial) return 'partialPrivate'
-  return metrics.protectedCount > 0 ? 'healthy' : 'empty'
-}
-
 // 汇总数据健康指标，严格区分“应用运行模式”与“数据一致性状态”。
-export function summarizeRecoveryHealth(report: MetadataStatus, { groups, pendingBrowserSources, browserSources }: RecoveryInventory, settledPartial: boolean): RecoveryHealthSummary {
+export function summarizeRecoveryHealth(report: MetadataStatus, { groups, pendingBrowserSources, browserSources }: RecoveryInventory): RecoveryHealthSummary {
   const items = groups.flatMap(group => group.items)
   const excludedCount = items.filter(item => item.state === 'excluded').length
   const protectedCount = items.length - excludedCount
@@ -297,7 +276,9 @@ export function summarizeRecoveryHealth(report: MetadataStatus, { groups, pendin
   const consistentCount = items.filter(item => item.state === 'consistent' && !item.receiptState).length
   const attentionCount = groups.reduce((sum, group) => sum + group.attentionCount, 0)
   const waitingCount = items.reduce((sum, item) => sum + Number(isResourceBusy(item)), pendingBrowserSources.length + browserSources.size)
-  const consistency = resolveConsistency(report, { protectedCount, attentionCount, waitingCount, settledPartial })
+  // 老宿主缺少结论时保持警示。页面独立的启动故障仍在当前窗口提示。
+  const warning = report.startupNotices?.length && report.consistency !== 'pendingPlan'
+  const consistency = warning ? 'attention' : report.consistency ?? 'attention'
   return {
     totalCount: items.length, protectedCount, consistentCount, attentionCount, waitingCount, excludedCount,
     consistency, ...resolveLatestCheck(report),

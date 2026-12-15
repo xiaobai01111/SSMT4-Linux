@@ -2,6 +2,7 @@
 use super::{
     Source, Step, browser, configuration, invalid, is_retired_kind, pending, portable, rebuild_id, resources, save, scan, sql, state,
 };
+use crate::server::metadata::rebuild_receipt::display_time;
 use crate::{UiIssue, server::filesystem::ensure_writable_mount};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -174,7 +175,11 @@ fn item_progress(db: &Connection, phase: Phase, publishing: bool) -> io::Result<
 
 fn settled(db: &Connection) -> io::Result<Option<Progress>> {
     // 没有待办时仅用最终回执；不重新读取源来重写已结算的确认。
-    Ok(state::<Receipt<String>>(db, LAST)?.map(|receipt| Progress {
+    let Some(receipt) = state::<Receipt<String>>(db, LAST)? else { return Ok(None) };
+    if receipt.items.is_empty() {
+        return Err(invalid("恢复结算回执缺少项目"));
+    }
+    Ok(Some(Progress {
         scope: "items",
         phase: Phase::Settled,
         items: receipt
@@ -182,12 +187,12 @@ fn settled(db: &Connection) -> io::Result<Option<Progress>> {
             .into_iter()
             .map(|(kind, key)| {
                 let private_fields_unverified = kind == configuration::GAME && receipt.unverified_games.contains(&key);
-                let source = (kind == configuration::HOME && receipt.portable).then_some(portable::SOURCE);
+                let source = portable_source(&kind, &key, receipt.portable);
                 Readback { kind, key, verified: true, private_fields_unverified, source }
             })
             .collect(),
         blocker: None,
-        settled_at: Some(receipt.at),
+        settled_at: Some(display_time(receipt.at)?),
     }))
 }
 
@@ -224,6 +229,11 @@ fn pending_items(db: &Connection, publishing: bool) -> io::Result<Vec<Readback>>
     Ok(items)
 }
 
+fn portable_source(kind: &str, key: &str, portable: bool) -> Option<&'static str> {
+    // 只有全局首页设置来自可移植包，其他项目不能沿用整批的来源标记。
+    (kind == configuration::HOME && key == configuration::HOME_KEY && portable).then_some(portable::SOURCE)
+}
+
 impl Readback {
     fn from_row(row: &rusqlite::Row<'_>, kind: &str, publishing: bool) -> io::Result<Self> {
         let verified = verified(row, kind, publishing)?;
@@ -231,7 +241,8 @@ impl Readback {
         let key: String = row.get(1).map_err(sql)?;
         let id: String = row.get(4).map_err(sql)?;
         // 来源只显示宿主为可移植设置构造的 ID，不渲染凭据本身。
-        let source = (kind == configuration::HOME && id == scan::id(kind, &key, portable::SOURCE)).then_some(portable::SOURCE);
+        let from_package = kind == configuration::HOME && id == scan::id(kind, &key, portable::SOURCE);
+        let source = portable_source(kind, &key, from_package);
         Ok(Self { kind: kind.into(), key, verified, private_fields_unverified, source })
     }
 }

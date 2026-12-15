@@ -1,4 +1,5 @@
 //! 只投影最近一次检查的类别和状态；导出同一正文，从不采集现场或重新执行检查。
+mod window;
 use super::{
     DIAGNOSTIC_EXPORT_INPUT_LIMIT, browser, business_db, configuration, directory_imports, fixed::Store, game_files, installs, invalid,
     personal, resources, sql,
@@ -16,6 +17,7 @@ use std::{
     path::Path,
 };
 use uuid::{Uuid, Variant};
+pub(super) use window::{window_preview, window_save};
 
 // 回执、公开正文和宿主请求分别设限；导出还需要目录身份等额外字段。
 const CACHE_LIMIT: usize = 4 * 1024 * 1024;
@@ -199,16 +201,23 @@ fn report_text(report: &DiagnosticReport) -> serde_json::Result<String> {
 }
 
 // 公开状态不返回本地错误原文，也不因读取缓存失败而触发扫描。
-pub(super) fn preview() -> io::Result<Value> {
+fn current() -> io::Result<(DiagnosticReport, String)> {
     let receipt = match Store::existing_cached() {
         Ok(Some(store)) => latest(&store.db).unwrap_or(ReceiptSummary::Unavailable {}),
         Ok(None) => ReceiptSummary::MissingStore {},
         Err(_) => ReceiptSummary::Unavailable {},
     };
-    let text = report_text(&DiagnosticReport { schema_version: SCHEMA_VERSION, receipt })?;
+    let report = DiagnosticReport { schema_version: SCHEMA_VERSION, receipt };
+    let text = report_text(&report)?;
     if text.len() > TEXT_LIMIT {
         return Err(invalid("诊断摘要过长"));
     }
+    Ok((report, text))
+}
+
+// 保持既有命令行协议，窗口预览另带本次选择的编号。
+pub(super) fn preview() -> io::Result<Value> {
+    let (_, text) = current()?;
     Ok(json!({ "text": text }))
 }
 
@@ -285,14 +294,18 @@ fn save_failure() -> io::Error {
 }
 
 // 宿主选定后目录仍可能被移走；打开的句柄必须匹配原目录身份。
-fn export_directory(request: &ExportRequest) -> io::Result<File> {
-    let path = Path::new(&request.directory);
-    if !path.is_absolute() || request.directory.split('/').any(|part| matches!(part, "." | "..")) {
+fn selected(directory: &str) -> io::Result<File> {
+    let path = Path::new(directory);
+    if !path.is_absolute() || directory.split('/').any(|part| matches!(part, "." | "..")) {
         return Err(invalid_export());
     }
+    open_existing(path).map_err(|_| save_failure())
+}
+
+fn export_directory(request: &ExportRequest) -> io::Result<File> {
     let expected = (decimal(&request.device)?, decimal(&request.inode)?);
     // 路径用于打开，而不是用于判断目录自用户确认以来是否仍是原对象。
-    let dir = open_existing(path).map_err(|_| save_failure())?;
+    let dir = selected(&request.directory)?;
     let meta = dir.metadata().map_err(|_| save_failure())?;
     if (meta.dev(), meta.ino()) != expected {
         return Err(save_failure());
@@ -300,7 +313,7 @@ fn export_directory(request: &ExportRequest) -> io::Result<File> {
     Ok(dir)
 }
 
-fn export_request(input: impl Read) -> io::Result<ExportRequest> {
+fn export_request<T: serde::de::DeserializeOwned>(input: impl Read) -> io::Result<T> {
     // 多留一字节识别截断，不能把超长请求的有效前缀视为完整输入。
     let mut bytes = Vec::new();
     input.take(DIAGNOSTIC_EXPORT_INPUT_LIMIT as u64 + 1).read_to_end(&mut bytes).map_err(|_| invalid_export())?;
@@ -311,16 +324,20 @@ fn export_request(input: impl Read) -> io::Result<ExportRequest> {
 }
 
 pub(super) fn export(input: impl Read) -> io::Result<Value> {
-    let request = export_request(input)?;
+    let request: ExportRequest = export_request(input)?;
     validate_report(&request.text)?;
     let name = export_name(&request.id)?;
     let dir = export_directory(&request)?;
+    let status = publish(&dir, &name, &request.text)?;
+    Ok(json!({ "status": status }))
+}
+
+fn publish(dir: &File, name: &str, text: &str) -> io::Result<&'static str> {
     // 目录在核对前已固定，名称由 UUID 派生；发布不替换任何既有条目。
     // 文件已发布但目录未同步时必须保留独立结果，不能诱导覆盖重试。
-    let status = match write_new_at(&dir, name.as_ref(), |file| file.write_all(request.text.as_bytes())) {
-        Ok(()) => "saved",
-        Err(error) if published_unsynced(&error) => "publishedUnsynced",
-        Err(_) => return Err(save_failure()),
-    };
-    Ok(json!({ "status": status }))
+    match write_new_at(dir, name.as_ref(), |file| file.write_all(text.as_bytes())) {
+        Ok(()) => Ok("saved"),
+        Err(error) if published_unsynced(&error) => Ok("publishedUnsynced"),
+        Err(_) => Err(save_failure()),
+    }
 }

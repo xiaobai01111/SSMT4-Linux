@@ -1,46 +1,93 @@
-//! Mod 偏好按保存格式校验，并区分原值缺失和前端展示时补齐的默认值。
-//! 只有字段、数目和值类型都符合协议才可作可信恢复载荷。
+//! 同一个运行声明提供首次使用的默认值及旧档案的有效选项。
 use super::{bad_record, object};
-use serde_json::Value;
-use std::io;
+use crate::server::filesystem::{runtime, runtime::bundled_runtime};
+use serde::Deserialize;
+use serde_json::{Map, Value};
+use std::{collections::BTreeMap, io};
 
-// 枚举值必须与桌面 Mod 持久化协议相同；未知扩展不能按默认值接受。
-const ENUMS: [(&str, &[&str]); 4] = [
-    ("defaultFilter", &["all", "enabled", "disabled"]),
-    ("localSort", &["name", "status"]),
-    ("defaultRemoteSource", &["gamebanana", "github"]),
-    ("defaultRemoteSort", &["latest", "downloads", "likes"]),
-];
-// 五个开关必须显式存在，即使当前 UI 能推导出同样的默认状态。
-const FLAGS: [&str; 5] = ["showModDetails", "autoEnableOnImport", "confirmBatchDisable", "autoEnableRemoteInstall", "organizeByCategory"];
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Policy {
+    defaults: Map<String, Value>,
+    options: BTreeMap<String, Vec<String>>,
+}
 
+impl Policy {
+    fn load() -> io::Result<Self> {
+        let policy: Self = runtime("modPreferences")?;
+        if !policy.has_settings() || !policy.consistent() {
+            return Err(io::Error::other("modPreferences 的默认值与选项声明不匹配"));
+        }
+        Ok(policy)
+    }
+
+    // 布尔型默认值会直接用于导入操作，且旧记录由同一控制字段保护。
+    fn has_settings(&self) -> bool {
+        let import_enabled = self.defaults.get("autoEnableOnImport");
+        import_enabled.is_some_and(Value::is_boolean)
+    }
+
+    // 每个默认值本身也是合法存储值，枚举配置必须引用对应字段。
+    fn consistent(&self) -> bool {
+        self.options.keys().all(|key| self.string_default(key)) && self.defaults.iter().all(|(key, value)| self.accepts(key, value))
+    }
+
+    fn string_default(&self, key: &str) -> bool {
+        let default = self.defaults.get(key);
+        default.is_some_and(Value::is_string)
+    }
+
+    // 字符串字段只有显式登记的可保存值，缺失值不会被回填为默认值。
+    fn accepts(&self, key: &str, value: &Value) -> bool {
+        let default = self.defaults.get(key);
+        match default {
+            Some(Value::Bool(_)) => value.is_boolean(),
+            Some(Value::String(_)) => self.option_selected(key, value),
+            _ => false,
+        }
+    }
+
+    fn option_selected(&self, key: &str, value: &Value) -> bool {
+        let options = self.options.get(key);
+        options.zip(value.as_str()).is_some_and(|(items, text)| items.iter().any(|item| item == text))
+    }
+}
+
+pub(in crate::server::metadata::browser) fn defaults() -> io::Result<Value> {
+    Ok(Value::Object(Policy::load()?.defaults))
+}
+
+// 档案恢复必须核对原记录的字段集，不按界面草稿规则补齐。
 pub(super) fn validate(value: &Value, envelope_fields: usize) -> io::Result<()> {
-    let preferences = &value["preferences"];
-    let fields = object(preferences)?;
-    if envelope_fields != 2 || fields.len() != ENUMS.len() + FLAGS.len() {
+    let policy = Policy::load()?;
+    let fields = object(&value["preferences"])?;
+    if envelope_fields != 2 || fields.len() != policy.defaults.len() || !fields.iter().all(|(key, value)| policy.accepts(key, value)) {
         return Err(bad_record());
     }
-    validate_enums(preferences)?;
-    validate_flags(preferences)
+    Ok(())
 }
 
-// 避免使用界面的兼容枚举或别名转换，保留已验证的原值。
-fn validate_enums(preferences: &Value) -> io::Result<()> {
-    for (key, allowed) in ENUMS {
-        let candidate = preferences[key].as_str();
-        if !candidate.is_some_and(|text| allowed.contains(&text)) {
-            return Err(bad_record());
-        }
+// 运行声明可调整默认值，已有记录的格式与选项需要跨版本保留。
+pub(in crate::server) fn validate_runtime_preferences() -> io::Result<()> {
+    let candidate = Policy::load()?;
+    let bundled: Policy = bundled_runtime("modPreferences")?;
+    if !candidate.preserves(&bundled) {
+        return Err(io::Error::other("modPreferences 与随包偏好记录的格式不兼容"));
     }
     Ok(())
 }
 
-// 即使类型可被 JS 强制转换，也不接受字符串或数字形式的开关。
-fn validate_flags(preferences: &Value) -> io::Result<()> {
-    for key in FLAGS {
-        if !preferences[key].is_boolean() {
-            return Err(bad_record());
-        }
+impl Policy {
+    // 允许修改每个字段的默认选择，既有记录仍按原字段数量读取。
+    fn preserves(&self, existing: &Self) -> bool {
+        self.defaults.len() == existing.defaults.len()
+            && existing.defaults.iter().all(|(key, value)| self.accepts(key, value))
+            && existing.options.iter().all(|(key, items)| self.retains_options(key, items))
     }
-    Ok(())
+
+    // 至少保留随包可保存的枚举项，避免旧档案因资源同步变成不可用。
+    fn retains_options(&self, key: &str, existing: &[String]) -> bool {
+        let choices = self.options.get(key);
+        choices.is_some_and(|available| existing.iter().all(|value| available.contains(value)))
+    }
 }

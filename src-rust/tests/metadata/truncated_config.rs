@@ -242,7 +242,10 @@ fn truncated_game_only_settles_public_fields_and_no_source_never_recovers_defaul
         assert_eq!(settled["planProgress"]["phase"], "settled");
         assert!(!settled.to_string().contains("game-sensitive-fixture"));
         assert_eq!(h.json(CHECK)?["planProgress"], settled["planProgress"]);
-        assert_eq!(read_fixture(&live)?, valid.as_bytes());
+        assert_eq!(read_fixture(&live)?, b"version = 3\ngame_id = \"sample\"\nquality = \"high\"\n");
+        if source == "backup" {
+            assert_eq!(read_fixture(live.with_extension("bak"))?, valid.as_bytes());
+        }
         assert_eq!(read_fixture(h.conf())?, global);
         check_original(&live, inode, cut.as_bytes())?;
     }

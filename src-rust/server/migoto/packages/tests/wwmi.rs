@@ -3,7 +3,7 @@
 use super::*;
 use crate::server::{download::MemberPlan, migoto::downloads::Frozen};
 
-const ORIGINAL_ID: &str = sources::WWMI_DX12;
+const ORIGINAL_ID: &str = "wwmi-dx12";
 const ORIGINAL_PACKAGE: &str = r#"
 [[sources]]
 id = "wwmi-dx12"
@@ -15,14 +15,13 @@ x86_64 = ["wwmi-dx12-{version}.zip"]
 "#;
 const RUNTIME_HASH: [u8; 32] = [3; 32];
 
-// 原版绑定正式游戏 ID；旧 RT-only 夹具使用不同 ID，以验证兼容性。
-fn original_mapping() -> String {
-    let game = WWMI.replace("waves-fixture", "wuthering-waves");
-    format!("{game}{WWMI_STATUS}[sources.wwmi_dx12]\npackage = '{ORIGINAL_ID}'\nruntime_sha256 = '{}'\n", hex(RUNTIME_HASH))
+// 原版和 RT 状态沿用同一条测试游戏登记，两者的能力仍然独立。
+pub(super) fn original_mapping() -> String {
+    format!("{WWMI}{WWMI_STATUS}[sources.wwmi_dx12]\npackage = '{ORIGINAL_ID}'\nruntime_sha256 = '{}'\n", hex(RUNTIME_HASH))
 }
 
 // 运行时摘要来自游戏映射，ZIP 摘要来自单独的下载来源。
-fn original_package(size: u64, digest: [u8; 32]) -> String {
+pub(super) fn original_package(size: u64, digest: [u8; 32]) -> String {
     format!(
         "{ORIGINAL_PACKAGE}[sources.pinned]\nversion = '{TAG}'\nsize = {size}\nsha256 = '{}'\npublished_at = '{PUBLISHED_AT}'\n",
         hex(digest)
@@ -38,6 +37,7 @@ fn wwmi_original_maps_only_the_registered_game_and_retains_rt_and_project_bunny_
     let all = format!("{mapping}{original}{ZZMI}{DLL}{bunny}");
     let importers = serde_json::to_value(sources::parse_importers(all.as_bytes())?)?;
     assert_eq!(importers.as_array().map(Vec::len), Some(2));
+    assert_eq!(importers[0]["gameId"], "waves-fixture");
     assert_eq!(
         importers[0]["wwmiDx12"],
         json!({"package":ORIGINAL_ID,"version":TAG,"size":42,"sha256":hex([1; 32]),"runtimeSha256":hex(RUNTIME_HASH)})
@@ -52,17 +52,81 @@ fn wwmi_original_maps_only_the_registered_game_and_retains_rt_and_project_bunny_
     let changed = serde_json::to_value(changed)?;
     let stale_pin = changed[1]["dx12"].get("package");
     assert!(stale_pin.is_none());
-    // 错误的游戏、包映射或发行规则均拒绝整份清单。
+    // 移除 RT 状态，确保游戏绑定和导入器身份由原版映射自身校验。
+    let original_only = all.replace(WWMI_STATUS, "");
     for (bad, reason) in [
         (mapping.clone(), "缺少独立的发行包来源"),
-        (all.replace("wuthering-waves", "other"), "原版游戏或发行包映射无效"),
-        (all.replace(WWMI_STATUS, "").replace("id = \"wwmi\"", "id = \"other\""), "原版游戏或发行包映射无效"),
+        (original_only.replace("game_id = \"waves-fixture\"", ""), "原版游戏或发行包映射无效"),
+        (original_only.replace("id = \"wwmi\"", "id = \"xxmi-libs\""), "公共库不能登记游戏"),
+        (format!("{mapping}{DLL}{original}"), "ProjectBunny DX12"),
         (all.replace("package = 'wwmi-dx12'", "package = 'wwmi-dx12-rt'"), "原版游戏或发行包映射无效"),
+        (all.replace("package = 'wwmi-dx12'", "package = 'projectbunny'"), "原版游戏或发行包映射无效"),
+        (all.replace("package = 'wwmi-dx12'", "package = 'unknown'"), "原版游戏或发行包映射无效"),
+        (format!("{mapping}reshade = 'reshade-addon'\n{original}"), "缺少完整附加组件发行包"),
+        (format!("{mapping}reshade = 'other'\n{original}"), "原版游戏或发行包映射无效"),
         (all.replace("lekarsenten/wwmi-dx12", "other/wwmi-dx12"), "固定的官方 ZIP"),
         (all.replace("wwmi-dx12-{version}.zip", "wwmi-dx12-{tag}.zip"), "固定的官方 ZIP"),
     ] {
         rejects(sources::parse_importers(bad.as_bytes()), reason)?;
     }
+    Ok(())
+}
+
+#[test]
+fn wwmi_original_follows_the_active_game_binding() -> anyhow::Result<()> {
+    use crate::server::{database::Database, migoto::for_check};
+
+    let data = tempfile::tempdir()?;
+    let path = manifest(data.path())?;
+    let db = Database::open_at(&data.path().join("db.sqlite3"))?;
+    let db = db.read_connection()?;
+    let lookup = |game: &str| for_check((db, game), data.path());
+    let active = format!("{}{}", original_mapping(), original_package(42, [1; 32]));
+    write_manifest(&path, &active)?;
+    let (before, _) = lookup("waves-fixture")?.context("未找到初始映射")?;
+    let pin = before.wwmi_dx12.context("初始映射缺少原版发行包")?;
+    // 在同一数据库中只修改活动清单。旧游戏和无关游戏都不能继承绑定。
+    write_manifest(&path, active.replace("waves-fixture", "aurora-test"))?;
+    let (after, _) = lookup("aurora-test")?.context("未找到重新绑定的导入器")?;
+    assert_eq!(after.id, "wwmi");
+    assert_eq!(after.game_id, "aurora-test");
+    assert_eq!(serde_json::to_value(after.wwmi_dx12)?, serde_json::to_value(pin)?);
+    assert!(lookup("waves-fixture")?.is_none());
+    assert!(lookup("unrelated")?.is_none());
+    Ok(())
+}
+
+#[test]
+fn wwmi_original_rejects_invalid_or_ambiguous_bindings() -> anyhow::Result<()> {
+    let mapping = original_mapping();
+    let active = format!("{mapping}{}", original_package(42, [1; 32]));
+    // 已声明的 ID 由通用登记校验拒绝，不能误报为发行包不匹配。
+    for game in ["", "two words", "Upper", "a/b", &"a".repeat(97)] {
+        let invalid = active.replace("waves-fixture", game);
+        rejects(sources::parse_importers(invalid.as_bytes()), "game_id 无效")?;
+    }
+    let duplicate_game = ZZMI.replace("zenless-fixture", "waves-fixture");
+    rejects(sources::parse_importers(format!("{active}{duplicate_game}").as_bytes()), "重复登记了导入器")?;
+    // 不同游戏仍需不同的导入器 ID，不能按清单顺序选取第一个映射。
+    for second in [WWMI, &mapping] {
+        let duplicate = second.replace("waves-fixture", "aurora-test");
+        rejects(sources::parse_importers(format!("{active}{duplicate}").as_bytes()), "导入器 ID 重复")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn original_can_share_an_approved_package_without_consuming_credentials() -> anyhow::Result<()> {
+    let mapping = original_mapping();
+    let second = mapping.replace("id = \"wwmi\"", "id = \"storm-layer\"").replace("waves-fixture", "storm");
+    let pin = original_package(42, [1; 32]);
+    let active = format!("version='1.0.2'\n{mapping}{second}{pin}");
+    // 一份 ZIP 与多个游戏关联时，每份映射都可投影相同凭据，老版仍按入口推导布局。
+    let mapped = serde_json::to_value(sources::parse_importers(active.as_bytes())?)?;
+    assert_eq!(mapped[1]["id"], "storm-layer");
+    assert_eq!(mapped[1]["wwmiDx12"], mapped[0]["wwmiDx12"]);
+    assert_eq!(mapped[1]["wwmiSession"], json!({"argument":"-dx12", "clientRoot":null}));
+    rejects(sources::parse_importers(active.replace("1.0.2", "1.0.3").as_bytes()), "wwmi_session")?;
     Ok(())
 }
 
@@ -104,9 +168,9 @@ fn wwmi_original_package_uses_the_exact_vless_asset_and_requires_a_matching_offl
 
     // 同长度的错误附件不得留下任何可枚举的发布回执。
     let root = open_existing(data.path())?;
-    rejects(publish(&root, &plan, (body(&altered)?, None)), "SHA-256 不匹配")?;
+    rejects(publish(&root, &plan, vec![body(&altered)?]), "SHA-256 不匹配")?;
     assert_eq!(rows("local")?, json!([]));
-    publish(&root, &plan, (body(&archive)?, None))?;
+    publish(&root, &plan, vec![body(&archive)?])?;
     let (installed, selected) = requested_install(data.path(), ORIGINAL_ID, TAG)?;
     assert!(installed);
     assert!(resolve_unless_cached(data.path(), (ORIGINAL_ID, TAG), Some(selected))?.is_none());
@@ -119,7 +183,7 @@ fn wwmi_original_package_uses_the_exact_vless_asset_and_requires_a_matching_offl
     let files = original.files(data.path())?;
     assert_eq!(files, data.path().join("3DMigoto/packages").join(ORIGINAL_ID).join(TAG).join("files"));
     // 旧收据不能替代同标签的另一份 ZIP，也不能掩盖运行时缺件。
-    rejects(wwmi_dx12_files(data.path(), TAG, (size, &[0; 32])), "缓存收据与所请求的 ZIP 不符")?;
+    rejects(addon_files(data.path(), (ORIGINAL_ID, TAG), (size, &[0; 32])), "缓存收据与所请求的 ZIP 不符")?;
     fs::remove_file(files.join("wwmi_dx12.ini.seed"))?;
     rejects(original.files(data.path()), "缺少 wwmi_dx12.ini.seed")?;
     Ok(())
@@ -132,7 +196,7 @@ fn reshade_direct_release_requires_bundled_route_and_pins() -> anyhow::Result<()
     let path = manifest(data.path())?;
     let id = sources::RESHADE_ADDON;
     let version = "6.8.0";
-    let policy: toml::Value = toml::from_str(include_str!("../../../../../electron/downloads/3dmigoto-releases-v1.toml"))?;
+    let policy: toml::Value = crate::server::migoto::catalog_fixture()?;
     let source = policy["sources"].as_array().unwrap().iter().find(|entry| entry["id"].as_str() == Some(id)).unwrap();
     let pin = &source["pinned"];
     let direct = &pin["direct"];
@@ -142,6 +206,7 @@ fn reshade_direct_release_requires_bundled_route_and_pins() -> anyhow::Result<()
     let mut direct_config = toml::Table::new();
     direct_config.insert("sources".into(), toml::Value::Array(vec![source.clone()]));
     let packages = format!("{}{}", original_package(42, [1; 32]), toml::to_string(&direct_config)?);
+    check_current_sessions(&packages)?;
     let manual_manifest = format!("{}{packages}", original_mapping());
     let manifest = format!("{}reshade = \"{id}\"\n{packages}", original_mapping());
     write_manifest(&path, &manifest)?;
@@ -178,7 +243,7 @@ fn reshade_direct_release_requires_bundled_route_and_pins() -> anyhow::Result<()
     // 等长的错误安装器不能进入 ZIP 解析或缓存发布。
     let wrong = tempfile::tempfile()?;
     wrong.set_len(size)?;
-    rejects(publish(&open_existing(data.path())?, &plan, (wrong, None)), "官方 ReShade SHA-256 不匹配")?;
+    rejects(publish(&open_existing(data.path())?, &plan, vec![wrong]), "官方安装器 SHA-256 不匹配")?;
     assert!(cache::list(data.path(), id)?.is_empty());
     let trusted = plan.download_url.replace(foreign);
     rejects(plan.spec(0, data.path().join("wrong")), "固定的官方完整附加组件安装器")?;
@@ -191,5 +256,32 @@ fn reshade_direct_release_requires_bundled_route_and_pins() -> anyhow::Result<()
     assert_eq!(spec.sources, [url]);
     assert_eq!((spec.expected_length, spec.sha256, spec.launcher_installer), (Some(size), Some(digest), false));
     assert!(recovered.spec(1).is_err());
+    Ok(())
+}
+
+// 同一份受管依赖服务多个不同导入器，布局和渲染参数仍由各自的游戏映射提供。
+fn check_current_sessions(packages: &str) -> anyhow::Result<()> {
+    let config = "[sources.wwmi_session]\nargument='-newrender'\nclient_root='Alt Game/Content'\n";
+    let mapping = format!("{}reshade='reshade-addon'\n{config}", original_mapping());
+    let other =
+        mapping.replace("id = \"wwmi\"", "id = \"nebula-layer\"").replace("waves-fixture", "storm").replace("Alt Game/Content", "Client");
+    let active = format!("version='1.0.3'\n{mapping}{other}{packages}");
+    let mapped = serde_json::to_value(sources::parse_importers(active.as_bytes())?)?;
+    assert_eq!(mapped[1]["wwmiDx12"], mapped[0]["wwmiDx12"]);
+    assert_eq!(mapped[1]["wwmiDx12"]["reshade"]["version"], "6.8.0");
+    assert_eq!(mapped[0]["wwmiSession"], json!({"argument":"-newrender", "clientRoot":"Alt Game/Content"}));
+    assert_eq!(mapped[1]["wwmiSession"]["clientRoot"], "Client");
+
+    // 只破坏其中一条映射；同组合法参数和依赖不能成为另一条的回退值。
+    let invalid_session = |bad: String, reason: &str| rejects(sources::parse_importers(bad.as_bytes()), reason);
+    invalid_session(active.replace(config, ""), "wwmi_session")?;
+    invalid_session(active.replace("reshade='reshade-addon'", ""), "受管依赖")?;
+    invalid_session(active.replace("-newrender", "-a -b"), "wwmi_session")?;
+    invalid_session(active.replace("argument=", "script="), "script")?;
+    // 兼容旧版缺表的行为不允许在已声明的表内省略根目录。
+    invalid_session(active.replace("client_root='Alt Game/Content'", ""), "client_root")?;
+    for invalid in ["", "../external", "C:/Client", "/absolute", "Client/", "aux", "a//b"] {
+        invalid_session(active.replace("Alt Game/Content", invalid), "client_root")?;
+    }
     Ok(())
 }

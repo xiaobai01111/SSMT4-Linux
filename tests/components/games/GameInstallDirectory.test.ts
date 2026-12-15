@@ -3,6 +3,31 @@ import type { GameInstallStatus } from '../../../src/desktop/bridge'
 import { mountInstall } from './installSurface'
 import { button, enter, field, importedDirectory, installed, installStatus, notice, t } from './fixtures'
 
+test('原生入口可不带后缀，模式不符时保留草稿并提示先保存运行模式', async () => {
+  const entry = 'Linux 目录/Game'
+  const body = { ...importedDirectory, entry }
+  let status = installStatus({ importChannels: [body.channel] })
+  const pick = vi.fn().mockResolvedValue({ status: 'selected', path: body.root })
+  const bind = vi.fn().mockResolvedValueOnce({ error: 'runtime mismatch', errorCode: 'GAME_IMPORT_RUNTIME_MISMATCH' })
+    .mockImplementationOnce(async () => {
+      status = installStatus({ imported: body })
+      return { value: { ok: true } }
+    })
+  const { root } = await mountInstall({ gameStatus: async () => ({ value: status }), bindGameDirectory: bind }, pick)
+  const choose = await vi.waitFor(() => button(root, 'game.import.chooseFolder'))
+  choose.click()
+  const submit = await vi.waitFor(() => button(root, 'game.import.bind'))
+  expect(submit.form?.textContent).toContain(t('game.import.runtimeHint'))
+  await enter(field(submit.form!, 'game.import.entry'), entry)
+  submit.click()
+  await notice(t('game.import.runtimeMismatchHint'))
+  // 保存操作独立于目录登记，界面不发送可伪造的模式字段。
+  await vi.waitFor(() => expect(submit.disabled).toBe(false))
+  submit.click()
+  await vi.waitFor(() => expect(root.textContent).toContain(entry))
+  expect(bind).toHaveBeenNthCalledWith(2, 'atlas', body.root, body.channel, entry)
+})
+
 test('先选本体目录和明确渠道，自动入口不可用时保留草稿并允许相对路径', async () => {
   // 已有目录的渠道由用户确认；发行版默认值只属于下载流程。
   const release = { channel: 'global', quality: 'high', version: '9.8.7' }

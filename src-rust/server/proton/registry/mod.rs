@@ -144,7 +144,7 @@ fn installation(raw: &rusqlite::Row<'_>) -> rusqlite::Result<Row> {
 
 fn lookup(db: &Connection, kind: Kind, id: &str) -> rusqlite::Result<Option<Row>> {
     let sql = projection!("SELECT ", " FROM managed_installations WHERE kind=?1 AND release_id=?2");
-    db.query_row(sql, params![kind.directory(), id], installation).optional()
+    db.query_row(sql, params![kind.id(), id], installation).optional()
 }
 
 // 同名附件和同位置可能分别属于两条登记，必须验证所有命中项，不可只看第一行。
@@ -156,7 +156,7 @@ fn registered(db: &Connection, kind: Kind, row: &Row) -> rusqlite::Result<bool> 
         (release_id=?2 OR (family_dir=?3 AND version_dir=?4))"
     );
     let mut query = db.prepare(sql)?;
-    let mut records = query.query(params![kind.directory(), row.id, row.family_dir, row.version_dir])?;
+    let mut records = query.query(params![kind.id(), row.id, row.family_dir, row.version_dir])?;
     let Some(raw) = records.next()? else {
         return Ok(false);
     };
@@ -201,7 +201,7 @@ pub(super) fn rows(kind: Kind) -> io::Result<Vec<Row>> {
     // 合并挂起操作之前须按发行号排序，供下方的二分查找使用。
     let sql = projection!("SELECT ", " FROM managed_installations WHERE kind=?1 ORDER BY release_id");
     let mut query = conn.prepare(sql).map_err(io::Error::other)?;
-    let rows = query.query_map([kind.directory()], installation).map_err(io::Error::other)?;
+    let rows = query.query_map([kind.id()], installation).map_err(io::Error::other)?;
     let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>().map_err(io::Error::other)?;
     if let Some(pending) = journal::current(kind)? {
         overlay(&mut rows, pending)?;

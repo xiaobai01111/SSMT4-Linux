@@ -3,8 +3,8 @@ import { nextTick } from 'vue'
 import { defaults } from '@/desktop/preferences'
 import { usePreferencesStore } from '@/stores/preferences'
 import type { RemoteModImage } from '../../../src/features/mods/model'
-import { remoteHost, remoteItem, remoteReady, sites } from './remote'
-import { button, diagnosticId, element, game, mountMods, notifications, otherGame, select, t } from './workspace'
+import { accountSite, remoteHost, remoteItem, remoteReady, sites } from './remote'
+import { button, diagnosticId, element, game, mountMods, notifications, otherGame, chooseGame, select, t } from './workspace'
 
 type DescriptionReply = { description: string, images: RemoteModImage[] }
 
@@ -22,7 +22,7 @@ const anotherScreenshot = { thumbnail: 'https://example.test/another-photo.jpg' 
 test('Nexus 无需安装或密钥，点击后才将作者介绍显示为纯文本', async () => {
   const host = remoteHost()
   // 未安装的游戏与未配置的密钥是下载限制，不应拦住公开介绍。
-  host.remoteMods.sources.mockResolvedValue({ ...sites, providers: ['nexus'] })
+  host.remoteMods.sources.mockResolvedValue({ ...sites, providers: [accountSite()] })
   const pending = Promise.withResolvers<DescriptionReply>()
   host.remoteMods.description.mockReturnValueOnce(pending.promise)
   const { root } = await mountMods(host, `${path}&game=${otherGame.id}`)
@@ -45,7 +45,7 @@ test('Nexus 无需安装或密钥，点击后才将作者介绍显示为纯文�
   expect(title.textContent).toBe(remoteItem.name)
   expect(header.textContent).toContain(t('mods.remote.descriptionAuthor', { author: remoteItem.author! }))
   expect(header.textContent).toContain(remoteItem.category)
-  expect(element(header, '.remote-description__provider').textContent).toBe(t('mods.remote.sources.nexus'))
+  expect(element(header, '.remote-description__provider').textContent).toBe('Fixture Mods')
   expect(closeButton(dialog).getAttribute('aria-label')).toBe(t('game.common.close'))
   expect(closeButton(dialog).hasAttribute('autofocus')).toBe(true)
   expect(element(dialog, bodySelector).textContent).toContain(t('mods.remote.descriptionLoading'))
@@ -160,7 +160,7 @@ test.each(['翻页', '换来源', '换游戏'])('%s 后迟到的作者介绍不�
     await select(element<HTMLSelectElement>(panel, 'select'), 'nexus')
     await vi.waitFor(() => expect(host.remoteMods.catalog).toHaveBeenLastCalledWith(game.id, 'nexus', '', 1))
   } else {
-    await select(element<HTMLSelectElement>(root, '.game-picker select'), otherGame.id)
+    await chooseGame(root, otherGame.id)
     await vi.waitFor(() => expect(host.remoteMods.catalog).toHaveBeenLastCalledWith(otherGame.id, 'gamebanana', '', 1))
   }
   // 等新目录就绪后再交付旧回执，避免只验证切换中短暂的空白状态。

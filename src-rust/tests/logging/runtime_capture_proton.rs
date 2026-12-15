@@ -182,3 +182,54 @@ fn different_games_compete_for_the_same_live_prefix() -> TestResult {
     assert!(home.join(contender).join("game.ready").try_exists()?);
     Ok(())
 }
+
+#[test]
+fn direct_proton_uses_one_private_tool_until_post_script_finishes() -> TestResult {
+    if !supports_user_sessions() {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let home = temp.path();
+    let (_, db) = storage(home)?;
+    // 兼容层和前缀使用不同的根，防止工具树递归复制自己的暂存目录。
+    let tool = home.join("tool");
+    let wine = tool.join("files/lib/wine");
+    // Wine 原件和翻译层使用不同内容，方便观察停用时的选择。
+    let layer = wine.join("vkd3d-proton/x86_64-windows");
+    fs::create_dir_all(&layer)?;
+    fs::create_dir(wine.join("x86_64-windows"))?;
+    fixture_file(&wine.join("x86_64-windows/d3d12.dll"), "wine")?;
+    fixture_file(&layer.join("d3d12.dll"), "original")?;
+    fixture_file(&tool.join("toolmanifest.vdf"), "")?;
+    let game = home.join("game.exe");
+    fixture_file(&game, "")?;
+    // 用普通脚本同时观察注册表命令和游戏命令收到的兼容层，不执行 Windows 文件。
+    executable(
+        &tool.join("proton"),
+        r#"#!/bin/sh
+set -eu
+test "$0" = "$PROTONPATH/proton"
+test "$(cat "$PROTONPATH/files/lib/wine/vkd3d-proton/x86_64-windows/d3d12.dll")" = wine
+echo "$PROTONPATH" >> "$WINEPREFIX/seen"
+"#,
+    )?;
+    // 交给后置脚本的路径必须仍然可执行。
+    let post = home.join("post.sh");
+    executable(&post, "#!/bin/sh\nset -eu\ntest -x \"$PROTONPATH/proton\"\necho \"$PROTONPATH\" >> \"$WINEPREFIX/seen\"\n")?;
+    let profile = json!({"launch":{"executable":game,"cwd":home,"prefix":home,"postScript":post},
+        "runtime":{"proton":{"version":"custom","directory":tool,"pressureVessel":false},
+                   "dxvk":{"version":"bundled"},"vkd3d":{"version":"disabled"}}});
+    save_launch((home, &db), GAME, &profile)?;
+    let output = app(home).args(["ui-game-profile", "launch", GAME]).output()?;
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    // 同一私有树一直保留到后置脚本退出，宿主返回后必须回收。
+    let seen = fs::read_to_string(home.join("seen"))?;
+    let calls = seen.lines().collect::<Vec<_>>();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|path| *path == calls[0]));
+    assert!(!Path::new(calls[0]).try_exists()?);
+    // 共享工具里的原件不受复制或会话清理影响。
+    let retained = fs::read_to_string(layer.join("d3d12.dll"))?;
+    assert_eq!(retained, "original");
+    Ok(())
+}

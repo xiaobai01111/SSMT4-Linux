@@ -30,7 +30,7 @@ fn edited_home() -> Result<(Home, PathBuf, PathBuf, String)> {
     h.json(&["ui-preferences", "home-games", "select", "first"])?;
     h.check()?;
     let live = fs::read_to_string(h.conf())?;
-    let edited = live.replace("=first", "=external");
+    let edited = super::replace_first_game(&live, "external");
     assert_ne!(edited, live);
     write_fixture(h.conf(), &edited)?;
     let held = h.0.path().join("removed.conf");

@@ -1,11 +1,7 @@
+import { cacheSources, type CacheCleanupMode, type CachePolicy, type CacheSource } from '../../shared/downloads.ts'
 import type { ProtonReply } from '../../desktop/bridge'
 
-// 未知归属独立计入容量，不增加一个业务来源。
-export const cacheSources = {
-  download: 'cache.source.download', game_install: 'cache.source.gameInstall', proton: 'cache.source.proton', resource_updater: 'cache.source.resourceUpdater',
-  logs: 'cache.source.logs',
-} as const
-export type CacheSource = keyof typeof cacheSources
+export { cacheSources, type CacheCleanupMode, type CachePolicy, type CacheSource } from '../../shared/downloads.ts'
 export const cacheScopeLabel = (source?: CacheSource) => source ? cacheSources[source] : 'cache.source.all'
 // 安全与保留项可进入相应预览；未知或恢复中的项目不能由页面推断为可清理。
 export type CacheState = 'Safe' | 'Retained' | 'InUse' | 'RecoveryRequired' | 'Unknown'
@@ -96,8 +92,6 @@ export interface CacheSummary {
   sources: CacheSourceSize[]
 }
 
-export type CacheCleanupMode = 'selected' | 'allUnused'
-
 // 加入一批条目后旧预览号即失效，确认必须使用最后一次返回的编号。
 export interface CacheCleanupPreview {
   previewId: string
@@ -137,7 +131,6 @@ export interface CacheItem {
 export interface CachePage { items: CacheItem[], next: number | null }
 // 成员页只传可选择的原始编号和各自占用，不把磁盘路径交给渲染进程。
 export interface CacheMemberPage { items: { id: string, allocated: string }[], next: number | null }
-export interface CachePolicy { enabled: boolean, limitGiB: number, retentionDays: number, onStartup: boolean }
 type ActivePolicy = { active: CachePolicy | null, activeIssue: string | null }
 type SavedPolicy = ActivePolicy & { saved: CachePolicy }
 // 单个缓存字段损坏时才附带可提交的默认草稿，普通读取异常按 RPC 故障处理。

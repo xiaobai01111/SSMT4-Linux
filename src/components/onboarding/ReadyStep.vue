@@ -28,8 +28,8 @@ const t = useUiText()
   </div>
 </template>
 
-<style scoped src="./document-step.css"></style>
-<style scoped src="./setup-form.css"></style>
+<style scoped src="./documentStep.css"></style>
+<style scoped src="./setupForm.css"></style>
 <style scoped>
 /* 宿主路径和硬件结果不要撑大弹窗；窄窗仍保留清楚的键值层次。 */
 .report { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: 1px; border: 1px solid var(--surface-border); background: var(--surface-border); overflow: hidden; border-radius: var(--radius-box); }

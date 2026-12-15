@@ -24,6 +24,11 @@ export interface MetadataItem {
   generation: number
   actions: MetadataAction[]
   reason?: string | null
+  // 复查目标只来自本轮宿主报告。缺省表示该入口不可用。
+  browserSource?: string
+  browserOffline?: true
+  unobservedBrowser?: true
+  verifyGame?: { game: string, job: string }
   repairableGameEvidence?: true
   source?: 'trusted' | 'backup' | 'previous' | 'fullBackup'
   needsConfiguration?: string[]
@@ -39,7 +44,11 @@ export interface MetadataStatus {
   interrupted: boolean | null
   clean?: boolean | null
   mode: 'normal' | 'recovery'
+  consistency?: 'healthy' | 'attention' | 'waiting' | 'pendingPlan' | 'partialPrivate' | 'empty'
   pending: boolean
+  // 仅由宿主授权后台复查。窗口启动提示单独展示，不是可提交的恢复项目。
+  resourcePending?: boolean
+  startupNotices?: MetadataItem[]
   planProgress?: {
     scope: 'items' | 'database' | 'browser'
     phase: 'queued' | 'publishing' | 'settling' | 'settled'

@@ -90,6 +90,12 @@ fn game(h: &Home, associated: bool) -> Result<GameEvidence> {
     Ok(evidence)
 }
 
+// 供真实 Mod 导入测试复用安装登记和收据。测试只拿到当前目标，不触碰外部游戏。
+pub(super) fn mod_target(home: &Home) -> Result<(&'static str, String, PathBuf)> {
+    let game = game_before_baseline(home, false)?;
+    Ok((GAME, JOB.to_string(), game.root))
+}
+
 fn game_before_baseline(h: &Home, associated: bool) -> Result<GameEvidence> {
     h.ok(&["storage-bootstrap"], None)?;
     let root = h.root().join("Game").join(JOB.to_string());

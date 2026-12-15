@@ -51,7 +51,7 @@ async function enterCode(dialog: HTMLDialogElement, text: string) {
 
 test('本机目录取消不显示保存回执；保存后独立显示恢复码，关闭即移除', async () => {
   const metadata = fixture()
-  const filename = `ssmt4-settings-${id}.json`
+  const filename = `ssmt4-settings-${id}.toml`
   metadata.exportPortableSettings.mockResolvedValueOnce({ value: { status: 'cancelled' } })
     .mockResolvedValueOnce({ value: { status: 'saved', filename, recoveryCode: code } })
   const { root } = await mountRecovery(metadata)

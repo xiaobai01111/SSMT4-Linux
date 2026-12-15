@@ -53,7 +53,7 @@ class SocketFilter(c.Structure):
 
 
 def without_internet():
-    # 正式下载器不使用环境代理；由内核限制子进程只能创建 Unix socket，宿主 IPC 仍可用。
+    # 限制子进程只能创建 Unix socket，确保直连和代理都无法联网，宿主 IPC 仍可用。
     api = c.CDLL('libseccomp.so.2')
     api.seccomp_init.argtypes = [c.c_uint32]
     api.seccomp_init.restype = c.c_void_p
@@ -83,23 +83,26 @@ def offline_host(fx):
             child.kill()
 
 
-def cli(fx, args, payload=None):
-    # 工作目录只为预检定位正式 Node 助手；实际资源仍从隔离 HOME 读取。
+def command(fx, args, payload=None):
+    # 探测脚本取自主程序目录，预览和依赖检查不再要求安装 Node.js。
     runtime = args[0] == 'ui-game-profile'
     env = environment(fx.home)
-    if runtime:
-        node = shutil.which('node')
-        assert node, 'migoto-check 需要 Node.js'
-        env['SSMT4_RUNTIME_NODE'] = str(Path(node).resolve())
-    result = subprocess.run([fx.binary, *args], input=json.dumps(payload), text=True, capture_output=True,
-                            env=env, cwd=REPO if runtime else fx.home, timeout=20, preexec_fn=without_internet)
+    env.pop('SSMT4_RUNTIME_NODE', None)
+    return subprocess.run([fx.binary, *args], input=json.dumps(payload), text=True, capture_output=True,
+                          env=env, cwd=REPO if runtime else fx.home, timeout=20, preexec_fn=without_internet)
+
+
+def cli(fx, args, payload=None):
+    result = command(fx, args, payload)
     assert result.returncode == 0, (args, result.stderr)
     return json.loads(result.stdout)
 
 
 def seed(fx):
     (fx.home / '.tmp').mkdir(mode=0o700)
-    fx.root.mkdir(mode=0o700)
+    # 先让正式迁移登记空布局，不能让预置的活动清单冒充已获授权的业务根。
+    subprocess.run([fx.binary, 'db', 'migrate'], cwd=fx.home, env=environment(fx.home),
+                   check=True, stdout=subprocess.PIPE, timeout=15, preexec_fn=without_internet)
     seed_resource_index(fx.home)
     manifest = fx.root / 'resource/3DMigoto/sources.toml'
     manifest.parent.mkdir(parents=True)
@@ -202,12 +205,35 @@ def check_job(host, job, release):
     assert not host.value('list', scope='active')['items']
 
 
-def check_runtime(fx, game, expected):
-    # 只判断 ReShade 依赖；GPU、Bridge 与 WWMI 正文包不是此用例的验收前置条件。
+def check_undeployed(fx, game):
+    # 此专项只下载 ReShade，预检必须指出缺少独立的 WWMI 部署，不能把已下载等同于已部署。
     profile = dict(runtime=dict(mode='proton'), launch=dict(migotoMode='wwmi-dx12'))
     report = cli(fx, ('ui-game-profile', 'migoto-check', game), profile)
-    row = next((item for item in report['checks'] if item['id'] == 'reshade'), {})
-    assert row.get('status') == expected[0] and expected[1] in row.get('detail', ''), report
+    checks = {item['id']: item for item in report['checks']}
+    assert checks['backend']['status'] == checks['target']['status'] == 'verified', report
+    assert checks['deployment']['status'] == 'missing' and '部署' in checks['deployment']['detail'], report
+    assert not report['ready'] and 'reshade' not in checks, report
+
+
+def check_runtime(fx, release, expected):
+    # 未部署时单独调用正式预检使用的运行库校验函数，参数只提供实际发布路径及独立验证过的摘要。
+    pin = release.pin
+    digest = pin['direct']['runtime_sha256']
+    payload = dict(op='migoto-files', kind='reshade', source=str(release.library), sha256=digest)
+    runtime = cli(fx, ('game-runtime-query',), payload)
+    local = command(fx, ('ui-migoto', 'local'), dict(source=SOURCE))
+    status, detail = expected
+    if status == 'verified':
+        assert local.returncode == 0, local.stderr
+        member = dict(path=str(release.library), target='dxgi.dll', size=release.library.stat().st_size, sha256=digest)
+        assert runtime == dict(value=[member]), runtime
+        assert json.loads(local.stdout) == [dict(version=detail, size=pin['size'], sha256=pin['sha256'],
+                                                publishedAt=pin['published_at'])], local.stdout
+        return
+    # 两条路径都要独立拒绝篡改和缺件，不能只凭其中一个命令的非零退出判断通过。
+    assert status == 'missing' and local.returncode == 1 and detail in local.stderr, local.stderr
+    assert 'value' not in runtime and 'error' in runtime, runtime
+    assert 'SHA-256' in runtime['error'], runtime
 
 
 def damage_library(library):
@@ -239,9 +265,10 @@ def exercise(fx):
         bind_body(fx, host, game)
     # 重启前的实际收据不能被离线的重复请求、预检或拒绝路径替换。
     original = (release.receipt.stat().st_ino, release.receipt.read_bytes())
-    runtime = partial(check_runtime, fx, game['id'])
+    runtime = partial(check_runtime, fx, release)
     with offline_host(fx) as host:
         check_job(host, job, release)
+        check_undeployed(fx, game['id'])
         runtime(('verified', release.pin['version']))
         reject_broken_cache(host, release, runtime)
         assert [item['jobId'] for item in host.value('list', scope='history')['items']] == [job]

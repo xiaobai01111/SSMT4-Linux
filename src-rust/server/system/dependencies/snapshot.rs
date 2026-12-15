@@ -160,9 +160,18 @@ fn collect(search: Option<&OsStr>) -> Snapshot {
 
 /// 固定的只读查询；调用方不能提供程序、库、路径或参数。
 pub fn ui_system_dependencies(args: &[OsString], out: impl io::Write) -> io::Result<()> {
-    if !args.is_empty() {
-        return Err(io::Error::new(ErrorKind::InvalidInput, "ui-system-dependencies 不接收参数"));
+    let desktop = args == [OsStr::new("desktop")];
+    if !desktop && !args.is_empty() {
+        return Err(io::Error::new(ErrorKind::InvalidInput, "系统依赖探测参数无效"));
     }
-    let snapshot = collect(env::var_os("PATH").as_deref());
+    let mut snapshot = serde_json::to_value(collect(env::var_os("PATH").as_deref()))?;
+    // 原始 CLI 只报告真实探测，桌面额外区分已找到但未验证的组件。
+    if desktop {
+        super::evidence::desktop(&mut snapshot);
+        // 只有桌面调用本身可以证明窗口运行时可用，命令行探测不推断其状态。
+        if crate::server::window_operation_id().is_some() {
+            snapshot["electron"] = serde_json::to_value(Status::Available)?;
+        }
+    }
     Ok(serde_json::to_writer(out, &snapshot)?)
 }

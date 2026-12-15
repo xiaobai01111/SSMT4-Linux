@@ -1,5 +1,5 @@
-import { browserRecords, browserStorageBridge, finishBrowserStorage, prepareBrowserStorage, withBrowserStorage } from './browser.ts'
-import { webAddress } from '../../shared/web-address.ts'
+import { browserRecords, browserStorageBridge, desktopData } from './browser.ts'
+import { webAddress } from '../../shared/webAddress.ts'
 
 export interface WebLink { name: string, url: string }
 export interface Bookmark extends WebLink { id: number }
@@ -55,27 +55,26 @@ async function snapshot(store: IDBObjectStore, change?: BookmarkChange): Promise
   return links.filter(link => typeof link.name === 'string' && typeof link.url === 'string' && webAddress(link.url) === link.url)
 }
 
-export async function accessBookmarks(change?: BookmarkChange): Promise<Bookmark[]> {
-  const bridge = browserStorageBridge(!!change)
-  if (bridge) {
-    // 桌面读取保留“不存在”的状态，只有实际写事务才可创建库。
-    if (!change) return (await browserRecords.idbAccess(indexedDB, 'readonly', (store: IDBObjectStore) => snapshot(store))) ?? []
-    return withBrowserStorage(bridge, async () => {
-      let prepared: string | null = null
-      const links = await browserRecords.idbAccess(indexedDB, 'readwrite', async (store: IDBObjectStore, created: boolean) => {
-        // 对准备回执使用严格投影；不能让界面过滤坏书签后将缺失视为正常。
-        const before = created ? null : browserRecords.bookmarks(await resultOf(store.getAll()))
-        await applyChange(store, change)
-        const rows = await resultOf<Bookmark[]>(store.getAll())
-        const after = browserRecords.bookmarks(rows)
-        prepared = await browserRecords.hold(store, prepareBrowserStorage(bridge, { role: 'bookmarks', before, after }))
-        return rows
-      })
-      if (!links) throw new Error('BROWSER_STORAGE_WRITE_UNAVAILABLE')
-      // 版本事务和普通写事务都已完成，才可以推进可信代次。
-      return finishBrowserStorage(bridge, { role: 'bookmarks', change: prepared, read: () => browserRecords.bookmarks(links), value: links })
-    })
+function rejected(reason: string) {
+  switch (reason) {
+    case 'changed': return new BookmarkRejection('websites.validation.changed')
+    case 'name': return new BookmarkRejection('websites.validation.name', 'name')
+    case 'url': return new BookmarkRejection('websites.validation.url', 'url')
+    case 'duplicate': return new BookmarkRejection('websites.validation.duplicate', 'url')
+    default: return new Error('BROWSER_STORAGE_INVALID')
   }
+}
+
+export async function accessBookmarks(change?: BookmarkChange): Promise<Bookmark[]> {
+  const bridge = browserStorageBridge('data')
+  if (bridge) return desktopData(bridge, {
+    role: 'bookmarks', edit: change, rejection: rejected,
+    decode: value => {
+      if (!Array.isArray(value)) throw new Error('BROWSER_STORAGE_INVALID')
+      return browserRecords.bookmarks(value).links
+    }
+  })
+  // 只有独立网页预览使用自己的 IndexedDB；桌面增删改由 Rust 处理。
   const database = await openBookmarks()
   try {
     const transaction = database.transaction('links', change ? 'readwrite' : 'readonly')

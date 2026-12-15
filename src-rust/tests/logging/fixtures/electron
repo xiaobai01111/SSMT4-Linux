@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // 使用正式的 Electron 主进程通道，替换窗口便可在无图形环境下检查宿主生命周期。
-import { openLogChannel } from '../../../../electron/shared/channel.mjs'
+import { writeSync } from 'node:fs'
+import { openLogChannel } from '../../../../electron/transport/log/channel.mjs'
 import { createLogger } from '../../../../src/diagnostics/logging.ts'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
@@ -13,20 +14,13 @@ if (process.env.SSMT4_TEST_BUSINESS) {
   process.exit(0)
 }
 
-async function checkProfile(data) {
+async function checkProfile(base, development = false) {
   const { mode, profile } = JSON.parse(process.env.SSMT4_METADATA_HANDSHAKE)
   assert.equal(process.argv[2], `--user-data-dir=${profile}`)
-  assert.notEqual(profile, join(data, 'electron'))
-  const id = s => [s.dev, s.ino]
-  const original = await stat(join(data, 'electron'), { bigint: true })
-  const view = await stat(profile, { bigint: true })
-  if (process.env.SSMT4_TEST_NO_VIEW) {
-    assert.equal(mode, 'recovery')
-    assert.notDeepEqual(id(view), id(original))
-  } else {
-    assert.equal(mode, 'normal')
-    assert.deepEqual(id(view), id(original))
-  }
+  const dataHome = (development ? undefined : process.env.XDG_DATA_HOME) || join(base, '.local/share')
+  assert.equal(profile, join(dataHome, 'ssmt4-linux/electron'))
+  assert.equal(mode, 'normal')
+  assert.ok((await stat(profile)).isDirectory())
 }
 
 const storageMode = process.env.SSMT4_TEST_STORAGE_MODE
@@ -37,14 +31,14 @@ if (storageMode) {
   const data = join(development ? project : home, '.SSMT4-Linux')
   assert.equal(process.env.SSMT4_DESKTOP_PORT, development ? '41236' : undefined)
   assert.equal(process.env.SSMT4_WORKTREE_RESOURCES, development ? join(project, 'resource') : undefined)
-  await checkProfile(data)
+  await checkProfile(development ? project : home, development)
   // 助手不继承项目 cwd；只有宿主交给窗口的环境能让它加入开发存储。
   const { active } = JSON.parse(execFileSync(process.env.SSMT4_HOST_BINARY, ['ui-storage'], { cwd: home }))
   assert.deepEqual(active, { data, config: join(data, 'config'), logs: join(data, 'logs') })
 }
 
 if (process.env.SSMT4_TEST_DOWNLOAD_UNAVAILABLE) {
-  assert.equal(process.env.SSMT4_PROTON_SOCKET, undefined)
+  assert.equal(process.env.SSMT4_DOWNLOAD_SOCKET, undefined)
 }
 
 const writer = await openLogChannel(process.cwd())
@@ -71,13 +65,13 @@ const destination = process.env.SSMT4_TEST_STORAGE_RESTART
 if (destination) {
   const storage = (...args) => JSON.parse(execFileSync(process.env.SSMT4_HOST_BINARY, ['ui-storage', ...args]))
   const { active } = storage()
-  await checkProfile(active.data)
+  await checkProfile(process.env.HOME)
   if (active.data === destination) {
     await writeFile(join(destination, 'restarted'), active.config)
   } else {
     // 若租约未成功交接，第二次进入旧目录会立即失败，避免测试循环启动窗口。
     await writeFile(join(active.data, 'restart-attempt'), '', { flag: 'wx' })
     storage('set', 'data', destination)
-    await writeFile(process.env.SSMT4_RESTART_FILE, 'restart', { flag: 'wx' })
+    writeSync(Number(process.env.SSMT4_DESKTOP_WINDOW_FD), 'R')
   }
 }

@@ -1,6 +1,9 @@
 //! 只有活动远程任务有控制入口，重启后的发布以同一下载任务号的磁盘收据为准。
 
-use super::{Store, remote_mod::Saved};
+use super::{
+    Store,
+    remote_mod::{Recovery, Saved},
+};
 use crate::{
     UiIssue,
     server::{
@@ -41,8 +44,14 @@ impl Store {
 
     pub(in super::super) fn recover_remote_mods(&mut self, interrupted: &str) -> io::Result<()> {
         // 授权不可重放，恢复只负责写终态，不重新下载或修改原游戏目录。
-        while let Some(job) = self.next_remote(false)? {
-            self.settle_remote(job.id, recovered_phase(&job, interrupted))?;
+        while let Some(job) = self.recover_head()? {
+            // 缺少原声明时，不能验证发布凭据或猜测替代目录。仍按原键保留历史和取消意图。
+            let (id, terminal) = match job {
+                Recovery::Known(job) => (job.id, recovered_phase(&job, interrupted)),
+                Recovery::Removed { id, phase } if phase == "cancelling" => (id, ("cancelled", None)),
+                Recovery::Removed { id, .. } => (id, ("failed", Some("原 Mod 工作区已不在资源声明中，无法确认安装结果。"))),
+            };
+            self.settle_remote(id, terminal)?;
         }
         Ok(())
     }
@@ -50,7 +59,7 @@ impl Store {
 
 fn require_remote_control(command: Control, phase: &str) -> io::Result<()> {
     // 发布屏障沿用公共的“安装已开始”错误；其余阶段不承诺暂停续传。
-    if matches!(command, Control::Cancel) || phase == "publishing" {
+    if command.supports_remote() || phase == "publishing" {
         return Ok(());
     }
     Err(io::Error::other(UiIssue::new("DOWNLOAD_INVALID_PHASE", "远程 Mod 下载不支持暂停或继续。")))

@@ -1,5 +1,5 @@
-import { diagnosticSuffix, handledFailure } from '@/diagnostics/operations'
-import { volumeReason } from '@/shared/metadata-status'
+import { diagnosticText, handledFailure } from '@/diagnostics/operations'
+import { volumeReason } from '@/shared/metadataStatus'
 import { showNotification } from '@/features/feedback/notifications'
 import { defineStore } from 'pinia'
 import { computed, ref, shallowRef } from 'vue'
@@ -33,13 +33,8 @@ function localizedStorageError({ errorCode, errorParams }: StorageFailure, t: Ui
 }
 
 function storageError(failure: StorageFailure, t: UiTranslator) {
-  const { error, operationId } = failure
-  if (!error) return ''
-  const inline = diagnosticSuffix.exec(error)?.[0]
-  // 快照可能独立保存诊断号；已有后缀时沿用原号，不重复附加。
-  const standalone = !inline && operationId ? diagnosticSuffix.exec(` [诊断 ${operationId}]`)?.[0] ?? '' : ''
-  const localized = localizedStorageError(failure, t)
-  return localized ? localized + (inline ?? standalone) : error + standalone
+  if (!failure.error) return ''
+  return diagnosticText(failure, t, localizedStorageError(failure, t))
 }
 
 export const useStorageStore = defineStore('storage-locations', () => {

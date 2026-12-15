@@ -1,5 +1,7 @@
 //! 使用独立 HOME 运行真实二进制，测试目录计划、活动会话和带 WAL 的数据库迁移。
 
+#[path = "../config_document.rs"]
+mod config_document;
 mod download_limits;
 mod download_relocation;
 mod fixed_roots;
@@ -42,7 +44,7 @@ fn isolated(mut command: Command, home: &Path) -> Command {
         .env_remove("STEAM_COMPAT_LIBRARY_PATHS")
         // 不能让开发机上的运行时缓存或同步进程参与目录切换。
         .env_remove("UMU_FOLDERS_PATH")
-        .env_remove("SSMT4_PROTON_SOCKET");
+        .env_remove("SSMT4_DOWNLOAD_SOCKET");
     command
 }
 
@@ -57,6 +59,35 @@ fn reply(home: &Path, args: &[&str]) -> io::Result<Value> {
         return Err(io::Error::other(String::from_utf8_lossy(&result.stderr).into_owned()));
     }
     Ok(serde_json::from_slice(&result.stdout)?)
+}
+
+// 模拟窗口拿到目录后一项资源被撤销。失效选择不得写入，清理旧入口不依赖已丢失的资源。
+#[test]
+fn dock_rechecks_the_active_catalog_before_writing() -> Result<(), Box<dyn std::error::Error>> {
+    let home = tempfile::tempdir()?;
+    let cli = |args: &[&str]| reply(home.path(), args);
+    let window = |action| {
+        // 桌面请求未附带诊断号时，登记检查同样不能跳过。
+        command(home.path()).args(["ui-preferences", "desktop-home-games", action, "retired"]).output()
+    };
+    for action in ["add", "select"] {
+        let refused = window(action)?;
+        assert!(!refused.status.success());
+        assert!(String::from_utf8_lossy(&refused.stderr).contains("找不到此游戏的登记"));
+    }
+    let read = ["ui-preferences", "home-games"];
+    assert!(cli(&read)?["selected"].is_null());
+    // 使用同一个窗口标识，登记后才可写入，资源撤销后仍能移除旧入口。
+    let config = cli(&["ui-storage"])?;
+    let directory = config["active"]["config"].as_str().ok_or("缺少配置目录")?;
+    let db = Connection::open(Path::new(directory).join("ssmt4.sqlite3"))?;
+    db.execute_batch("INSERT INTO game_resources VALUES ('retired','Game','示例',1,'index','icon','','[]','','','rev')")?;
+    assert!(window("select")?.status.success());
+    assert_eq!(cli(&read)?["selected"], "retired");
+    db.execute_batch("DELETE FROM game_resources WHERE id='retired'")?;
+    assert!(window("remove")?.status.success());
+    assert!(cli(&read)?["selected"].is_null());
+    Ok(())
 }
 
 /// 每次调用都启动独立助手，验证首页切换、重复添加及移除后重启的持久化结果。
@@ -180,7 +211,8 @@ fn moves_root_and_independent_children_with_committed_wal() -> Result<(), Box<dy
     // 自定义运行库只登记绝对位置，数据卷迁移不取得外部程序的文件所有权。
     assert_eq!(fs::read_to_string(launcher)?, "#!/bin/false\n");
     assert_eq!(reply(home.path(), &["ui-preferences", "theme", "light"])?["language"], "en");
-    assert!(fs::read_to_string(config.join("global.conf"))?.contains("theme=light"));
+    let fields = config_document::parse(&fs::read_to_string(config.join("global.conf"))?)?;
+    assert_eq!(fields["theme"].as_str(), Some("light"));
     assert!(run(home.path(), &[])?.status.success());
     Ok(())
 }
@@ -271,7 +303,8 @@ fn supervised_restart_reopens_existing_files_in_the_selected_directory() -> io::
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     // 由第二个窗口写入的路径也要与索引实际启用的配置目录一致。
     assert_eq!(fs::read_to_string(destination.join("restarted"))?, destination.join("config").to_str().unwrap());
-    assert_eq!(fs::read_to_string(destination.join("electron/profile"))?, "会话数据");
+    assert_eq!(fs::read_to_string(home.path().join(".local/share/ssmt4-linux/electron/profile"))?, "会话数据");
+    assert!(!destination.join("electron").try_exists()?);
     assert!(!root.join("electron").try_exists()?);
     assert_eq!(fs::read_to_string(root.join("logs/custom.log"))?, "日志原件");
     Ok(())

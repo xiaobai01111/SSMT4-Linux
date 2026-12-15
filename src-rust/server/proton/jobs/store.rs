@@ -142,7 +142,7 @@ impl Store {
         };
         task_cache::write_json(&task_cache::task_dir(&self.root, id)?, "job.json", &job)?;
         self.note_phase(&job)?;
-        crate::logging::business::phase(kind.directory(), (id, None), ("new", "queued", None));
+        crate::logging::business::phase(kind.id(), (id, None), ("new", "queued", None));
         Ok(id)
     }
 

@@ -2,7 +2,7 @@
 import 'daisyui/components/badge.css'
 import 'daisyui/components/card.css'
 import 'daisyui/components/loading.css'
-import { steamDeckEnvironment, useGameRulesPreview } from '@/composables/games/useGameRulesPreview'
+import { useGameRulesPreview } from '@/composables/games/useGameRulesPreview'
 import { errorText } from '@/desktop/bridge'
 import { handledFailure } from '@/diagnostics/operations'
 import { showNotification } from '@/features/feedback/notifications'
@@ -14,7 +14,7 @@ const t = useUiText(), pending = ref(false)
 const { preview, reading, refresh, clear } = useGameRulesPreview(() => props.gameId, () => props.jobId)
 const labels = { disable: 'game.rules.disableFile', install: 'game.rules.installFile', launcher: 'game.rules.launcher', middleware: 'game.rules.middlewareUnsupported',
   set_field: 'game.rules.setField', replace_text: 'game.rules.replaceText', steam_deck: 'game.rules.launchEnvironment' }
-const steamDeckEnv = Object.entries(steamDeckEnvironment).map(([key, value]) => key + '=' + value).join(' · ')
+const launchEnv = computed(() => preview.value?.launchEnvironment?.map(({ key, value }) => key + '=' + value).join(' · '))
 const busy = computed(() => props.locked || pending.value || reading.value)
 const canApply = computed(() => preview.value?.phase === 'applying' ||
   (preview.value?.phase === 'ready' && preview.value.rules.length > 0))
@@ -57,12 +57,13 @@ async function run(op: 'apply' | 'restore') {
           {{ t(preview.phase === 'applied' ? 'game.rules.applied' : 'game.rules.incomplete') }}
         </span>
         <span v-if="preview.launcher" class="badge badge-ghost">{{ t('game.rules.launcher') }} · <bdi class="technical">{{ preview.launcher }}</bdi></span>
-        <bdi v-if="preview.steamDeck" class="technical">{{ steamDeckEnv }}</bdi>
+        <bdi v-if="preview.phase !== 'ready' && launchEnv" class="technical">{{ launchEnv }}</bdi>
       </div>
+      <p v-if="preview.launchEnvironmentError" class="editor-help" role="alert">{{ t(preview.launchEnvironmentError) }}</p>
       <ol v-if="preview.rules.length" class="rules-list">
         <li v-for="(rule, i) in preview.rules" :key="i">
           <span class="badge badge-sm badge-ghost">{{ t(labels[rule.action]) }}</span>
-          <bdi class="technical">{{ rule.action === 'steam_deck' ? steamDeckEnv : rule.path }}</bdi>
+          <bdi class="technical">{{ rule.action === 'steam_deck' ? launchEnv : rule.path }}</bdi>
           <span v-if="rule.action === 'disable'" class="technical"> → <bdi>{{ rule.path }}.disable</bdi></span>
           <span v-if="rule.to !== undefined" class="technical">{{ rule.key_path?.join('.') }}{{ rule.from === undefined ? '' : ` ${JSON.stringify(rule.from)}` }} → {{ JSON.stringify(rule.to) }}</span>
         </li>

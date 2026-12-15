@@ -15,13 +15,13 @@ fn active_handoff_rejects_profile_and_data_root_substitutions() -> io::Result<()
     let path = data.join(PROFILE_DIR);
     fs::create_dir_all(&path)?;
     let profile = Profile::locate(&data)?;
-    profile.verify_active(&data, &open_existing(&data)?)?;
+    profile.verify_handoff()?;
 
     let held = temp.path().join("held");
     move_fixture(&path, &held)?;
     fs::create_dir(&path)?;
     // 保留原档案、只换同名入口，避免把「文件丢失」误当成身份变更。
-    assert!(profile.verify_active(&data, &open_existing(&data)?).is_err());
+    assert!(profile.verify_handoff().is_err());
 
     // 同一个档案移到取代活动根的目录中，也不继承本轮根授权。
     move_fixture(&data, &temp.path().join("old-data"))?;
@@ -29,7 +29,7 @@ fn active_handoff_rejects_profile_and_data_root_substitutions() -> io::Result<()
     move_fixture(&held, &path)?;
     let named = open_existing(&path)?;
     assert!(profile.matches_directory(&named)?);
-    assert!(profile.verify_active(&data, &open_existing(&data)?).is_err());
+    assert!(profile.verify_handoff().is_err());
     Ok(())
 }
 

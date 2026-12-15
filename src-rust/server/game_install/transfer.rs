@@ -44,6 +44,17 @@ fn failure(e: DownloadError) -> io::Error {
     }
 }
 
+// 管理器已按请求、代号、文件和块摘要重建成员。首屏只合计恢复后的确认值，
+// 不恢复上个进程的在途字节，也不在这里唤醒暂停中的成员。
+pub(super) fn confirmed(manager: &DownloadManager, frozen: &Frozen) -> io::Result<u64> {
+    let mut bytes = 0;
+    for index in manager.game_members(frozen)? {
+        let snap = manager.snapshot(frozen.id_at(index)?).map_err(failure)?;
+        bytes += snap.confirmed_bytes.min(frozen.plan.assets[index].size);
+    }
+    Ok(bytes)
+}
+
 struct Window<'a> {
     manager: &'a DownloadManager,
     frozen: Frozen,

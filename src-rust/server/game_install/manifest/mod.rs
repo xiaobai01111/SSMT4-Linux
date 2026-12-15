@@ -15,7 +15,7 @@ mod validate;
 use super::prefix_launcher::PrefixLauncher;
 use crate::server::resource_updater::game::{InstallSource, ReleaseNames};
 pub(crate) use blocks::{ChunkBlock, ChunkFile, SophonComponent};
-pub(crate) use import::{import_entry, validate_import_entry};
+pub(crate) use import::{import_entry, validate_import_entry, validate_import_path};
 pub(crate) use patcher_pak::Pak;
 pub(super) use patcher_pak::{PakMember, loose_files};
 pub(crate) use paths::{component_key, validate_folder, validate_path};

@@ -66,7 +66,7 @@ fn first_window_and_bound_storage_survive_a_corrupt_recovery_database() -> Resul
     let base = home.path();
     let fixed = base.join(".SSMT4-Linux");
     // 先证明正常入口已绑定真实库和持久化窗口，再破坏固定恢复库。
-    let profile = fixed.join("electron");
+    let profile = base.join(".local/share/ssmt4-linux/electron");
     let first = window(base)?;
     assert_eq!(first["mode"], "normal", "{first}");
     assert_eq!(first["databaseReady"], true, "{first}");

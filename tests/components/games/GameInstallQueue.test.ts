@@ -9,7 +9,7 @@ import { button, installed, installStatus, t } from './fixtures'
 
 const release: GameReleaseChoice = { version: '2.1.0', channel: 'stable', quality: 'high' }
 const transfer: GameDownloadJob = {
-  jobId: installed.jobId, gameId: 'atlas', kind: 'game', name: 'Atlas', phase: 'downloading',
+  jobId: installed.jobId, gameId: 'atlas', kind: 'game', name: 'Atlas', phase: 'downloading', actions: ['pause', 'cancel'],
   received: 25, total: 100, bytesPerSecond: 5, etaSeconds: 15, processedEntries: null, error: null,
 }
 
@@ -21,7 +21,7 @@ test('安装发行版后显示同代任务的实时进度，并把暂停与继�
   } : { options: { folder: 'atlas', revision: 'r1', default: release, releases: [release] } }) }))
   // 三个命令在宿主快照中生效；后续账本读取遵从最新回执。
   const enqueueGame = vi.fn(async () => ({ value: active = transfer }))
-  const pause = vi.fn(async () => ({ value: active = { ...transfer, phase: 'paused' } }))
+  const pause = vi.fn(async () => ({ value: active = { ...transfer, phase: 'paused', actions: ['resume', 'cancel'] } }))
   const resume = vi.fn(async () => ({ value: active = transfer }))
   const list = vi.fn(async (scope: 'active' | 'history') => ({ value: scope === 'active'
     ? { items: active ? [active] : [], nextCursor: null }

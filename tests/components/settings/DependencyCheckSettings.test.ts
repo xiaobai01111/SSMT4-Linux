@@ -15,6 +15,8 @@ test('通用导航打开独立依赖页，并按本次只读快照呈现检测�
   expect(systemDependencies).not.toHaveBeenCalled()
   root.querySelector<HTMLAnchorElement>('#settings-menu-general a[href="/settings?section=dependency-check"]')!.click()
   await vi.waitFor(() => expect(router.currentRoute.value.query.section).toBe('dependency-check'))
+  // 路由先于异步设置页完成切换。等到新页面挂载并发出首个探测请求，再取得按钮和状态栏。
+  await vi.waitFor(() => expect(systemDependencies).toHaveBeenCalledTimes(1))
   const page = root.querySelector('section[aria-labelledby="settings-page-heading"]')!
   const status = page.querySelector('[role="status"]')!
   const row = (name: string) => [...page.querySelectorAll('li')].find(item => item.querySelector('strong')?.textContent === name)
@@ -40,6 +42,8 @@ test('通用导航打开独立依赖页，并按本次只读快照呈现检测�
     await vi.waitFor(() => expect(status.textContent).toBe(t('settings.dependencies.failed')))
     expect(systemDependencies).toHaveBeenCalledTimes(attempt)
     expect(result('bsdtar')).toBe(t('settings.dependencies.unknown'))
+    // 空回执来自已运行的 Electron，能确认当前运行时，不能推定其他工具。
+    if (attempt === 3) expect(result('Electron')).toBe(t('settings.dependencies.available'))
     expect(refresh.disabled).toBe(false)
   }
   refresh.click()

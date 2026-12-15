@@ -1,5 +1,5 @@
 //! 两卷之间退出时只可能看到前态、后态或第三值；唯有前两种能够自动结算凭据。
-use super::{Home, Result, home_games, legacy_object, read_fixture, write_fixture};
+use super::{Home, Result, config_fixture::selected_on_disk, home_games, legacy_object, read_fixture, write_fixture};
 use anyhow::Context;
 use rusqlite::{Connection, params};
 use std::{fs, os::unix::fs::PermissionsExt};
@@ -18,12 +18,6 @@ fn initialized() -> Result<Home> {
 fn pending_home_games(index: &Connection) -> Result<i64> {
     let count = index.query_row("SELECT count(*) FROM receipts WHERE kind='config-home-games' AND key='global'", [], |row| row.get(0));
     Ok(count.context("统计首页游戏的未决凭据")?)
-}
-
-// 确认文件已落盘，不能只依赖失败或成功进程返回的业务状态。
-fn assert_second_on_disk(h: &Home) -> Result {
-    assert!(fs::read_to_string(h.conf())?.lines().any(|line| line == "home_game_selected=second"));
-    Ok(())
 }
 
 struct PreparedConfig {
@@ -120,7 +114,7 @@ fn config_is_not_published_without_its_required_receipt() -> Result {
     index.execute_batch("DROP TRIGGER refuse_prepare")?;
     // 解除故障后相同请求应只推进一代，证明上次并未偷偷发布。
     h.json(SECOND)?;
-    assert_second_on_disk(&h)?;
+    selected_on_disk(&h, "second")?;
     assert_eq!(head()?.1, original.1 + 1);
     Ok(())
 }
@@ -136,12 +130,13 @@ fn config_saved_before_recovery_confirmation_is_not_reported_as_unsaved() -> Res
         WHEN OLD.kind='config-home-games' BEGIN SELECT RAISE(ABORT,'fixture'); END;",
     )?;
     assert_unprotected_write_error(&h)?;
-    assert_second_on_disk(&h)?;
+    let saved = selected_on_disk(&h, "second")?;
     assert_eq!(h.current_digest("config-home-games", "global")?.as_ref(), Some(&before));
     assert_eq!(pending_home_games(&index)?, 1);
     index.execute_batch("DROP TRIGGER refuse_confirmation")?;
-    // 用新助手消费落在两卷间的凭据，而不是重新发送保存请求。
+    // 用新助手消费落在两卷间的凭据，已发布的 TOML 不能再次改写。
     h.ok(&[], None)?;
+    assert_eq!(fs::read_to_string(h.conf())?, saved);
     assert_eq!(home_games(&h.check()?)["state"], "consistent");
     assert_ne!(h.current_digest("config-home-games", "global")?.context("缺少重新核验后的恢复点")?, before);
     Ok(())
@@ -179,7 +174,7 @@ fn writable_parent_cannot_become_metadata_authority() -> Result {
 fn losing_the_browser_does_not_change_a_native_restore_choice() -> Result {
     let h = initialized()?;
     let trusted = fs::read_to_string(h.conf())?;
-    write_fixture(h.conf(), trusted.replace("=first", "=second"))?;
+    write_fixture(h.conf(), super::replace_first_game(&trusted, "second"))?;
     // 手动校验时页面失联，独占发布时原生配置和可信头均未变。
     let r = h.json(&["ui-metadata", "check", "--browser-unavailable"])?;
     let pending = r["items"]
@@ -195,6 +190,8 @@ fn losing_the_browser_does_not_change_a_native_restore_choice() -> Result {
     h.ok(&["ui-metadata", "plan", "--browser-unavailable"], Some(&plan))?;
     h.json(&["ui-metadata", "apply"])?;
     // CLI 应发布原生选择；没有页面不会改变本次覆盖方向。
+    let restored = fs::read_to_string(h.conf())?;
+    assert_eq!(restored, trusted);
     assert_eq!(h.json(&["ui-preferences", "home-games"])?["selected"], "first");
     Ok(())
 }
@@ -225,9 +222,10 @@ fn legacy_dock_migration_keeps_old_heads_and_never_claims_unverified_preferences
         let old = old_dock_head(&h)?;
         let object = h.metadata().join("objects").join(&old);
         // 同一升级场景分别验证已确认的历史关联与仅可手选的现场。
+        let found = "version=2\nhome_game_ids=found\nhome_game_selected=found\ntheme=dark\n";
         if damaged {
             write_fixture(&object, b"damaged")?;
-            write_fixture(h.conf(), "version=2\nhome_game_ids=found\nhome_game_selected=found\ntheme=dark\n")?;
+            write_fixture(h.conf(), found)?;
         } else {
             let removed = fs::remove_file(h.conf());
             removed.context("移走旧全局配置以验证只恢复游戏关联")?;
@@ -242,8 +240,13 @@ fn legacy_dock_migration_keeps_old_heads_and_never_claims_unverified_preferences
         assert_eq!(h.json(&["ui-preferences", "home-games"])?["selected"], if damaged { "found" } else { "old" });
         // 写回结果只包含用户确认的游戏字段，保留现有偏好，不补写默认值。
         let live = fs::read_to_string(h.conf())?;
-        assert!(!live.contains("language="));
-        assert_eq!(live.contains("theme="), damaged);
+        if damaged {
+            // 接受旧版现场不应重写用户文件。
+            assert_eq!(live, found);
+        } else {
+            let fields = crate::config_document::parse(&live)?;
+            assert!(!fields.contains_key("language") && !fields.contains_key("theme"));
+        }
         assert_eq!(h.current_digest("config-global", "global")?.as_deref(), Some(old.as_str()));
         assert_eq!(read_fixture(object)?, bytes);
     }
@@ -389,8 +392,7 @@ mod receipt_objects {
         assert_eq!(saved.1, Some(original.0));
         assert_eq!(saved.2, original.2 + 1);
         assert_eq!(receipts(index)?, 0);
-        let after = fs::read_to_string(h.conf())?;
-        assert!(after.lines().any(|line| line == "home_game_selected=second"));
+        let after = selected_on_disk(h, "second")?;
 
         // 第二次保存相同值必须复用首次成功提交，不再推进代次。
         assert_eq!(h.json(SECOND)?["selected"], "second");

@@ -57,12 +57,13 @@ impl Service {
         if state.closed {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "宿主正在退出"));
         }
-        let (slot, db) = state.editing(id)?;
+        let (slot, _) = state.editing(id)?;
         if slot.record.total != Some(total) || received > total {
             return Err(invalid());
         }
         (slot.received, slot.rate, slot.disk_rate) = (received, rate, disk_rate);
-        slot.sample(db, false)
+        slot.sample(false);
+        Ok(())
     }
 
     pub(super) fn transfer(&self, manager: &DownloadManager, work: &Work) -> io::Result<()> {
@@ -132,13 +133,11 @@ impl Service {
 
     fn install_progress(&self, id: i64, value: super::super::progress::InstallProgress) {
         if let Ok(mut state) = self.lock()
-            && let Ok((slot, db)) = state.editing(id)
+            && let Ok((slot, _)) = state.editing(id)
             && matches!(slot.record.phase.as_str(), "downloading" | "verifying" | "extracting")
         {
             slot.progress = Some(value);
-            if let Err(e) = slot.sample(db, value.boundary) {
-                crate::logging::business::recovery("game_install", Some(id), &e.to_string());
-            }
+            slot.sample(value.boundary);
         }
     }
 
@@ -168,7 +167,7 @@ impl Service {
         }
         if next == "publishing" {
             // 正常路径沿用手中的计划；断电后的分派只从 publishing 继续。
-            deployment.publish()?;
+            deployment.publish(&self.publication(id)?)?;
             self.complete(id).map_err(retry)?;
         }
         Ok(())
@@ -193,9 +192,10 @@ impl Service {
         // 未结算时才需要冻结计划；已经卸载的旧任务绝不重开向导或候选。
         let plan = work.load()?;
         let deployment = Deployment::open(r.id, &plan, r.sha()?)?;
+        let summary = self.publication(r.id)?;
         match r.attempt.as_deref() {
-            Some(token) => deployment.finish_installer(token)?,
-            None => deployment.publish()?,
+            Some(token) => deployment.finish_installer(token, &summary)?,
+            None => deployment.publish(&summary)?,
         }
         self.complete(r.id).map_err(retry)
     }

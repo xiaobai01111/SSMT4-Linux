@@ -60,7 +60,7 @@ pub(in crate::server::proton) fn complete_publication(
     }
     // 只有安装登记和成功历史一起提交后通知；已有同一成功历史的恢复不重复触发。
     if !recorded {
-        crate::logging::business::phase(kind.directory(), (id, None), ("publishing", "complete", None));
+        crate::logging::business::phase(kind.id(), (id, None), ("publishing", "complete", None));
         crate::server::cache_management::settled(crate::server::cache_management::Source::Proton);
     }
     protection

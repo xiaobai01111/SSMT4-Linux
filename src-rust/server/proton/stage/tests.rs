@@ -29,7 +29,8 @@ fn workspace(root: &Path) -> io::Result<(Private, File)> {
     // 数字目录已经包含其他账本；非空不能使工作区失效，也不能授权清理这些文件。
     contents(path.join("job.json"), b"job")?;
     let directory = File::open(&path)?;
-    Ok((Private { directory, path, kind: Kind::Dxvk }, archive))
+    let kind = Kind::resolve("dxvk")?;
+    Ok((Private { directory, path, kind }, archive))
 }
 
 fn create_stage(private: &Private, archive: &File) -> io::Result<PathBuf> {

@@ -1,0 +1,72 @@
+name: Fedora RPM
+
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  rpm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/checkout-release-resource
+      - name: Test Linux packaging and failure handling
+        run: bash tests/packaging/test-linux-rpm.sh
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '26.13.0'
+          package-manager-cache: false
+      - name: Prepare Fedora builder
+        run: |
+          npm install --global "$(node -p 'require("./package.json").packageManager')"
+          source scripts/build/linux/resources/build-sources.sh
+          base=$(build_source '.images.rpm | container_image')
+          echo "FEDORA=$base" >> "$GITHUB_ENV"
+          docker build --build-arg "BASE_IMAGE=$base" -t ssmt4-rpm-builder \
+            -f scripts/build/linux/native/rpm-source.Dockerfile scripts/build/linux/native
+
+      - name: Package sources and rebuild offline with the Linux release script
+        run: |
+          mkdir "$RUNNER_TEMP/binary"
+          version=$(jq -er .version .version)
+          export SSMT4_RPM_BUILD_IMAGE=ssmt4-rpm-builder SSMT4_BUILD_UID="$(id -u):$(id -g)"
+          export SSMT4_RPM_EXPECTED_RESOURCE="$RUNNER_TEMP/rpm-resource"
+          bash scripts/build/linux/resources/snapshot-local-resources.sh "$SSMT4_RPM_EXPECTED_RESOURCE"
+          bash scripts/build/linux/native/rpm-bundle.sh "$RUNNER_TEMP/binary" "$version"
+          mv "$RUNNER_TEMP/binary/SSMT4-Linux_${version}_rpm-source" "$RUNNER_TEMP/source"
+          test -s "$RUNNER_TEMP/binary/SSMT4-Linux_${version}_x86_64.rpm"
+          test "$(find "$RUNNER_TEMP/source" -type f | wc -l)" -eq 3
+      - name: Check upgrade and test signatures
+        run: |
+          mkdir "$RUNNER_TEMP/signed"
+          docker run --rm --network none -v "$PWD:/checkout:ro" -w /checkout \
+            -v "$RUNNER_TEMP/source:/source:ro" -v "$RUNNER_TEMP/binary:/binary:ro" \
+            -v "$RUNNER_TEMP/signed:/signed" \
+            ssmt4-rpm-builder bash -ec '
+              bash tests/packaging/test-rpm.sh
+              bash tests/packaging/test-rpm-signing.sh /source /binary/*.rpm /signed
+            '
+      - name: Install with DNF on a fresh desktop and remove
+        run: |
+          docker run --rm -v "$RUNNER_TEMP/signed:/signed:ro" -v "$PWD/tests/packaging:/checks:ro" \
+            "$FEDORA" bash -ec '
+              rpmkeys --import /signed/release-key.asc
+              dnf5 -y --disable-repo=fedora-cisco-openh264 --setopt=localpkg_gpgcheck=True --setopt=install_weak_deps=False install /signed/*.rpm
+              dnf5 check --dependencies
+              rpm -V ssmt4-linux
+              dnf5 -y --disable-repo=fedora-cisco-openh264 install xorg-x11-server-Xvfb xauth xdotool dbus-daemon shadow-utils util-linux jq
+              useradd -m player
+              version=$(cat /opt/ssmt4-linux/VERSION)
+              runuser -u player -- bash /checks/check-payload.sh /opt/ssmt4-linux "$version"
+              runuser -u player -- bash /checks/check-rpm-window.sh
+              runuser -u player -- SSMT4-Linux storage-bootstrap >/dev/null
+              runuser -u player -- touch /home/player/.SSMT4-Linux/keep
+              dnf5 -y remove ssmt4-linux
+              test ! -e /opt/ssmt4-linux
+              test ! -L /usr/bin/SSMT4-Linux
+              test -f /home/player/.SSMT4-Linux/keep
+            '

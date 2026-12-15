@@ -37,7 +37,7 @@ impl Center<'_> {
         }
         // 先记录唯一的数字目录，下载器再将绑定与目标身份持久化；强杀后仍可定位同一任务。
         store.work(job.id, &job.id.to_string())?;
-        let id = self.manager.submit_job(spec, (job.id, job.kind.directory()), &work.private.directory).map_err(io::Error::other)?;
+        let id = self.manager.submit_job(spec, (job.id, job.kind.id()), &work.private.directory).map_err(io::Error::other)?;
         Ok(Some((work, Source { id, submitted: true })))
     }
 }

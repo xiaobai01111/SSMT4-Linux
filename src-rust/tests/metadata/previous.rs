@@ -33,8 +33,7 @@ impl Copies {
         assert_ne!(old, latest);
         // 未经确认的现场还有私有字段，公开投影和整份备份不能互换。
         let before = fs::read_to_string(h.conf())?;
-        assert!(before.contains("home_game_selected=beta\n"));
-        let live = before.replace("home_game_selected=beta\n", "home_game_selected=outside\n") + "api_token=live-fixture\n";
+        let live = super::edit(&before, "home_game_selected", ("beta", "outside")) + "api_token = \"live-fixture\"\n";
         write_fixture(h.conf(), &live)?;
         let backup = h.conf().with_extension("bak");
         // 这里检验的是可信旧代，独立 .bak 不能成为替代来源。
@@ -96,8 +95,8 @@ fn explicit_previous_restore_preserves_live_original_and_does_not_rotate_damage_
     // 读回实际首页设置，不以结果缓存的通过状态代替业务成功。
     assert_eq!(home_games(&result)["state"], "consistent");
     assert_eq!(f.h.json(&["ui-preferences", "home-games"])?["selected"], "alpha");
-    let restored = fs::read_to_string(f.h.conf())?;
-    assert!(restored.contains("api_token=live-fixture\n"));
+    let restored = super::config_document::parse(&fs::read_to_string(f.h.conf())?)?;
+    assert_eq!(restored["api_token"].as_str(), Some("live-fixture"));
     // 恢复应留下一份原件，并保留私有字段而不是将它导入对象库。
     let mut kept = Vec::new();
     for dir in fs::read_dir(f.h.conf().parent().context("配置目录")?)? {
@@ -192,8 +191,8 @@ fn change_after_confirmation(f: &Copies, change: &str) -> Result {
             move_fixture(&old, &held)?;
             fs::copy(held, old)?;
         }
-        "target-edited" => write_fixture(f.h.conf(), f.live.replace("home_game_selected=outside", "home_game_selected=beta"))?,
-        "target-extra-edit" => write_fixture(f.h.conf(), f.live.replace("api_token=live-fixture", "api_token=later-fixture"))?,
+        "target-edited" => write_fixture(f.h.conf(), super::edit(&f.live, "home_game_selected", ("outside", "beta")))?,
+        "target-extra-edit" => write_fixture(f.h.conf(), super::edit(&f.live, "api_token", ("live-fixture", "later-fixture")))?,
         _ => {
             let held = f.h.0.path().join("live");
             move_fixture(f.h.conf(), &held)?;
@@ -239,8 +238,7 @@ fn game_config_previous_survives_interrupted_settlement_without_replaying_public
     index.execute_batch("CREATE TRIGGER stop_finish BEFORE DELETE ON steps BEGIN SELECT RAISE(ABORT,'fixture'); END")?;
     h.reject(APPLY)?;
     let published = read_fixture(&conf)?;
-    let contents = std::str::from_utf8(&published)?;
-    assert!(contents.contains("quality=first\n") && contents.contains("api_token=fixture-secret\n"));
+    assert_eq!(published, b"version = 3\ngame_id = \"sample\"\napi_token = \"fixture-secret\"\nquality = \"first\"\n");
     let identity = fs::metadata(&conf)?.ino();
     assert_eq!(h.current_digest("config-game", "sample")?.as_deref(), Some(latest.as_str()));
     index.execute_batch("DROP TRIGGER stop_finish")?;
@@ -260,7 +258,7 @@ fn missing_latest_and_independent_backup_resume_only_the_selected_previous() -> 
     // 单独让当前对象缺失，不把未验证的缺失笼统记作内容损坏。
     move_fixture(f.object(&f.latest), f.h.0.path().join("absent-object"))?;
     let backup = f.h.conf().with_extension("bak");
-    let bytes = f.live.replace("home_game_selected=outside", "home_game_selected=beta");
+    let bytes = super::edit(&f.live, "home_game_selected", ("outside", "beta"));
     write_fixture(&backup, &bytes)?;
     let r = f.h.check()?;
     let items = r["items"].as_array().context("缺少恢复项")?;
@@ -291,7 +289,7 @@ fn exhausted_home_game_sources(live_is_valid: bool) -> Result {
     let f = Copies::new()?;
     let backup = f.h.conf().with_extension("bak");
     // 验证起先有合法备份，才能将后面的拒绝归因于证据耗尽。
-    write_fixture(&backup, f.live.replace("home_game_selected=outside", "home_game_selected=alpha"))?;
+    write_fixture(&backup, super::edit(&f.live, "home_game_selected", ("outside", "alpha")))?;
     let baseline = f.h.check()?;
     assert!(baseline["items"].as_array().unwrap().iter().any(|item| {
         item["kind"] == KIND && item["key"] == "global" && item["source"] == "backup" && item["actions"] == json!(["restore"])
@@ -412,8 +410,9 @@ fn isolated_business_database_failure_preserves_its_evidence_and_allows_config_w
     // 正常设置与显式离线恢复都使用原配置，不借坏库生存，也不修补坏库。
     h.json(&["ui-preferences", "language", "en"])?;
     let conf = fs::read_to_string(h.conf())?;
-    assert!(conf.contains("language=en\n"));
-    write_fixture(h.conf(), conf.replace("home_game_selected=first", "home_game_selected=outside"))?;
+    let fields = super::config_document::parse(&conf)?;
+    assert_eq!(fields["language"].as_str(), Some("en"));
+    write_fixture(h.conf(), super::edit(&conf, "home_game_selected", ("first", "outside")))?;
     assert_eq!(h.json(&["ui-preferences", "home-games"])?["selected"], "outside");
     let report = h.check()?;
     h.choose_item(&report, home_games(&report), "restore")?;

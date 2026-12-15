@@ -1,51 +1,60 @@
 //! 活动资源清单将稳定的导入器 ID 绑定到游戏；资源库条目不能启动游戏。
 
 mod adapters;
+mod archives;
+#[cfg(test)]
+mod bindings;
+pub(super) mod catalog;
+pub(super) mod compiler;
 mod delivery;
 mod importer;
 mod origins;
+pub(super) mod overtone;
+mod selection;
 
-use super::invalid;
+use super::{artifacts, invalid};
+use crate::server::migoto::Protocol;
 use crate::server::{
     filesystem::{descriptor, open_existing},
     game_install::{
-        manifest::{hex, valid_id},
+        manifest::{valid_id, validate_path},
         transfer::decode,
     },
+    resource_updater::manifest::signed_package_path,
+    resource_version::ResourceVersion,
 };
 use adapters::{Dx12Adapter, Vulkan};
+pub(super) use archives::{Archive, asset_name, frozen_tag};
 pub(crate) use delivery::PackageSource;
-pub(super) use delivery::marker;
 pub(crate) use importer::Importer;
-pub(super) use origins::{ReleaseUrls, attachment, direct_name, legacy, official_asset, official_reshade, reshade_origin, reshade_runtime};
+pub(super) use origins::{
+    ReleaseUrls, attachment, direct_name, legacy, official_asset, official_reshade, reject_alias, reshade_origin, reshade_runtime,
+};
+use overtone::Overtone;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     fs::File,
     io::{self, Read},
     os::unix::fs::OpenOptionsExt,
-    path::Path,
+    path::{Path, PathBuf},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 const SOURCE_LIMIT: u64 = 1024 * 1024;
 
-pub(super) const PROJECT_BUNNY: &str = "projectbunny";
-pub(super) const WWMI_DX12: &str = "wwmi-dx12";
+#[cfg(test)]
 pub(super) const RESHADE_ADDON: &str = "reshade-addon";
 
 pub(super) fn pinned_package(id: &str) -> bool {
-    matches!(id, PROJECT_BUNNY | WWMI_DX12 | RESHADE_ADDON)
-}
-
-// 只有原版 WWMI 的附件名去掉标签前缀；GitHub URL 中的标签保持原样。
-pub(super) fn zip_tag<'a>(source: &str, tag: &'a str) -> &'a str {
-    if source == WWMI_DX12 { tag.strip_prefix('v').unwrap_or(tag) } else { tag }
+    artifacts::is_native(id) || artifacts::is_compiler(id) || Archive::for_id(id).pinned()
 }
 
 // 清单和历史收据共用字段边界；冻结任务不会回读当前清单。
 pub(super) fn valid_pinned_release(source: &str, (version, size, published_at): (&str, u64, &str)) -> bool {
-    let stable = if source == RESHADE_ADDON { stable_version(version) } else { stable_tag(version, 'v') };
+    // 版本格式由可信包身份选择，声明失效时不能改用普通仓库的标签协议。
+    let (Ok(installer), Ok(native)) = (artifacts::installer(), artifacts::native()) else { return false };
+    let stable = if source == installer || source == native { stable_version(version) } else { stable_tag(version, 'v') };
     // 收据的发布时间必须可解析，展示时才能按真实发行记录排序。
     stable && (1..=super::packages::ZIP_LIMIT).contains(&size) && OffsetDateTime::parse(published_at, &Rfc3339).is_ok()
 }
@@ -59,67 +68,102 @@ struct WwmiDx12Mapping {
     reshade: Option<String>,
 }
 
+// 配置属于本次游戏启动，不改变插件、核心和 ReShade 的部署身份。
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, rename_all(serialize = "camelCase"))]
+pub(crate) struct WwmiSession {
+    argument: String,
+    // 只有早于 1.0.3 的旧映射未记录游戏相对根。新表即使在老版本内也必须完整。
+    client_root: Option<String>,
+}
+
+impl WwmiSession {
+    fn legacy() -> Option<Self> {
+        Some(Self { argument: super::registry::layout().ok()?.legacy_argument.clone(), client_root: None })
+    }
+
+    fn valid(&self) -> bool {
+        valid_renderer_argument(&self.argument)
+            && self.client_root.as_ref().is_some_and(|root| root.len() <= 1024 && validate_path(root).is_ok())
+    }
+}
+
+// 只描述直启时交给游戏的参数，发行方启动器不使用它。
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Dx11 {
+    argument: String,
+}
+
+// Serde 默认也按位置解码结构体，先要求 TOML 表，避免把 ["-flag"] 当作具名声明。
+fn table<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(deserializer: D) -> Result<Option<T>, D::Error> {
+    let table = toml::Table::deserialize(deserializer)?;
+    table.try_into().map(Some).map_err(serde::de::Error::custom)
+}
+
 // 独立 ProjectBunny DLL 与可选的托管 INI 使用不同的校验和部署路径。
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Dx12 {
     #[serde(default)]
-    importer: Dx12Importer,
+    importer: Option<String>,
     argument: String,
     pub(super) version: String,
     sha256: String,
     // 这是设置页投影，不允许配置文件自行声明下载包。
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
-    pub(super) package: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) package: Option<String>,
+    #[serde(default, deserialize_with = "table", skip_serializing_if = "Option::is_none")]
     pub adapter: Option<Dx12Adapter>,
 }
 
-// 旧版 [sources.dx12] 专指 ProjectBunny；其他实现不能借用它的单 DLL 校验与部署方式。
-#[derive(Debug, Default, Deserialize, Serialize)]
-enum Dx12Importer {
-    #[default]
-    #[serde(rename = "projectbunny")]
-    ProjectBunny,
+impl Dx12 {
+    // 已有清单的可选代理标识可省略，错误或未知的显式值必须拒绝。
+    pub(super) fn proxy(&self) -> io::Result<&str> {
+        match self.importer.as_deref() {
+            Some(id) => Ok(id),
+            None => super::registry::legacy_proxy(),
+        }
+    }
 }
 
 // 仅供显示；不包含启动参数或 DLL 摘要。
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Dx12Status {
-    importer: Dx12StatusImporter,
+    importer: String,
     version: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
-enum Dx12StatusImporter {
-    #[serde(rename = "wwmi-dx12-rt")]
-    WwmiDx12Rt,
-}
-
-fn stable_tag(tag: &str, prefix: char) -> bool {
+pub(super) fn stable_tag(tag: &str, prefix: char) -> bool {
     tag.strip_prefix(prefix).is_some_and(stable_version)
 }
 
-fn stable_version(version: &str) -> bool {
+pub(super) fn stable_version(version: &str) -> bool {
     let parsed = semver::Version::parse(version);
     parsed.is_ok_and(|version| version.pre.is_empty() && version.build.is_empty())
 }
 
-impl Dx12 {
-    fn valid(&self) -> bool {
-        let flag = self.argument.strip_prefix('-').unwrap_or_default();
-        // 渲染参数必须是一个开关，不能夹带路径、引号或第二个参数。
-        flag.len() <= 63
-            && flag.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
-            && flag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && stable_tag(&self.version, 'v')
-            && hex(&self.sha256, 64)
-    }
+// 渲染参数必须是一个开关，不能夹带路径、引号或第二个参数。
+pub(crate) fn valid_renderer_argument(argument: &str) -> bool {
+    let flag = argument.strip_prefix('-').unwrap_or_default();
+    flag.len() <= 63
+        && flag.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+        && flag.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 #[derive(Deserialize)]
 struct Sources {
+    #[serde(default)]
+    overtone_releases: Vec<overtone::Release>,
+    #[serde(default)]
+    overtone_compilers: Vec<PinnedRelease>,
+    #[serde(default)]
+    reshade_releases: Vec<PinnedRelease>,
+    #[serde(default)]
+    release_routes: Vec<Sources>,
+    release_selection: Option<catalog::Selection>,
+    version: Option<ResourceVersion>,
     github_releases: Option<ReleaseUrls>,
     sources: Vec<Source>,
 }
@@ -132,11 +176,26 @@ struct Source {
     #[serde(default)]
     repo: String,
     game_id: Option<String>,
+    loaders: Option<Vec<super::MigotoMode>>,
+    optimize_dx11_ini: Option<bool>,
     provider: Option<String>,
     assets: Option<Assets>,
+    #[serde(default, deserialize_with = "table")]
+    dx11: Option<Dx11>,
+    dx12_package: Option<String>,
+    #[serde(default, deserialize_with = "table")]
     dx12: Option<Dx12>,
+    #[serde(default, deserialize_with = "table")]
     dx12_status: Option<Dx12Status>,
+    #[serde(default, deserialize_with = "table")]
+    overtone: Option<Overtone>,
+    #[serde(default, deserialize_with = "table")]
+    overtone_compiler: Option<compiler::Compiler>,
+    #[serde(default, deserialize_with = "table")]
     wwmi_dx12: Option<WwmiDx12Mapping>,
+    #[serde(default, deserialize_with = "table")]
+    wwmi_session: Option<WwmiSession>,
+    #[serde(default, deserialize_with = "table")]
     vulkan: Option<Vulkan>,
     pinned: Option<PinnedRelease>,
 }
@@ -147,7 +206,7 @@ struct Assets {
     x86_64: Option<Vec<String>>,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct PinnedRelease {
     pub version: String,
@@ -166,7 +225,7 @@ impl PinnedRelease {
     }
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub(super) struct DirectDownload {
     pub url: String,
@@ -199,47 +258,48 @@ fn valid_repo_part(part: &str) -> bool {
 }
 
 // 在筛掉通用条目之前检查全部行，损坏的分发清单不能部分生效。
-fn validate_source(source: &Source, rules: (&ReleaseUrls, &Sources)) -> io::Result<()> {
-    if !valid_id(&source.id) || source.name.trim().is_empty() || (source.id != RESHADE_ADDON && !valid_repo(&source.repo)) {
+fn validate_source(source: &Source, rules: (Option<&ReleaseUrls>, &Sources)) -> io::Result<()> {
+    if !valid_id(&source.id) || source.name.trim().is_empty() || (source.id != artifacts::installer()? && !valid_repo(&source.repo)) {
         return Err(invalid(format!("来源 {:?} 的 ID、名称或仓库无效。", source.id)));
     }
-    validate_dx12_source(source)?;
-    validate_wwmi_mapping(source)?;
+    // 发行方入口可以独立声明优化策略。公共库和未绑定游戏的来源连显式关闭也不能声明。
+    if source.optimize_dx11_ini.is_some() && (source.game_id.is_none() || Archive::for_id(&source.id) == Archive::Library) {
+        return Err(invalid(format!("来源 {} 不是游戏导入器，不能声明 optimize_dx11_ini。", source.id)));
+    }
+    // 旧清单可省略直启参数。显式声明时，公共运行库即使误填 game_id 也不能成为导入器。
+    if let Some(dx11) = &source.dx11
+        && (source.game_id.is_none() || Archive::for_id(&source.id) == Archive::Library || !valid_renderer_argument(&dx11.argument))
+    {
+        return Err(invalid(format!("来源 {} 的游戏绑定或 DX11 启动参数无效，请检查 [sources.dx11] 的 argument。", source.id)));
+    }
+    if source.game_id.is_some() && Archive::for_id(&source.id) == Archive::Library {
+        return Err(invalid("XXMI 公共库不能登记游戏。"));
+    }
+    adapters::validate_dx12_source(source)?;
+    adapters::validate_wwmi_mapping(source)?;
+    overtone::validate(source, rules.1)?;
     delivery::validate(source, rules)?;
     adapters::validate_source(source)
 }
 
-fn validate_dx12_source(source: &Source) -> io::Result<()> {
-    // WWMI 仍可登记 DX11；状态字段不授权任何 DX12 启动参数。
-    if source.dx12.as_ref().is_some_and(|dx12| source.id == "wwmi" || source.game_id.is_none() || !dx12.valid()) {
-        return Err(invalid(format!("来源 {} 的 ProjectBunny DX12 固定版本、摘要或启动参数无效。", source.id)));
+impl Source {
+    // 显式列表限定当前游戏能使用的协议，重复项必须报错，空列表明确禁用。
+    fn validate_loaders(&self) -> io::Result<()> {
+        let Some(modes) = &self.loaders else { return Ok(()) };
+        let mut seen = HashSet::new();
+        if self.game_id.is_none() || modes.iter().any(|mode| !seen.insert(mode.folder())) {
+            return Err(invalid("加载器必须绑定游戏，且登记不能重复。"));
+        }
+        Ok(())
     }
-    if source
-        .dx12_status
-        .as_ref()
-        .is_some_and(|status| source.id != "wwmi" || source.game_id.is_none() || !stable_tag(&status.version, 'v'))
-    {
-        return Err(invalid(format!("来源 {} 的 WWMI-DX12-RT 状态无效。", source.id)));
-    }
-    Ok(())
 }
 
-fn validate_wwmi_mapping(source: &Source) -> io::Result<()> {
-    // 原版必须关联到鸣潮本身；RT 的登记不能赋予它启动权限。
-    if let Some(mapping) = &source.wwmi_dx12
-        && ((source.id.as_str(), source.game_id.as_deref(), mapping.package.as_str()) != ("wwmi", Some("wuthering-waves"), WWMI_DX12)
-            || mapping.reshade.as_deref().is_some_and(|id| id != RESHADE_ADDON))
-    {
-        return Err(invalid(format!("来源 {} 的 WWMI-DX12 原版游戏或发行包映射无效。", source.id)));
-    }
-    Ok(())
-}
-
-fn validate_mappings(sources: &[Source], rules: (&ReleaseUrls, &Sources)) -> io::Result<()> {
+fn validate_mappings(sources: &[Source], rules: (Option<&ReleaseUrls>, &Sources)) -> io::Result<()> {
     let mut ids = HashSet::new();
     let mut games = HashSet::new();
     for source in sources {
         validate_source(source, rules)?;
+        source.validate_loaders()?;
         // 通用资源库也占用导入器 ID，不能与同名游戏导入器并存。
         if !ids.insert(source.id.as_str()) {
             return Err(invalid(format!("导入器 ID 重复：{}。", source.id)));
@@ -248,24 +308,7 @@ fn validate_mappings(sources: &[Source], rules: (&ReleaseUrls, &Sources)) -> io:
             register_game(&mut games, (&source.id, game_id))?;
         }
     }
-    validate_mapping_dependencies(sources, &ids)
-}
-
-fn validate_mapping_dependencies(sources: &[Source], ids: &HashSet<&str>) -> io::Result<()> {
-    // 独立发行包必须先登记，游戏映射才能使用对应运行库。
-    if !ids.contains(WWMI_DX12) && sources.iter().any(|source| source.wwmi_dx12.is_some()) {
-        return Err(invalid("已登记 WWMI-DX12 原版但缺少独立的发行包来源。"));
-    }
-    if !ids.contains(RESHADE_ADDON) && sources.iter().any(Source::uses_reshade) {
-        return Err(invalid("已登记托管 ReShade 但缺少完整附加组件发行包。"));
-    }
-    adapters::validate_registration(sources, ids)
-}
-
-impl Source {
-    fn uses_reshade(&self) -> bool {
-        self.wwmi_dx12.as_ref().and_then(|mapping| mapping.reshade.as_ref()).is_some()
-    }
+    adapters::validate_registration(sources, &ids)
 }
 
 // 每个有效游戏只能关联一个导入器，不按清单顺序处理冲突。
@@ -280,43 +323,64 @@ fn register_game<'a>(games: &mut HashSet<&'a str>, (source, game): (&str, &'a st
 }
 
 fn parse_sources(bytes: &[u8]) -> io::Result<Sources> {
-    let sources: Sources = toml::from_slice(bytes).map_err(io::Error::other)?;
-    // 只有完全没有模板的旧清单沿用历史地址；显式配置损坏必须直接报告。
-    let urls = match &sources.github_releases {
-        Some(urls) => {
-            urls.validate()?;
-            urls
+    super::registry::validate()?;
+    let mut sources: Sources = toml::from_slice(bytes).map_err(io::Error::other)?;
+    // 检查远程候选时只能用同一份签名正文，不能提前改变已安装的发行选择。
+    let signed = catalog::verify_if_required(bytes, &sources)?;
+    let policy = match signed.as_deref() {
+        Some(policy) => {
+            sources.select(policy)?;
+            policy
         }
-        None => legacy()?,
+        None => catalog::bundled()?,
     };
-    let validate = |policy: &Sources| validate_mappings(&sources.sources, (urls, policy));
-    // 普通来源不依赖固定发行方的离线授权表。
-    if sources.sources.iter().any(|source| delivery::protected_github(&source.id)) {
-        origins::with_policy(validate)?;
-    } else {
-        validate(&sources)?;
+    // 未配置模板时仍能校验游戏映射和离线收据，不能据此生成新请求。
+    let urls = sources.github_releases.as_ref();
+    if let Some(urls) = urls {
+        urls.validate()?;
     }
+    // 同一份发行方授权既核准受保护 ID，也阻止将受保护仓库改挂到普通 ID。
+    validate_mappings(&sources.sources, (urls, policy))?;
+    sources.validate_contract()?;
     Ok(sources)
 }
 
 // 仅当专用校验通过，才标出由固定配置授权、无需走仓库协议校验的条目。
 pub(crate) fn validate_sources(bytes: &[u8]) -> io::Result<Option<usize>> {
     let sources = parse_sources(bytes)?;
-    Ok(sources.sources.iter().position(|source| source.id == RESHADE_ADDON))
+    let installer = artifacts::installer()?;
+    Ok(sources.sources.iter().position(|source| source.id == installer))
+}
+
+impl Importer {
+    // 普通直启仅复用资源声明的参数，无需安装 Mod 或读取桥接器配置。
+    pub(super) fn renderer_argument(&self, mode: super::MigotoMode) -> Option<&str> {
+        if !self.capabilities().iter().any(|capability| capability.mode == mode) {
+            return None;
+        }
+        Some(match mode.protocol() {
+            Protocol::Importer => &self.dx11.as_ref()?.argument,
+            Protocol::Proxy | Protocol::Adapter => &self.dx12.as_ref()?.argument,
+            Protocol::Addon => &self.wwmi_session.as_ref()?.argument,
+            Protocol::Native => &self.overtone.as_ref()?.argument,
+        })
+    }
 }
 
 pub(super) fn parse_importers(bytes: &[u8]) -> io::Result<Vec<Importer>> {
-    Ok(importer::project(parse_sources(bytes)?.sources))
+    importer::project(parse_sources(bytes)?.sources)
 }
 
-fn read_sources(directory: &Path) -> io::Result<Vec<u8>> {
+fn read_sources(path: &Path) -> io::Result<Vec<u8>> {
+    let directory = path.parent().ok_or_else(|| invalid("签名包清单缺少父目录"))?;
+    let name = path.file_name().ok_or_else(|| invalid("签名包清单缺少文件名"))?;
     // 每次从活动目录打开当前清单；同步资源后无需重新启动桌面。
     let dir = open_existing(directory)?;
     // 从已打开的目录定位清单，拒绝文件链接，也不阻塞等待管道的另一端。
     let mut options = File::options();
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let options = options.read(true);
-    let file = options.open(descriptor(&dir).join("sources.toml"))?;
+    let file = options.open(descriptor(&dir).join(name))?;
     // 打开后再查类型，确保校验与读取使用同一个文件。
     if !file.metadata()?.is_file() {
         return Err(invalid("配置必须是普通文件。"));
@@ -331,31 +395,41 @@ fn read_sources(directory: &Path) -> io::Result<Vec<u8>> {
 }
 
 // 开发模式只认当前工作树，静态桌面读取所选数据目录中的活动清单。
-fn importer_directory(data_dir: &Path) -> std::path::PathBuf {
-    crate::development_resources().map_or_else(|| data_dir.join("resource/3DMigoto"), |root| root.join("3DMigoto"))
+fn source_path(data_dir: &Path) -> io::Result<PathBuf> {
+    let relative = signed_package_path()?;
+    Ok(crate::development_resources().map_or_else(|| data_dir.join("resource").join(relative), |root| root.join(relative)))
 }
 
 pub(super) fn importers(data_dir: &Path) -> io::Result<Vec<Importer>> {
-    let directory = importer_directory(data_dir);
+    super::registry::validate()?;
+    let path = source_path(data_dir)?;
     // 尚未同步等价于没有已登记来源；损坏和无权限不能被当作空清单。
-    match read_sources(&directory).and_then(|bytes| parse_importers(&bytes)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound && crate::development_resources().is_none() => Ok(Vec::new()),
-        result => result.map_err(|error| invalid(format!("无法读取 3DMigoto 来源 {}：{error}", directory.join("sources.toml").display()))),
-    }
+    let parsed = match read_sources(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && crate::development_resources().is_none() => return Ok(Vec::new()),
+        result => result.and_then(|bytes| parse_importers(&bytes)),
+    };
+    // 只有尚未同步的活动清单可视作无条目，解析过程中缺失的可信声明必须报告。
+    let entries = parsed.map_err(|error| invalid(format!("无法读取签名包来源 {}：{error}", path.display())))?;
+    importer::bind_games(data_dir, entries)
 }
 
 pub(super) fn package(data_dir: &Path, id: &str) -> io::Result<PackageSource> {
     if !valid_id(id) {
         return Err(invalid("3DMigoto 来源 ID 无效。"));
     }
-    let directory = importer_directory(data_dir);
-    let bytes =
-        read_sources(&directory).map_err(|e| io::Error::new(e.kind(), format!("{}：{e}", directory.join("sources.toml").display())))?;
+    let path = source_path(data_dir)?;
+    let bytes = read_sources(&path).map_err(|e| io::Error::new(e.kind(), format!("{}：{e}", path.display())))?;
     let config = parse_sources(&bytes)?;
+    if id == artifacts::compiler()? {
+        return compiler::package(&config.sources);
+    }
+    if id == artifacts::native()? {
+        return overtone::package(&config.sources);
+    }
     config
         .sources
         .into_iter()
         .find(|source| source.id == id)
         .ok_or_else(|| invalid(format!("未登记的 3DMigoto 来源：{id}。")))?
-        .into_package(config.github_releases.map_or_else(|| legacy().cloned(), Ok)?)
+        .into_package(config.github_releases)
 }

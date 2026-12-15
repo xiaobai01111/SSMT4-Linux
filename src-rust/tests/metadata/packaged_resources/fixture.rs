@@ -81,9 +81,9 @@ impl Fixture {
         let mut process = Process::start(self.command().arg("metadata-session"))?;
         let hello = process.receive()?;
         self.assert_ready(&hello);
-        assert_eq!(hello["profile"], json!(self.home.root().join("electron")), "{hello}");
+        assert_eq!(hello["profile"], json!(self.home.profile()), "{hello}");
         // 复用真实档案路径；只模拟 Chromium 首次打开 IndexedDB 后的目录存在性。
-        fs::create_dir_all(self.home.root().join("electron/IndexedDB")).context("建立测试 Chromium 存储目录")?;
+        fs::create_dir_all(self.home.profile().join("IndexedDB")).context("建立测试 Chromium 存储目录")?;
         Ok(Session { fixture: self, process, hello })
     }
 
@@ -94,10 +94,10 @@ impl Fixture {
         let script = br#"#!/bin/sh
 set -eu
 IFS= read -r log_hello
-original=$HOME/.SSMT4-Linux/electron
+original=$HOME/.local/share/ssmt4-linux/electron
 test "$1" = "--user-data-dir=$SSMT4_METADATA_PROFILE"
-test "$original" != "$SSMT4_METADATA_PROFILE"
-test "$original" -ef "$SSMT4_METADATA_PROFILE"
+test "$original" = "$SSMT4_METADATA_PROFILE"
+test -d "$original"
 printf '%s' "$SSMT4_METADATA_HANDSHAKE" > window-handshake.json
 "#;
         write_fixture(&probe, script)?;

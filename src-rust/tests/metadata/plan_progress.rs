@@ -64,7 +64,8 @@ fn partial_readbacks_survive_check_and_restart_without_certifying_a_failed_settl
     let first = read_fixture(path("alpha"))?;
     // 每次根进程退出后直接读磁盘，不能仅取上一次助手响应中的业务值。
     assert_ne!(first, document("alpha", "external").as_bytes());
-    assert!(std::str::from_utf8(&first)?.contains("quality=trusted\n"));
+    let fields = super::config_document::parse(std::str::from_utf8(&first)?)?;
+    assert_eq!(fields["quality"].as_str(), Some("trusted"));
     assert_eq!(read_fixture(path("beta"))?, document("beta", "external").as_bytes());
     progress(&status()?, "publishing", &[("alpha", true), ("beta", false)]);
     home.reject(&["ui-metadata", "cancel"])?;
@@ -78,7 +79,8 @@ fn partial_readbacks_survive_check_and_restart_without_certifying_a_failed_settl
     let checked = [("alpha", true), ("beta", true)];
     let second = read_fixture(path("beta"))?;
     // 即使最后一次清理事务失败，已发布的第二项也必须可读。
-    assert!(std::str::from_utf8(&second)?.contains("quality=trusted\n"));
+    let fields = super::config_document::parse(std::str::from_utf8(&second)?)?;
+    assert_eq!(fields["quality"].as_str(), Some("trusted"));
     home.ok(&[], None)?;
     progress(&status()?, "settling", &checked);
     progress(&home.check()?, "settling", &checked);

@@ -57,8 +57,8 @@ test('下载中心区分速度、等待队列和不同安装阶段', async () =>
 })
 
 test('远程 Mod 在传输中可取消但不可暂停；发布期间不能取消', async () => {
-  const remote: DownloadJob = { ...transfer, kind: 'remoteMod', releaseId: 'wwmi:9:nexus:1:4' }
-  const publishing = { ...remote, jobId: '91', phase: 'publishing' } as const
+  const remote: DownloadJob = { ...transfer, kind: 'remoteMod', actions: ['cancel'], releaseId: 'wwmi:9:dx12:nexus:1:4' }
+  const publishing = { ...remote, jobId: '91', phase: 'publishing', actions: [] } as const
   const { bridge } = downloadsHost([remote, publishing])
   const { root } = await mountSurface(App, { path: '/downloads', globals: { ssmt4Desktop: { databaseReady: true, downloads: bridge } } })
   await vi.waitFor(() => expect(root.querySelector('#download-91')).not.toBeNull())

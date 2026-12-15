@@ -6,15 +6,6 @@ use std::os::unix::fs::symlink;
 const GAME: &str = "raw-app";
 const CAPACITY: usize = 4 * 1024 * 1024;
 
-fn fixture_database(home: &Path) -> Result<Connection, Box<dyn std::error::Error>> {
-    // 这里只需登记本机测试程序；不要求开发者工作树里的游戏资源已经通过分发校验。
-    let output = app(home).current_dir(home).arg("storage-bootstrap").output()?;
-    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-    let layout: Value = serde_json::from_slice(&output.stdout)?;
-    let db = Connection::open(active_path(&layout, "config")?.join("ssmt4.sqlite3"))?;
-    Ok(db)
-}
-
 fn run(home: &Path, raw: Option<&str>) -> Result<Value, Box<dyn std::error::Error>> {
     let mut command = app(home);
     if let Some(value) = raw {
@@ -52,6 +43,7 @@ fn raw_game_capture_is_opt_in_bounded_and_does_not_follow_redirected_storage() -
     }
     let dir = tempfile::tempdir()?;
     let home = dir.path();
+    // 只登记本机测试程序，日志捕获不依赖项目分发的游戏资源。
     let db = fixture_database(home)?;
     let exe = home.join("raw-game");
     // 宿主开关不能进入游戏。可见文本和二进制输出分别验证两条管道及容量边界。

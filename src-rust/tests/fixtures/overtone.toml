@@ -1,0 +1,9 @@
+[sources.overtone]
+version = "26.1211.0"
+release_url = "https://github.com/tonewright/overtone-releases/releases/tag/runtime-v26.1211.0"
+argument = "-dx12"
+game = "fixture"
+library = "Example Game"
+dxgi_sha256 = "d2b5ad675513141a87745e869162a801368f2d1a8213ac16c9d43cb5fb4b9c44"
+d3d12_sha256 = "4da345de0f13b8b52f5e1bbd317c2f821236f4d22085b8aa5034c5b730383f11"
+start_sha256 = "15241dfec1bf4d22c8bef5f3d4f28fac2428d7a9aac6f61ac90eaea245b44be5"

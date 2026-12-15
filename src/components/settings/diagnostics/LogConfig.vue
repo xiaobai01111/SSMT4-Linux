@@ -10,7 +10,7 @@ import 'daisyui/components/toggle.css'
 import { showMessage, showNotification } from '@/features/feedback/notifications'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
-import { logStorageLimits, validLogStorageLimit, validLogStoragePolicy, type LogStoragePolicy } from '@/shared/diagnostics/log-storage'
+import { logStoragePacket, type LogStorageLimits, type LogStoragePolicy, type LogStorageRules } from '@/shared/diagnostics/logStorage'
 import { useStorageStore } from '@/stores/storage/locations'
 
 const t = useUiText()
@@ -27,15 +27,21 @@ const fields = [
 ] as const
 
 // 清空数字输入时 Vue 会暂存字符串，校验通过后才形成可提交的策略。
-type Limit = keyof typeof logStorageLimits
+type Limit = keyof LogStorageLimits
 type Draft = Pick<LogStoragePolicy, 'enabled' | 'compress' | 'rawGameCapture'> & Record<Limit, number | string>
 const draft = ref<Draft>()
+const rules = shallowRef<LogStorageRules>()
 const stage = ref<'reading' | 'ready' | 'saving' | 'read-error'>('reading')
 const readError = ref('')
 const edited = ref(false)
 const title = () => t('settings.logs.storage')
-const missingSize = computed(() => draft.value?.compress && draft.value.maxFileMiB === 0)
-const policy = computed(() => validLogStoragePolicy(draft.value) ? draft.value : undefined)
+// 表单只按写者声明的范围提供即时反馈，不能把范围写入策略。
+const missingSize = computed(() => draft.value?.compress && rules.value
+  && typeof draft.value.maxFileMiB === 'number' && draft.value.maxFileMiB < rules.value.minCompressedFileMiB)
+const policy = computed(() => {
+  const value = draft.value
+  if (logStoragePacket(value) && !fields.some(([key]) => invalidField(key))) return value
+})
 const error = computed(() => {
   if (!edited.value) return
   if (missingSize.value) return 'settings.logs.compressionRequiresSize'
@@ -55,12 +61,22 @@ useFeedbackNotice(() => error.value ? {
   type: 'error', title: title(), text: t(error.value), id: 'log-storage-error', persistent: true,
 } : undefined)
 
+function withinRange(key: Limit, value: unknown): value is number {
+  const max = rules.value?.limits[key]
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && (max === undefined || value <= max)
+}
+
 function invalidField(key: Limit) {
-  return !validLogStorageLimit(draft.value?.[key], logStorageLimits[key]) || (key === 'maxFileMiB' && missingSize.value)
+  return !withinRange(key, draft.value?.[key]) || (key === 'maxFileMiB' && missingSize.value)
+}
+
+function fieldDescription(key: Limit) {
+  const hint = rules.value ? `log-storage-${key}-hint` : ''
+  return edited.value && invalidField(key) ? (hint + ' log-storage-error').trim() : hint || undefined
 }
 
 function formatMiB(value: number | string) {
-  if (!validLogStorageLimit(value, logStorageLimits.maxTotalMiB)) return
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) return
   if (value === 0) return t('settings.logs.unlimited')
   return value >= 1024 ? `${(value / 1024).toFixed(1)} GiB` : `${value} MiB`
 }
@@ -77,7 +93,7 @@ function formatAge(value: number) {
 }
 
 function fieldPreview(key: Limit, value: number | string) {
-  if (!validLogStorageLimit(value, logStorageLimits[key]) || (key === 'maxFileMiB' && missingSize.value)) return
+  if (!withinRange(key, value) || (key === 'maxFileMiB' && missingSize.value)) return
   if (value === 0) return t('settings.logs.unlimited')
   if (key === 'maxFileAgeSeconds') return formatAge(value)
   if (key === 'maxFiles') return t('settings.logs.plainTextCount', { count: value })
@@ -88,8 +104,8 @@ function fieldPreview(key: Limit, value: number | string) {
 const overviewLimits = computed(() => {
   const value = draft.value
   return {
-    total: value && formatMiB(value.maxTotalMiB),
-    file: value && formatMiB(value.maxFileMiB),
+    total: value && withinRange('maxTotalMiB', value.maxTotalMiB) ? formatMiB(value.maxTotalMiB) : undefined,
+    file: value && withinRange('maxFileMiB', value.maxFileMiB) ? formatMiB(value.maxFileMiB) : undefined,
     retention: value ? [fieldPreview('maxFiles', value.maxFiles), fieldPreview('maxDays', value.maxDays)] : [],
   }
 })
@@ -101,9 +117,16 @@ async function exchange(next?: LogStoragePolicy) {
   try {
     // 首次读取不伪造默认值；保存后用写者返回的快照替换草稿。
     // 发送普通对象，避免把 Vue 的响应式代理交给 Electron 的跨进程序列化。
-    const reply = next ? await bridge.setStoragePolicy({ ...next }) : await bridge.storagePolicy()
+    const reply = next ? await bridge.setStoragePolicy({ ...next }) : await bridge.storagePolicy('form')
     if (!reply || 'error' in reply) throw reply
-    draft.value = { ...reply }
+    if ('policy' in reply) {
+      rules.value = { limits: reply.limits, minCompressedFileMiB: reply.minCompressedFileMiB }
+      draft.value = { ...reply.policy }
+    } else {
+      // 旧版预加载把表单请求当作普通读取。没有范围时只校验传输形状，仍由原写者决定能否保存。
+      if (!next) rules.value = undefined
+      draft.value = { ...reply }
+    }
     readError.value = ''
     edited.value = false
     stage.value = 'ready'
@@ -296,12 +319,12 @@ onMounted(() => {
                   required
                   class="input input-sm tabular-nums"
                   :class="{ 'input-error': edited && invalidField(key) }"
-                  :max="logStorageLimits[key]"
+                  :max="rules?.limits[key]"
                   :disabled="stage === 'saving'"
                   :aria-invalid="edited && invalidField(key)"
-                  :aria-describedby="`log-storage-${key}-hint` + (edited && invalidField(key) ? ' log-storage-error' : '')"
+                  :aria-describedby="fieldDescription(key)"
                 >
-                <small :id="`log-storage-${key}-hint`">{{ t('settings.logs.range', { max: logStorageLimits[key].toLocaleString() }) }}</small>
+                <small v-if="rules" :id="`log-storage-${key}-hint`">{{ t('settings.logs.range', { max: rules.limits[key].toLocaleString() }) }}</small>
               </div>
             </div>
           </div>

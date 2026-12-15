@@ -1,0 +1,12 @@
+{
+  "extends": "../../.nuxt/tsconfig.app.json",
+  "compilerOptions": {
+    "tsBuildInfoFile": "../../.nuxt/tsconfig.frontend-tests.tsbuildinfo"
+  },
+  "include": [
+    "../../.nuxt/nuxt.d.ts",
+    "features/**/*.ts",
+    "shared/**/*.ts",
+    "stores/**/*.ts"
+  ]
+}

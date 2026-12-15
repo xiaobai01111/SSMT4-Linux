@@ -46,6 +46,8 @@ fn assert_resource(item: &Value, generation: i64, reason: Option<&str>) {
 
 fn assert_resources(report: &Value, reason: Option<&str>) {
     assert_eq!(report["mode"], "normal", "{report}");
+    // 浏览器握手、缓存状态和主动检查必须对同一把锁给出相同复查许可。
+    assert_eq!(report["resourcePending"], reason == Some(BUSY), "{report}");
     for key in KEYS {
         assert_resource(row(report, key), 1, reason);
     }

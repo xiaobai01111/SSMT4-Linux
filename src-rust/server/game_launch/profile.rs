@@ -1,4 +1,11 @@
-//! 整份配置按稳定游戏 ID 保存，只有启动相关字段会被宿主解释。
+//! 按稳定游戏 ID 保存配置，整份提交和局部修改共用迁移、恢复记录与部署清理。
+
+mod edit;
+mod editor;
+mod patch;
+pub(super) use edit::edit;
+pub(super) use editor::query;
+pub(super) use patch::patch;
 
 use super::{options::Options, runtime};
 use crate::server::{
@@ -11,9 +18,34 @@ use std::io::{self, Read};
 
 const LIMIT: usize = 8 * 1024 * 1024;
 
+/// 与桌面运行器一致，只有缺省模式的旧记录能沿用运行模板的选择。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::server) enum RuntimeMode {
+    Proton,
+    Native,
+    Invalid,
+}
+
+impl RuntimeMode {
+    pub(in crate::server) fn from_profile(profile: &Value) -> Self {
+        runtime::protocol(&profile["runtime"]).unwrap_or(Self::Invalid)
+    }
+
+    // 绑定借启动时同一个只读入口，不能在持有登记事务时迁移旧配置。
+    pub(in crate::server) fn saved(db: &Connection, game: &str) -> io::Result<Self> {
+        let profile = load_for_launch(db, game)?;
+        Ok(Self::from_profile(profile.as_ref().unwrap_or(&Value::Null)))
+    }
+}
+
 fn parse_record(bytes: &[u8]) -> io::Result<(Value, bool)> {
-    let mut value: Map<String, Value> = serde_json::from_slice(bytes)
+    let value: Map<String, Value> = serde_json::from_slice(bytes)
         .map_err(|error| io::Error::other(format!("游戏配置 JSON 无效（第 {} 行，第 {} 列）。", error.line(), error.column())))?;
+    normalize_record(value)
+}
+
+// 外部配置和数据库记录共用同一组兼容规则，导入格式不影响存储格式。
+fn normalize_record(mut value: Map<String, Value>) -> io::Result<(Value, bool)> {
     check_groups(&value)?;
     // 只有安装登记提供版本；兼容旧配置，不让手填值进入读取回执或新写入。
     let info = value.get_mut("info").and_then(Value::as_object_mut);
@@ -40,14 +72,18 @@ fn check_groups(value: &Map<String, Value>) -> io::Result<()> {
     if groups.all(Value::is_object) { Ok(()) } else { Err(io::Error::other("游戏配置分组必须是对象。")) }
 }
 
-pub(super) fn input(source: impl Read) -> io::Result<Value> {
-    // JSON 只从标准输入接收，避免把脚本路径及环境变量放在进程参数或日志中。
+fn payload(source: impl Read, limit: usize) -> io::Result<Vec<u8>> {
+    // 正文只从标准输入接收，避免把脚本路径及环境变量放在进程参数或日志中。
     let mut bytes = Vec::new();
-    source.take(LIMIT as u64 + 1).read_to_end(&mut bytes)?;
-    if bytes.len() > LIMIT {
-        return Err(io::Error::other("游戏配置超过 8 MiB。"));
+    source.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(io::Error::other(format!("游戏配置超过 {} MiB。", limit / 1024 / 1024)));
     }
-    parse_record(&bytes).map(|(profile, _)| profile)
+    Ok(bytes)
+}
+
+pub(super) fn input(source: impl Read) -> io::Result<Value> {
+    parse_record(&payload(source, LIMIT)?).map(|(profile, _)| profile)
 }
 
 fn stored(db: &Connection, id: &str) -> io::Result<Option<Value>> {
@@ -73,7 +109,7 @@ fn read_legacy(id: &str) -> io::Result<Option<Value>> {
     Config::for_user()?.read_legacy_profile(id)?.map(|text| parse_record(text.as_bytes()).map(|(profile, _)| profile)).transpose()
 }
 
-pub(super) fn load(db: &Connection, id: &str) -> io::Result<Option<Value>> {
+pub(in crate::server) fn load(db: &Connection, id: &str) -> io::Result<Option<Value>> {
     if let Some(current) = stored(db, id)? {
         return Ok(Some(current));
     }
@@ -82,18 +118,37 @@ pub(super) fn load(db: &Connection, id: &str) -> io::Result<Option<Value>> {
     }
     // 新安装不生成 .conf；首次读取旧配置时，不覆盖已经由另一窗口保存的新值。
     Config::for_user()?.migrate_profile(id, |old| {
-        let Some(old) = old else { return Ok(()) };
+        let Some(old) = old else { return Ok(false) };
         let (profile, removed) = parse_record(old.as_bytes())?;
         let tx = write_lock(db)?;
         if stored(&tx, id)?.is_some() {
-            return Ok(());
+            return Ok(true);
         }
         // 仅在丢弃旧字段时重新编码；迁移后仍需比较迁移前的文件值。
         let normalized = removed.then(|| serde_json::to_string(&profile)).transpose()?;
         let record = ProfileWrite { id, text: normalized.as_deref().unwrap_or(old), legacy_before: Some(old) };
-        record.publish(tx, None)
+        record.publish(tx, None)?;
+        Ok(true)
     })?;
     stored(db, id)
+}
+
+// 只同步已有的自定义主程序。自动模式继续跟随登记，不为它写死外部盘路径。
+// 调用方持有登记写事务，并将本行的脱敏前后值与登记放入同一组恢复凭据。
+pub(in crate::server) fn sync_executable(db: &Connection, id: &str, path: &std::path::Path) -> io::Result<Option<Value>> {
+    let path = path.to_str().ok_or_else(|| io::Error::other("游戏主程序路径无法用 UTF-8 表示"))?;
+    let sql = "SELECT json_extract(profile,'$.launch.executable') FROM game_launch_profiles WHERE game_id=?1";
+    let old: Option<String> = db.query_row(sql, [id], |row| row.get(0)).optional().map_err(io::Error::other)?.flatten();
+    if old.is_none_or(|value| value.is_empty() || value == path) {
+        return Ok(None);
+    }
+    let before = personal::profile_value(db, id)?.ok_or_else(|| io::Error::other("游戏配置已变化"))?;
+    let update = "UPDATE game_launch_profiles SET profile=json_set(profile,'$.launch.executable',?2) WHERE game_id=?1";
+    let changed = db.execute(update, params![id, path]).map_err(io::Error::other)?;
+    if changed != 1 {
+        return Err(io::Error::other("未能同步自定义主程序"));
+    }
+    Ok(Some(before))
 }
 
 fn write_lock(db: &Connection) -> io::Result<Transaction<'_>> {
@@ -124,49 +179,66 @@ impl ProfileWrite<'_> {
         crate::server::migoto::Cleanup::after_prune(cleanup.as_ref(), committed)
     }
 
-    fn persist(&self, db: &Connection, disable_bridge: bool) -> io::Result<()> {
-        let tx = write_lock(db)?;
+    fn persist((tx, id): (Transaction<'_>, &str), profile: &Value, legacy_before: Option<&str>) -> io::Result<()> {
+        validate_submission((&tx, id), profile)?;
+        let text = serde_json::to_string(profile)?;
+        // 两个各自未超限的提交合并后仍可能超限。在准备部署清理和恢复记录之前拒绝。
+        if text.len() > LIMIT {
+            return Err(io::Error::other("游戏配置超过 8 MiB。"));
+        }
+        // 原生模式不经 Bridge；切换模式或关闭开关都可能需要撤掉旧部署。
+        let disable_bridge = profile["launch"]["migotoEnabled"] != true || RuntimeMode::from_profile(profile) == RuntimeMode::Native;
         // 在另一个窗口能写入新开关之前，锁住旧设置仍可启动 Mod 的游戏。
-        let cleanup =
-            (disable_bridge && had_migoto(&tx, self.id)?).then(|| crate::server::migoto::Cleanup::plan(&tx, Some(self.id))).transpose()?;
-        self.publish(tx, cleanup)
+        let cleanup = (disable_bridge && had_migoto(&tx, id)?).then(|| crate::server::migoto::Cleanup::plan(&tx, Some(id))).transpose()?;
+        ProfileWrite { id, text: &text, legacy_before }.publish(tx, cleanup)
     }
 }
 
 // 允许先部署再打开游戏开关；保存仍关闭的配置不能撤销这次部署。
 fn had_migoto(db: &Connection, id: &str) -> io::Result<bool> {
-    let sql = "SELECT EXISTS(SELECT 1 FROM game_launch_profiles WHERE game_id=?1 AND
-        CASE WHEN json_valid(profile) THEN json_extract(profile,'$.launch.migotoEnabled')=1
-        AND coalesce(json_extract(profile,'$.runtime.mode'),'proton')<>'native' ELSE 0 END)";
-    db.query_row(sql, [id], crate::server::database::first_column).map_err(io::Error::other)
+    let before = stored(db, id)?;
+    Ok(before
+        .is_some_and(|profile| profile["launch"]["migotoEnabled"] == true && RuntimeMode::from_profile(&profile) == RuntimeMode::Proton))
 }
 
-fn validate_submission(profile: &Value) -> io::Result<()> {
-    // 正常提交还要用宿主 worker 校验；还原读取只能运行无副作用解析。
+fn validate_submission(game: (&Connection, &str), profile: &Value) -> io::Result<()> {
+    // 只检查语法，离线保存不要求已安装游戏或存在可用的工作进程。
+    runtime::checked_runtime(profile)?;
     let launch = Options::new(profile)?.launch;
     launch.validate()?;
-    if launch.needs_worker_validation() {
-        return runtime::validate_launch(&profile["launch"]);
+    if launch.relative_executable().is_some() {
+        runtime::require_direct_game(game)?;
     }
+    super::arguments::Arguments::tokenize(&launch.args)?;
     Ok(())
 }
 
-pub(super) fn save(db: &Connection, id: &str, profile: Value) -> io::Result<Value> {
-    validate_submission(&profile)?;
+// 此处的行存在性只决定是否需要旧配置锁，局部修改仍须在 SQLite 写事务内重新取值。
+fn with_legacy(db: &Connection, id: &str, apply: impl FnOnce(Option<&str>) -> io::Result<bool>) -> io::Result<()> {
     let sql = "SELECT EXISTS(SELECT 1 FROM game_launch_profiles WHERE game_id=?1)";
     let exists: bool = db.query_row(sql, [id], |row| row.get(0)).map_err(io::Error::other)?;
-    let text = serde_json::to_string(&profile)?;
-    // 原生模式不经 Bridge；切换模式或关闭开关都可能需要撤掉旧部署。
-    let disable_bridge = profile["launch"]["migotoEnabled"] != true || profile["runtime"]["mode"] == "native";
-    let apply = |legacy_before: Option<&str>| ProfileWrite { id, text: &text, legacy_before }.persist(db, disable_bridge);
     if exists {
-        apply(None)?;
+        apply(None).map(drop)
     } else {
         // 首次保存按旧配置锁 → SQLite 的顺序写入；正常保存不打开旧文件。
-        let config = Config::for_user()?;
-        config.migrate_profile(id, apply)?;
+        Config::for_user()?.migrate_profile(id, apply)
     }
+}
+
+pub(super) fn save(db: &Connection, id: &str, profile: Value) -> io::Result<Value> {
+    with_legacy(db, id, |legacy| {
+        ProfileWrite::persist((write_lock(db)?, id), &profile, legacy)?;
+        Ok(true)
+    })?;
     Ok(profile)
+}
+
+// 多个窗口首次保存时，排队期间新提交的行优先于旧配置或默认值。
+fn current(tx: &Connection, id: &str, legacy: Option<&str>) -> io::Result<Option<Value>> {
+    match (stored(tx, id)?, legacy) {
+        (None, Some(old)) => parse_record(old.as_bytes()).map(|(profile, _)| Some(profile)),
+        (profile, _) => Ok(profile),
+    }
 }
 
 #[cfg(test)]

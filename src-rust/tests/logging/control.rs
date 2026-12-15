@@ -199,6 +199,40 @@ fn saving_log_storage_policy_does_not_require_the_recovery_store() -> TestResult
 }
 
 #[test]
+fn storage_form_and_writer_share_limits_without_changing_legacy_policy() -> TestResult {
+    let home = tempfile::tempdir()?;
+    let (child, mut control) = start_writer(home.path())?;
+    // 新旧入口应看到同一份配置，表单约束不应成为磁盘字段。
+    let form: Value = control.accepted("storagePolicyForm", json!({}))?;
+    let original: Value = control.accepted("storagePolicy", json!({}))?;
+    assert_eq!(form["policy"], original);
+    assert_eq!(form["minCompressedFileMiB"], 1);
+    assert_eq!(control.exchange("storagePolicyForm", json!({"enabled":false}))?["code"], "INVALID");
+    // 写者在接收配置而非界面预览时执行上限检查；拒绝不应改变已有配置。
+    let mut boundary = original.clone();
+    let limits = form["limits"].as_object().expect("form limits");
+    assert_eq!(limits.len(), 6);
+    for (key, limit) in limits {
+        let mut excessive = original.clone();
+        excessive[key] = (limit.as_u64().expect("numeric limit") + 1).into();
+        assert_eq!(control.exchange("setStoragePolicy", excessive)?["code"], "INVALID");
+        boundary[key] = limit.clone();
+    }
+    // 开启压缩时零大小会破坏分卷约束，即使其他字段全部合法也必须拒绝。
+    boundary["compress"] = json!(true);
+    assert_eq!(control.exchange("setStoragePolicy", with_file_limit(boundary.clone(), 0))?["code"], "INVALID");
+    assert_eq!(control.accepted::<Value>("storagePolicy", json!({}))?, original);
+    assert_eq!(control.accepted::<Value>("setStoragePolicy", boundary.clone())?, boundary);
+    // 关闭压缩后同一个零值恢复为不限制单卷大小。
+    boundary["compress"] = json!(false);
+    boundary["maxFileMiB"] = json!(0);
+    assert_eq!(control.accepted::<Value>("setStoragePolicy", boundary.clone())?, boundary);
+    drop(control);
+    assert!(child.wait_with_output()?.status.success());
+    Ok(())
+}
+
+#[test]
 fn saved_storage_policy_archives_and_can_disable_only_disk_output() -> TestResult {
     let home = tempfile::tempdir()?;
     let policy = save_custom_rollover(home.path())?;

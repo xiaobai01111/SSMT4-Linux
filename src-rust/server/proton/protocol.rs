@@ -1,6 +1,7 @@
 //! 单个请求固定一个操作；目录导入只接受已选根与根内入口，不接受宿主目标路径。
 
 mod game;
+pub(super) mod window;
 
 use super::{
     jobs::{Center, Control, DownloadJob, Page, RemoteMod},
@@ -24,10 +25,11 @@ enum Scope {
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase", deny_unknown_fields)]
 enum Request {
     Enqueue {
-        kind: Kind,
+        kind: String,
         release_id: String,
     },
-    EnqueueMigoto {
+    #[serde(alias = "enqueueMigoto")]
+    EnqueueLoaderRelease {
         source: String,
         version: String,
     },
@@ -36,6 +38,7 @@ enum Request {
     EnqueueRemoteMod {
         game: String,
         task: Id,
+        workspace: crate::server::migoto::local_mods::ModWorkspace,
         provider: Provider,
         item: i64,
         file: i64,
@@ -230,20 +233,41 @@ impl Value {
     }
 }
 
-// 清空仅影响列表的可见世代，不是对其中任何一个任务的控制命令。
-pub(super) fn dispatch(center: &Center<'_>, line: &[u8]) -> io::Result<Value> {
+// 同一下载协议的旧客户端使用持久类别，窗口使用资源声明的公共标识。
+#[derive(Clone, Copy)]
+pub(super) enum Client {
+    Cli,
+    Window,
+}
+
+impl Client {
+    fn component(self, kind: &str) -> io::Result<Kind> {
+        match self {
+            Self::Window => super::version_library::storage_for(kind, super::Action::Install),
+            Self::Cli => {
+                let kind = Kind::resolve(kind)?;
+                kind.require(super::Action::Install)?;
+                Ok(kind)
+            }
+        }
+    }
+}
+
+// 历史清空和任务分页只影响账本。组件入队先将本次标识解析到持久类别。
+pub(super) fn dispatch(center: &Center<'_>, line: &[u8], client: Client) -> io::Result<Value> {
     match serde_json::from_slice(line)? {
+        Request::Enqueue { kind, release_id } => center.enqueue(client.component(&kind)?, &release_id).map(Value::job),
         Request::GameStatus { game_id } => center.game_status(&game_id).map(Box::new).map(Value::Status),
         Request::InstallerDetails(target) => center.installer_details(target.job_id.0).map(Value::Installer),
+        Request::Get(target) => center.lookup(target.job_id.0).map(Value::job),
         request => ledger_request(center, request),
     }
 }
 
-// 历史清空和任务分页都针对下载账本，不参与游戏目录或安装登记。
+// 全局任务分页与清空历史都不更新安装数据，由同一下载账本处理。
 fn ledger_request(center: &Center<'_>, request: Request) -> io::Result<Value> {
     match request {
         Request::List { scope, cursor } => page(center, scope, cursor),
-        Request::Get(target) => center.lookup(target.job_id.0).map(Value::job),
         Request::ClearHistory {} => center.clear_history().map(Value::Cleared),
         command => game::dispatch(center, command),
     }
@@ -265,10 +289,9 @@ fn change(center: &Center<'_>, command: Request) -> io::Result<Value> {
 // 队列控制与启动向导各有自己的阶段屏障，均只返回宿主实际快照。
 fn change_queue(center: &Center<'_>, request: Request) -> io::Result<DownloadJob> {
     match request {
-        Request::Enqueue { kind, release_id } => center.enqueue(kind, &release_id),
-        Request::EnqueueMigoto { source, version } => center.enqueue_migoto(&source, &version),
-        Request::EnqueueRemoteMod { game, task, provider, item, file, name, grant } => {
-            center.enqueue_remote_mod(RemoteMod { game, task: task.0, provider, item, file, name }, grant)
+        Request::EnqueueLoaderRelease { source, version } => center.enqueue_migoto(&source, &version),
+        Request::EnqueueRemoteMod { game, task, workspace, provider, item, file, name, grant } => {
+            center.enqueue_remote_mod(RemoteMod { game, task: task.0, workspace, provider, item, file, name }, grant)
         }
         Request::ConfirmInstaller { job_id, runtime_key } => center.confirm_installer(job_id.0, &runtime_key),
         control => apply_control(center, control),

@@ -57,21 +57,21 @@ test('确认修复报告后逐个只读核对来源；一致项退出等待，�
   const first = 'a'.repeat(64), second = 'b'.repeat(64)
   const bookmarks: MetadataItem = {
     id: 'bookmarks', kind: 'browser-bookmarks', key: first, state: 'runtime-pending',
-    reason: 'dataRecovery.reason.browserSourceUnobserved', fields: [], generation: 1, source: 'trusted', actions: [],
+    browserSource: first, reason: 'dataRecovery.reason.browserSourceUnobserved', fields: [], generation: 1, source: 'trusted', actions: [],
   }
   const mods: MetadataItem = { ...bookmarks, id: 'mods', kind: 'browser-mod-preferences' }
-  const draft: MetadataItem = { ...bookmarks, id: 'draft', kind: 'browser-draft', key: `${second}:preview` }
+  const draft: MetadataItem = { ...bookmarks, browserSource: second, id: 'draft', kind: 'browser-draft', key: `${second}:preview` }
   // 初始报告、修复回执与各次来源回读使用不同报表 ID。
   const browser: MetadataStatus = { ...report, items: [bookmarks, mods, draft] }
   const rebuilt: MetadataStatus = { ...browser, reportId: 'rebuilt' }
   // 同一次来源核对中，真实差异可审阅，未读记录只允许重试。
   const partial: MetadataStatus = { ...rebuilt, reportId: 'partial', mode: 'recovery', items: [
-    { ...bookmarks, state: 'changed', reason: null, actions: ['accept'] },
-    { ...mods, state: 'unavailable', reason: 'Chromium 用户数据格式无法完整校验，原件未修改' },
+    { ...bookmarks, browserSource: undefined, state: 'changed', reason: null, actions: ['accept'] },
+    { ...mods, state: 'unavailable', reason: 'dataRecovery.reason.browserSourceUnreadable' },
     draft,
   ] }
   const read: MetadataStatus = { ...partial, reportId: 'read', items: [
-    ...partial.items.slice(0, 2), { ...draft, state: 'consistent', reason: null },
+    ...partial.items.slice(0, 2), { ...draft, browserSource: undefined, state: 'consistent', reason: null },
   ] }
   const bridge = recoveryHost(browser)
   const safeRepair = vi.fn<MetadataBridge['safeRepair']>().mockResolvedValue({ value: {

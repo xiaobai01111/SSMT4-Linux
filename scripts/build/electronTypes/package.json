@@ -1,0 +1,7 @@
+{
+  "name": "@ssmt4/electron-types",
+  "version": "0.0.0",
+  "private": true,
+  "types": "index.d.ts",
+  "dependencies": { "electron": "44.11.1" }
+}

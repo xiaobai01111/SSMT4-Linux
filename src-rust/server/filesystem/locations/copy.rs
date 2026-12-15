@@ -84,6 +84,8 @@ impl Context<'_> {
         let paths = self.paths;
         if path == self.fixed_metadata
             || path == paths.config
+            || path == self.fixed_browser
+            || (!self.copy_legacy_profile && path == paths.data.join("electron"))
             || (path.parent() == Some(paths.data.as_path()) && matches!(name, user_dir::LOGS | "download.lock"))
         {
             return true;
@@ -116,6 +118,8 @@ pub(super) struct Context<'a> {
     pub source: (&'a File, &'a File),
     pub fixed_metadata: &'a Path,
     pub fixed_locations: &'a Path,
+    pub fixed_browser: &'a Path,
+    pub copy_legacy_profile: bool,
     pub bodies: Rebind,
 }
 

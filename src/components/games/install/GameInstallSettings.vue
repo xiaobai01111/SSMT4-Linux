@@ -2,7 +2,7 @@
 import 'daisyui/components/badge.css'
 import 'daisyui/components/card.css'
 import 'daisyui/components/loading.css'
-import { handledFailure } from '@/diagnostics/operations'
+import { diagnosticText, handledFailure } from '@/diagnostics/operations'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import DownloadJobRow from '@/components/downloads/DownloadJobRow.vue'
 import GameRulesSettings from './GameRulesSettings.vue'
@@ -19,6 +19,7 @@ import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
 const props = defineProps<{
   gameId?: string, gameName?: string, status: GameInstallStatus | null, readError: string, reading: boolean,
   refresh: (id?: string) => Promise<void>,
+  bindEntry?: (commit: () => Promise<unknown>) => Promise<void>, entryConflict?: boolean,
   startLauncher?: (jobId: string) => Promise<void>, launcherBusy?: boolean,
 }>()
 const t = useUiText(), jobs = useVersionJobsStore()
@@ -46,7 +47,7 @@ const location = computed(() => installed.value ?? imported.value ?? props.statu
 const job = computed(() => {
   const active = props.status?.job
   // 仅借用同一父任务的实时字节快照，不能拿同游戏另一轮安装的进度替换它。
-  return jobs.active.find(row => row.kind === 'game' && row.gameId === props.gameId && row.jobId === active?.jobId) ?? active
+  return jobs.active.find(row => row.kind === 'game' && 'gameId' in row && row.gameId === props.gameId && row.jobId === active?.jobId) ?? active
 })
 const target = computed(() => installed.value?.jobId ?? imported.value?.jobId ?? job.value?.jobId)
 const maintenance = computed(() => {
@@ -84,7 +85,7 @@ function reload() {
 }
 onMounted(reload)
 useFeedbackNotice(() => {
-  const error = props.readError ? t(props.readError) : props.status?.error
+  const error = props.readError ? t(props.readError) : props.status?.error && diagnosticText(props.status, t)
   if (!error) return undefined
   return {
     type: !props.gameId ? 'warning' : !canReadStatus ? 'info' : 'error',
@@ -226,8 +227,9 @@ function maintain(action: 'verify' | 'uninstall', jobId: string) {
         :refresh="refresh" :start-launcher="startLauncher" :launcher-busy="launcherBusy" />
     </section>
 
+    <slot v-if="imported && !locked" name="entry" />
     <GameDirectoryBinding v-if="status && (imported || (canBindDirectory && !job && (!installed || launcher)))"
-      :status="status" :locked="locked" :execute="execute" />
+      :status="status" :locked="locked" :execute="execute" :bind-entry="bindEntry" :entry-conflict="entryConflict" />
 
     <section v-if="publisher && (launcher || !bodyUnavailable) && repairPhase !== 'publisherOnly'" class="card card-border install-card">
       <h3 class="card-title">{{ t(bodyUnavailable ? 'game.import.launcher' : 'game.update.title') }}</h3>

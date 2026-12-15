@@ -2,7 +2,7 @@ import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import type { RemoteModPage } from '../../../src/features/mods/model'
 import { indexUrl, remoteHost, remoteItem, remoteReady, sites } from './remote'
-import { button, diagnosticId, element, enter, game, mountMods, notifications, otherGame, select, t } from './workspace'
+import { button, diagnosticId, element, enter, game, mountMods, notifications, otherGame, chooseGame, select, t } from './workspace'
 
 const path = '/mods?tab=remote'
 
@@ -51,7 +51,7 @@ test('目录翻页使用最近一次提交的关键词，换来源重置到第�
   await select(provider, 'nexus')
   await remoteReady(root)
   expect(host.remoteMods.catalog).toHaveBeenLastCalledWith(game.id, 'nexus', 'draft', 1)
-  expect(search.getAttribute('aria-label')).toContain('Nexus Mods')
+  expect(search.getAttribute('aria-label')).toContain('Fixture Mods')
   expect(button(panel, 'mods.remote.chooseFile').disabled).toBe(true)
   expect(previous.disabled).toBe(true)
 })
@@ -88,7 +88,7 @@ test('换游戏清除搜索，迟到的上一局目录不能覆盖新游戏', as
   await vi.waitFor(() => expect(host.remoteMods.catalog).toHaveBeenLastCalledWith(game.id, 'gamebanana', 'old game', 1))
   const anotherItem = { ...remoteItem, name: 'Harbor FX' }
   host.remoteMods.catalog.mockResolvedValueOnce({ items: [anotherItem], more: false })
-  await select(element<HTMLSelectElement>(root, '.game-picker select'), otherGame.id)
+  await chooseGame(root, otherGame.id)
   await vi.waitFor(() => expect(panel.querySelector('.mod-name')?.textContent).toBe(anotherItem.name))
   expect(host.remoteMods.catalog).toHaveBeenLastCalledWith(otherGame.id, 'gamebanana', '', 1)
   // 切换游戏会清空来源并重建搜索表单，旧输入框已不在页面上。

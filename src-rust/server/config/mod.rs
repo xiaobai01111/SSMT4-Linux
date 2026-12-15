@@ -6,8 +6,8 @@ pub(super) mod game;
 pub(super) mod github_token;
 pub(super) mod home_games;
 mod migration;
-pub(super) mod nexus_token;
 mod preferences;
+pub(super) mod remote_token;
 pub(super) mod storage;
 #[cfg(test)]
 mod tests;
@@ -18,6 +18,7 @@ use super::metadata::{self, configuration};
 #[cfg(ssmt4_database_dev)]
 pub(crate) use database_file::{check_development_database_file, first_database_sidecar};
 pub(crate) use database_file::{check_storage_database, database_file_exists};
+pub(crate) use preferences::ui_language;
 pub use preferences::ui_preferences;
 #[cfg(test)]
 use std::path::PathBuf;
@@ -27,7 +28,7 @@ use validation::render_document;
 
 /// 值保留原有空格、等号和 Unicode 字符。文件头由 Config 管理。
 pub(crate) type Settings = BTreeMap<String, String>;
-const VERSION: &str = "2";
+const VERSION: &str = "3";
 const LANGUAGE: &str = "language";
 const INSTALL_DIR: &str = "install_dir";
 pub(crate) const DATABASE_FILE: &str = "ssmt4.sqlite3";
@@ -142,21 +143,24 @@ impl Config {
     }
 
     /// 旧文档的归属与迁移仍在原配置锁内核验；只有数据库提交后才移除原字段。
-    pub(crate) fn migrate_profile(&self, id: &str, store: impl FnOnce(Option<&str>) -> io::Result<()>) -> io::Result<()> {
+    pub(crate) fn migrate_profile(&self, id: &str, store: impl FnOnce(Option<&str>) -> io::Result<bool>) -> io::Result<()> {
         let scope = Scope::Game(id);
         game::check_id(id)?;
         let lock = storage::lock_directory(self.directory_handle())?;
         let directory = match game::open_directory(&lock) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return store(None),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return store(None).map(drop),
             result => at_path(Path::new("games"), result)?,
         };
         with_target(&directory, Path::new(&format!("{id}.conf")), |target| {
-            let Some(mut fields) = load_legacy_fields(scope, target.1)? else { return store(None) };
-            let Some(old) = fields.remove("profile_json") else { return store(None) };
+            let Some(mut fields) = load_legacy_fields(scope, target.1)? else { return store(None).map(drop) };
+            let Some(old) = fields.remove("profile_json") else { return store(None).map(drop) };
             storage::ensure_writable(target.0)?;
-            store(Some(&old))?;
+            // 局部修改检测到冲突时只返回当前档案，不能清除尚未迁移的原文。
+            if !store(Some(&old))? {
+                return Ok(());
+            }
             // 游戏档案已由数据库写者提交，清理旧字段失败不能当成一次未保存。
-            replace_prechecked(target, &render_document(scope, &fields))
+            replace_prechecked(target, &render_document(scope, &fields)?)
         })
     }
 
@@ -278,8 +282,9 @@ impl Document<'_> {
         Config::validate(self.scope, fields)?;
         storage::ensure_writable(self.target.0)?;
         // 最外层表示显式编辑；其内部的 None 表示此前文档不存在，而不是一份空配置。
+        let text = render_document(self.scope, fields)?;
         let change = prior.map(|before| configuration::prepare_save(self.scope, before, fields)).transpose()?.flatten();
-        replace_prechecked(self.target, &render_document(self.scope, fields)).map_err(storage::read_only)?;
+        replace_prechecked(self.target, &text).map_err(storage::read_only)?;
         let Some(id) = change else { return Ok(()) };
         let published = read_file(self.target.1)
             .and_then(|text| read_settings(self.scope, &text))

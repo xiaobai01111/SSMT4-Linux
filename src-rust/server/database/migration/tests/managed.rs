@@ -53,7 +53,7 @@ fn verify_registry_keys(db: &Connection) -> DatabaseResult<()> {
         "INSERT INTO managed_installations(kind,release_id,family_name,version,family_dir,
          version_dir,package_type) VALUES (?1,?2,'Runtime','v1','Runtime',?3,'unknown')",
     )?;
-    for kind in ["dxvk", "vkd3d"] {
+    for kind in ["dxvk", "vkd3d", "sample-component"] {
         // 相同附件标识只在同类内唯一，目标所有权同样不能跨类占用。
         let inserted = add.execute([kind, "one", "v1"])?;
         assert_eq!(inserted, 1);
@@ -63,7 +63,7 @@ fn verify_registry_keys(db: &Connection) -> DatabaseResult<()> {
     for (fields, expected) in [
         (["dxvk", "two", "v1"], SQLITE_CONSTRAINT_UNIQUE),
         (["dxvk", "one", "v2"], SQLITE_CONSTRAINT_PRIMARYKEY),
-        (["other", "two", "v1"], SQLITE_CONSTRAINT_CHECK),
+        (["../outside", "two", "v1"], SQLITE_CONSTRAINT_CHECK),
     ] {
         let attempt = add.execute(fields);
         match attempt {
@@ -127,5 +127,47 @@ fn shared_launcher_history_preserves_partial_progress() -> DatabaseResult<()> {
         |r| r.try_into(),
     )?;
     assert_eq!(state, (31, 123, "断流".into(), 7));
+    Ok(())
+}
+
+#[test]
+fn declared_resource_upgrade_preserves_install_history_and_queue() -> DatabaseResult<()> {
+    let catalog = catalog::active()?;
+    let mut db = Connection::open_in_memory()?;
+    super::compatibility::seed(&mut db, catalog.reference_route(7), 7)?;
+    db.pragma_update(None, "foreign_keys", true)?;
+    db.execute_batch(
+        "INSERT INTO managed_installations(kind,release_id,family_name,version,family_dir,version_dir,package_type)
+         VALUES('dxvk','retained','Runtime','v1','Runtime','v1','binary');
+         INSERT INTO install_history(job_id,kind,release_id,phase,display_name,total_bytes)
+         VALUES (81,'dxvk','retained','failed','Old',91),(82,'dxvk','retained','complete','New',92);
+         DELETE FROM visible_install_history WHERE job_id=81;
+         INSERT INTO component_job_retries VALUES(81,82);
+         INSERT INTO remote_mod_jobs VALUES
+           (83,'game',7,'dx11','nexus',11,1,'附件','publishing');
+         INSERT INTO task_stages(job_id,phase,stage,started_ms,updated_ms,received,total)
+           VALUES(83,'publishing','',100,100,12,24);",
+    )?;
+    let snapshot = |db: &Connection| -> DatabaseResult<(i64, i64, String, i64, i64)> {
+        Ok(db.query_row(
+            "SELECT (SELECT count(*) FROM managed_installations),
+             (SELECT received FROM task_stages WHERE job_id=83),
+             (SELECT group_concat(job_id) FROM visible_install_history),
+             (SELECT retry_job FROM component_job_retries WHERE failed_job=81),
+             (SELECT count(*) FROM remote_mod_jobs WHERE provider='nexus' AND phase='publishing')",
+            [],
+            |row| row.try_into(),
+        )?)
+    };
+    let before = snapshot(&db)?;
+    apply_catalog(&mut db, catalog, (None, true))?;
+    assert_eq!(snapshot(&db)?, before);
+    assert!(db.query_row("SELECT strict FROM pragma_table_list WHERE name='managed_installations'", [], |row| row.get::<_, bool>(0))?);
+    // 新库只按标识形状约束。资源是否存在仍由业务入口核对。
+    db.execute_batch(
+        "INSERT INTO managed_installations(kind,release_id,family_name,version,family_dir,version_dir,package_type)
+        VALUES('fixture-library','release','Runtime','v1','Runtime','v1','binary')",
+    )?;
+    assert_eq!(db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get::<_, i64>(0))?, 0);
     Ok(())
 }

@@ -237,3 +237,34 @@ fn dependency_snapshot_checks_only_fixed_targets_without_bootstrapping_storage()
     assert!(!commands.join("cp-was-run").try_exists()?);
     assert_empty(&home)
 }
+
+/// 桌面入口一次取得组合快照。基础查询、图形查询与依赖查询不要求可用的用户数据布局。
+#[test]
+fn desktop_reports_are_complete_without_a_display_or_user_storage() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let query = |name| {
+        let mut command = helper(name);
+        command
+            .arg("desktop")
+            .current_dir(home.path())
+            .env("HOME", home.path())
+            .env("PATH", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join("config"))
+            .env("SSMT4_NATIVE_LOG_PIPE", "1")
+            .env("SSMT4_OPERATION_ID", "9b2bf259-8a8d-4a16-8ee4-ae9444018123")
+            .env_remove("DISPLAY")
+            .env_remove("WAYLAND_DISPLAY")
+            .env("VK_DRIVER_FILES", home.path().join("missing.json"));
+        reply(&mut command)
+    };
+    let info = query("ui-host-info")?;
+    assert!(info["memory"].is_u64() && info["selection"].is_array());
+    assert!(info["native"]["gpus"].is_array());
+    let gl = info.get("gl").context("桌面快照缺少独立 OpenGL 回执")?;
+    assert!(gl.is_null());
+    // 当前窗口是唯一可确认的运行时，未发现的宿主工具不应复用它的状态。
+    let tools = query("ui-system-dependencies")?;
+    assert_eq!(tools["electron"], "available");
+    assert_ne!(tools["umu"], "available");
+    assert_empty(home.path())
+}

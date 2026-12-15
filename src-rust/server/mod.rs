@@ -7,8 +7,10 @@ mod database;
 pub(crate) mod development;
 pub mod download;
 mod filesystem;
+pub(crate) use filesystem::runtime;
 pub(crate) mod game_install;
 mod game_launch;
+mod game_media;
 mod http;
 pub mod logging;
 pub mod metadata;
@@ -30,21 +32,34 @@ pub use config::ui_preferences;
 #[cfg(ssmt4_database_dev)]
 pub use database::ui_onboarding;
 pub use database::{DATABASE_USAGE, database_command};
-pub use game_launch::ui_game_profile;
+pub use game_launch::{PROFILE_EDIT_LIMIT, runtime_query, runtime_worker, ui_game_profile};
+pub use game_media::{MEDIA_REQUEST_LIMIT, ui_game_media};
 // 桌面助手读写与游戏启动共用的导入器设置，不在此执行游戏。
+pub use filesystem::runtime::release::{
+    LEGACY_SELECTION_ENV as LEGACY_RUNTIME_SELECTION_ENV, SELECTION_ENV as RUNTIME_SELECTION_ENV, Session as RuntimeSession,
+    export as export_runtime, legacy_warning as runtime_legacy_warning,
+};
 pub use migoto::ui_migoto;
-pub use resource_updater::{RESOURCE_UPDATE_USAGE, resource_command, update_resources_from_git};
+pub use resource_updater::{RESOURCE_UPDATE_USAGE, resource_command, update_resources_from_git, validate_runtime};
 // 存储助手与宿主在同一处取得有效布局和生命周期锁。
 pub use filesystem::locations::writer_session;
 pub use filesystem::locations::{storage_session, ui_storage};
 pub(crate) use system::library_probe_exit;
-pub use system::{system_electron, ui_system_dependencies, ui_system_info};
+pub use system::{system_electron, ui_autostart, ui_host_info, ui_minidump, ui_system_dependencies, ui_system_info};
 
 use self::config::{Config, Scope};
 use self::core::{Core, CoreError, CoreResult, ErrorCode};
 use self::database::{Database, DatabaseError};
 use logging::{Event, Level, Logger};
 use std::{error::Error, io};
+
+/// 仅配对的原生管道和有效操作号使用窗口回执，直接调用仍按原命令行协议输出。
+pub(super) fn window_operation_id() -> Option<String> {
+    if std::env::var_os("SSMT4_NATIVE_LOG_PIPE").as_deref() != Some("1".as_ref()) {
+        return None;
+    }
+    std::env::var("SSMT4_OPERATION_ID").ok().filter(|id| logging::valid_operation(id))
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum StartupResources {

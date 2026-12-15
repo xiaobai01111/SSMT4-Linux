@@ -12,7 +12,7 @@ fn old_marker_requires_both_a_payload_and_matching_version_component() -> io::Re
     let temp = tempfile::tempdir()?;
     let tree = File::open(temp.path())?;
     let saved = receipt("id='sample'\nversion='v1'\nfamily='GE'")?;
-    let observed = |site| classification((Kind::Proton, &tree), &saved, site);
+    let observed = |site| classification((Kind::resolve("proton").expect("测试组件声明"), &tree), &saved, site);
     assert_eq!(observed(("GE", "v1"))?, None);
     let launcher = temp.path().join("proton");
     // 真实的可执行入口足以离线识别；分类过程本身不会执行程序。
@@ -31,7 +31,7 @@ fn frozen_site_survives_renamed_sources_but_does_not_follow_moved_receipts() -> 
     let saved = receipt("id='sample'\nversion='v1'\nfamily='New'\ninstall_job=12\n[published]\nfamily_dir='Old'\nversion_dir='v1'")?;
     // 发布后的入口可能已损坏，路径正确仍保留卸载权；
     // 仅使用新的显示名不能重获该权利。
-    let observed = |site| classification((Kind::Dxvk, &tree), &saved, site);
+    let observed = |site| classification((Kind::resolve("dxvk").expect("测试组件声明"), &tree), &saved, site);
     assert_eq!(observed(("Old", "v1"))?, Some(("binary", true)));
     assert_eq!(observed(("New", "v1"))?, None);
     Ok(())

@@ -78,11 +78,20 @@ fn change<'a>(args: &'a [OsString], appearance: &Appearance) -> io::Result<Optio
 }
 
 /// 英文地区变体共用英语界面。其他历史语言标记回退显示时仍留在磁盘上。
+fn language(fields: &Settings) -> &'static str {
+    let language = fields[LANGUAGE].split('-').next().unwrap_or_default();
+    if language.eq_ignore_ascii_case("en") { "en" } else { "zh-CN" }
+}
+
+// 其他进程只读取归一化语言，不接收整个设置文档，也不在启动游戏时迁移配置。
+pub(crate) fn ui_language() -> io::Result<&'static str> {
+    Ok(language(&Config::for_user()?.observe(Scope::Global)?))
+}
+
 fn snapshot(fields: &Settings, appearance: &Appearance) -> Value {
     let stored_theme = fields.get("theme").map(String::as_str);
     let theme = stored_theme.filter(|value| THEMES.contains(value)).unwrap_or("dark");
-    let language = fields[LANGUAGE].split('-').next().unwrap_or_default();
-    let language = if language.eq_ignore_ascii_case("en") { "en" } else { "zh-CN" };
+    let language = language(fields);
     // 旧配置沿用直接关窗退出的行为，布尔文本必须明确为 true 才启用。
     let enabled = |key| fields.get(key).is_some_and(|value| value == "true");
     json!({ "theme": theme, "language": language, "appearance": appearance.snapshot(fields),
@@ -94,7 +103,9 @@ fn snapshot(fields: &Settings, appearance: &Appearance) -> Value {
 pub fn ui_preferences(args: &[OsString], output: impl io::Write) -> io::Result<()> {
     // 首页游戏和令牌各有独立回执，普通偏好仍只包含界面与窗口设置。
     match args {
-        [action, rest @ ..] if action == "home-games" => super::home_games::command(rest, output),
+        [action, rest @ ..] if action == "home-games" => super::home_games::command(rest, output, false),
+        // CLI 也能请求结构化诊断。窗口写入权限不能依赖是否开启了日志管道。
+        [action, rest @ ..] if action == "desktop-home-games" => super::home_games::command(rest, output, true),
         [action, rest @ ..] if action == "github-token" => super::github_token::command(rest, output),
         _ => interface_preferences(args, output),
     }
@@ -102,7 +113,7 @@ pub fn ui_preferences(args: &[OsString], output: impl io::Write) -> io::Result<(
 
 fn interface_preferences(args: &[OsString], output: impl io::Write) -> io::Result<()> {
     // 数值边界与页面滑块共用构建资源，子进程运行时不依赖源码目录。
-    let appearance = serde_json::from_str(include_str!("../../../electron/desktop/appearance.json"))?;
+    let appearance = toml::from_str(include_str!("../../../src/shared/appearance.toml")).map_err(io::Error::other)?;
     let edit = change(args, &appearance)?;
     let config = Config::for_user()?;
     let fields = match edit {

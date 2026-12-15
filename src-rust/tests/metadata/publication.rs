@@ -7,6 +7,14 @@ const PRIVATE: &str = "fixture-private-api-key";
 const OLD_GAME: &str = "fixture-private-first-game";
 const NEW_GAME: &str = "fixture-private-next-game";
 
+// 用相邻的两个首页字段核对整份落盘字节，凭据和其他设置不可变化。
+fn selection_change() -> (String, String) {
+    (
+        format!("home_game_ids = \"{OLD_GAME}\"\nhome_game_selected = \"{OLD_GAME}\"\n"),
+        format!("home_game_ids = \"{OLD_GAME} {NEW_GAME}\"\nhome_game_selected = \"{NEW_GAME}\"\n"),
+    )
+}
+
 #[test]
 fn config_publication_faults_distinguish_old_and_new_bytes() -> Result {
     let fixture = tempfile::tempdir()?;
@@ -45,14 +53,7 @@ fn config_fault(shim: &Path, phase: &str, request: &[&str]) -> Result {
     let original_head = head()?;
     let original = fs::read_to_string(&entry)?;
     // 按用户提交的字段构造精确期望，确保非相关字段和凭据原样保留。
-    let (old, new) = if request[0] == "theme" {
-        ("theme=dark\n".into(), "theme=light\n".into())
-    } else {
-        (
-            format!("home_game_ids={OLD_GAME}\nhome_game_selected={OLD_GAME}\n"),
-            format!("home_game_ids={OLD_GAME} {NEW_GAME}\nhome_game_selected={NEW_GAME}\n"),
-        )
-    };
+    let (old, new) = if request[0] == "theme" { ("theme = \"dark\"\n".into(), "theme = \"light\"\n".into()) } else { selection_change() };
     assert!(original.contains(&old), "missing seeded config fields");
 
     // 故障仅注入此次真正的助手，并按目标与同步阶段过滤。
@@ -171,8 +172,7 @@ mod object_publication {
             assert_eq!(state()?, original, "{boundary}");
 
             assert_eq!(home.json(&request)?, json!({"ids":[OLD_GAME, NEW_GAME], "selected":NEW_GAME}), "{boundary}");
-            let old_fields = format!("home_game_ids={OLD_GAME}\nhome_game_selected={OLD_GAME}\n");
-            let new_fields = format!("home_game_ids={OLD_GAME} {NEW_GAME}\nhome_game_selected={NEW_GAME}\n");
+            let (old_fields, new_fields) = super::selection_change();
             assert!(original_config.contains(&old_fields), "{boundary}");
             assert_eq!(fs::read_to_string(&config)?, original_config.replace(&old_fields, &new_fields), "{boundary}");
             // 重试只能增加一次世代，且原对象原样保留为上一份。

@@ -1,7 +1,7 @@
 // 界面操作使用固定诊断标识，不将用户输入用作事件名。
 const descriptions = {
   profile_read: '读取游戏配置失败', profile_save: '保存游戏配置失败',
-  profile_import: '导入游戏配置失败', profile_copy: '复制游戏配置失败',
+  profile_import: '导入游戏配置失败', profile_copy: '复制游戏配置失败', profile_export: '导出游戏配置失败',
   game_launch: '启动游戏失败', game_preview: '预览启动命令失败', game_status: '读取游戏安装状态失败',
   game_session: '读取游戏运行状态失败', game_stop: '终止游戏失败',
   game_maintenance: '游戏安装操作失败', game_prefix: '游戏前缀操作失败', game_path: '选择游戏路径失败',

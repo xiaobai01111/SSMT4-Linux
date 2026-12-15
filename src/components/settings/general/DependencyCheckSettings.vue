@@ -5,17 +5,8 @@ import 'daisyui/components/list.css'
 import type { SystemDependencies } from '@/desktop/bridge'
 import AppearanceGroup from '@/components/settings/shared/AppearanceGroup.vue'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
+import { dependencyGroups as groups } from '@/shared/systemDependencies'
 
-const groups = {
-  required: { electron: 'Electron' },
-  sessions: {
-    systemdRun: 'systemd-run', systemctl: 'systemctl', systemdUser: 'systemd --user', cgroup: 'cgroup v2',
-  },
-  features: {
-    libarchive: 'libarchive.so.13', bsdtar: 'bsdtar', getent: 'getent', umu: 'umu-run', vulkan: 'libvulkan.so.1',
-    bwrap: 'bwrap', gamemode: 'gamemoderun', mangohud: 'mangohud', gamescope: 'gamescope', cp: '/usr/bin/cp',
-  },
-} as const
 const tones = { available: 'badge-success', present: 'badge-info', unavailable: 'badge-warning', unknown: 'badge-ghost' } as const
 const desktop = import.meta.client ? window.ssmt4Desktop : undefined
 const canCheck = typeof desktop?.systemDependencies === 'function'
@@ -39,6 +30,8 @@ async function refresh() {
     return
   }
   phase.value = snapshot.value ? 'complete' : 'failed'
+  // 收到桌面桥的空回执仍能确认当前运行时，其他项目由列表显示为未验证。
+  if (!snapshot.value) snapshot.value = { electron: 'available' }
 }
 useInitialPageLoad(() => phase.value === 'checking')
 onMounted(refresh)

@@ -1,6 +1,7 @@
 //! 运行版本取自二进制，工作树版本取自主仓 .version，远端标签取自配置的发布源。
 
 mod github;
+mod window;
 
 use super::{
     http,
@@ -154,7 +155,9 @@ pub fn program_version(args: &[OsString], out: impl io::Write) -> io::Result<()>
         let catalog = program_sources(action == "edit")?;
         catalog_report(catalog, None, (&local, action))?
     };
-    Ok(serde_json::to_writer(out, &report)?)
+    // 普通 CLI 直接返回原报告。桌面通道另附本窗口可转交的能力和诊断。
+    let reply = window::reply(action, report)?;
+    Ok(serde_json::to_writer(out, &reply)?)
 }
 
 // 工作树默认离线；只有开发版检测才使用这棵资源树内的发布源。

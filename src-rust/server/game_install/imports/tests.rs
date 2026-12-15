@@ -6,6 +6,7 @@ use crate::server::task_cache;
 use rusqlite::{Connection, params};
 use std::{env, fs, os::unix::fs::symlink, process::Command};
 
+mod native;
 mod recovery_tests;
 
 type Test = Result<(), Box<dyn std::error::Error>>;
@@ -50,11 +51,22 @@ impl Fixture {
     }
 
     fn bind(&mut self, root: &Path, entry: &str, associated: Option<i64>) -> io::Result<()> {
-        let spec = Spec { game: GAME, folder: FOLDER, root, channel: "official", entry, launcher: None, associated };
+        // 这里传入的都是显式路径；按资源自动选择的情况由宿主集成用例覆盖。
+        let spec = Spec {
+            game: GAME,
+            folder: FOLDER,
+            root,
+            channel: "official",
+            entry,
+            explicit_entry: !entry.is_empty(),
+            launcher: None,
+            associated,
+        };
         bind(&mut self.db, &self.cache, spec)
     }
 
     fn binding(&self) -> io::Result<Binding> {
+        // 总是重新查询，防止用提交前保留的对象掩盖 SQLite 回滚错误。
         lookup(&self.db, GAME)?.ok_or_else(|| invalid("测试缺少导入登记"))
     }
 }
@@ -99,6 +111,7 @@ fn assert_overlap_refused(fixture: &mut Fixture, root: &Path) {
         root: &overlapping,
         channel: "official",
         entry: "Bin/Game.exe",
+        explicit_entry: true,
         launcher: None,
         associated: None,
     };
@@ -111,12 +124,12 @@ fn same_root_entry_correction_preserves_task_and_workspace() -> Test {
         let root = external_game(home)?;
         let mut f = Fixture::new()?;
         f.bind(&root, ENTRY, None)?;
-        let before = f.binding()?.status()?;
+        let before = f.binding()?.status(RuntimeMode::Proton)?;
         // 桌面可能从不同入口打开同一个目录；规范路径别名应沿用原任务。
         let alias = home.join("别名");
         symlink(&root, &alias)?;
         f.bind(&alias, ENTRY, None)?;
-        let target = f.binding()?.launch_target()?;
+        let target = f.binding()?.launch_target(RuntimeMode::Proton)?;
         assert_eq!(target["taskId"], before.job_id);
         assert_eq!(target["gameDir"], json!(before.game_dir));
         assert_eq!(fs::read_link(&before.game_dir)?, root);
@@ -125,21 +138,21 @@ fn same_root_entry_correction_preserves_task_and_workspace() -> Test {
         assert_overlap_refused(&mut f, &root);
         // 在仍能读取旧入口时纠正误选；不存在的新入口不得覆盖登记。
         assert_issue(f.bind(&root, "Replacement.exe", None), "GAME_IMPORT_MISSING_ENTRY");
-        assert_eq!(f.binding()?.launch_target()?["entry"], ENTRY);
+        assert_eq!(f.binding()?.launch_target(RuntimeMode::Proton)?["entry"], ENTRY);
         // 验证既有用户 Prefix 内容没有被新建工作区覆盖。
         let prefix_data = before.prefix.join("user.reg");
         write_fixture(&prefix_data, b"saved prefix")?;
         let replacement = root.join("Replacement.exe");
         write_fixture(&replacement, b"replacement")?;
         f.bind(&root, "Replacement.exe", None)?;
-        assert_eq!(f.binding()?.launch_target()?["taskId"], before.job_id);
-        assert_eq!(f.binding()?.launch_target()?["entry"], "Replacement.exe");
+        assert_eq!(f.binding()?.launch_target(RuntimeMode::Proton)?["taskId"], before.job_id);
+        assert_eq!(f.binding()?.launch_target(RuntimeMode::Proton)?["entry"], "Replacement.exe");
         assert_file_contents(&prefix_data, b"saved prefix")?;
         // 更正后入口被移动时，同一目录也可以重新选回原程序。
         fs::remove_file(replacement)?;
-        assert_eq!(f.binding()?.status()?.state, ImportState::MissingEntry);
+        assert_eq!(f.binding()?.status(RuntimeMode::Proton)?.state, ImportState::MissingEntry);
         f.bind(&root, ENTRY, None)?;
-        assert_eq!(f.binding()?.launch_target()?["taskId"], before.job_id);
+        assert_eq!(f.binding()?.launch_target(RuntimeMode::Proton)?["taskId"], before.job_id);
         Ok(())
     })
 }
@@ -154,18 +167,18 @@ fn unsafe_entry_never_grants_correction_or_update_authority() -> Test {
         let entry = root.join(ENTRY);
         move_fixture(&entry, &root.join("Valid.exe"))?;
         // 冻结目标可以补写已证实不存在的文件，但不能把不安全的现有条目当空位。
-        assert_eq!(binding.status()?.state, ImportState::MissingEntry);
+        assert_eq!(binding.status(RuntimeMode::Proton)?.state, ImportState::MissingEntry);
         binding.update_root()?;
         symlink(root.join("Valid.exe"), &entry)?;
-        assert_eq!(binding.status()?.state, ImportState::Unknown);
+        assert_eq!(binding.status(RuntimeMode::Proton)?.state, ImportState::Unknown);
         let unknown = "GAME_IMPORT_STATUS_UNKNOWN";
-        assert_issue(binding.launch_target(), unknown);
+        assert_issue(binding.launch_target(RuntimeMode::Proton), unknown);
         assert_issue(binding.update_root(), unknown);
         assert_issue(f.bind(&root, "Valid.exe", None), unknown);
         assert_eq!(f.binding()?, binding);
         fs::remove_file(&entry)?;
         fs::create_dir(&entry)?;
-        assert_eq!(binding.status()?.state, ImportState::Unknown);
+        assert_eq!(binding.status(RuntimeMode::Proton)?.state, ImportState::Unknown);
         Ok(())
     })
 }
@@ -178,16 +191,16 @@ fn replaced_paths_never_gain_launch_or_cleanup_authority() -> Test {
         let mut f = Fixture::new()?;
         f.bind(&root, ENTRY, None)?;
         let binding = f.binding()?;
-        let status = binding.status()?;
+        let status = binding.status(RuntimeMode::Proton)?;
         let offline = home.join("离线");
         move_fixture(&root, &offline)?;
-        assert_eq!(binding.status()?.state, ImportState::Offline);
+        assert_eq!(binding.status(RuntimeMode::Proton)?.state, ImportState::Offline);
         // 用户的 Mod 工作区独立于启动权限，不要求外部盘在线。
         binding.workspace()?;
         let replacement = external_game(home)?;
         // 替代目录有同样的文件名和内容，但不是已登记的游戏根。
-        assert_eq!(binding.status()?.state, ImportState::Changed);
-        assert_issue(binding.launch_target(), "GAME_IMPORT_CHANGED");
+        assert_eq!(binding.status(RuntimeMode::Proton)?.state, ImportState::Changed);
+        assert_issue(binding.launch_target(RuntimeMode::Proton), "GAME_IMPORT_CHANGED");
         assert!(f.bind(&replacement, ENTRY, None).is_err());
         let kept_prefix = status.prefix.with_extension("kept");
         move_fixture(&status.prefix, &kept_prefix)?;
@@ -195,7 +208,7 @@ fn replaced_paths_never_gain_launch_or_cleanup_authority() -> Test {
         move_fixture(&replacement, &home.join("代换目录"))?;
         move_fixture(&offline, &root)?;
         // 原盘回来也不能绕过代换的 Prefix；解除只允许操作映射，不触碰 Prefix。
-        assert!(binding.launch_target().is_err());
+        assert!(binding.launch_target(RuntimeMode::Proton).is_err());
         let removed = fs::remove_file(&status.game_dir);
         removed?;
         symlink(&offline, &status.game_dir)?;
@@ -249,14 +262,14 @@ fn associates_only_verified_c_launcher_and_reads_real_longest_drive() -> Test {
         assert!(f.bind(&root, "", Some(JOB + 1)).is_err());
         f.bind(&root, "", Some(JOB))?;
         let binding = f.binding()?;
-        let status = binding.status()?;
+        let status = binding.status(RuntimeMode::Proton)?;
         assert_eq!((status.state, status.windows_path), (ImportState::Ready, None));
-        assert!(binding.launch_target().is_err());
+        assert!(binding.launch_target(RuntimeMode::Proton).is_err());
         // 两个盘符覆盖同一路径时，具体盘符比 Z: 下的绝对路径更适合交给用户。
         let dos = status.prefix.join("dosdevices");
         symlink("/", dos.join("z:"))?;
         symlink(root.parent().expect("fixture external parent"), dos.join("d:"))?;
-        assert_eq!(binding.status()?.windows_path.as_deref(), Some("D:\\游戏 A"));
+        assert_eq!(binding.status(RuntimeMode::Proton)?.windows_path.as_deref(), Some("D:\\游戏 A"));
         forget(&mut f.db, GAME, JOB)?;
         // 解除关联不会删除启动器，也不会把正式游戏目录替换成链接。
         assert_file_contents(&status.prefix.join("drive_c/Publisher/Launcher.exe"), b"official")?;
@@ -313,7 +326,7 @@ fn managed_c_relative_body_never_reads_old_workspace_after_relocation() -> Test 
         let binding = f.binding()?;
         // Wine 通常用相对链接表示 C:；核对它按 dosdevices 的位置解析。
         symlink("../drive_c", drive.with_file_name("dosdevices").join("c:"))?;
-        let ready = binding.status()?;
+        let ready = binding.status(RuntimeMode::Proton)?;
         assert_eq!((ready.state, ready.windows_path.as_deref()), (ImportState::Ready, Some("C:\\Game Content")));
         // 活动布局换到别处后，即使备份中仍有原件，也必须按新 Prefix 定位。
         let moved = home.join("迁移后");
@@ -321,7 +334,7 @@ fn managed_c_relative_body_never_reads_old_workspace_after_relocation() -> Test 
         fs::create_dir_all(&expected)?;
         // 即使原卷仍在，同路径形状的副本没有原目录的身份。
         assert_eq!(binding.root_at(&moved).as_ref(), expected.as_path());
-        assert_eq!(binding.inspect(&moved, &expected), (ImportState::Changed, None));
+        assert_eq!(binding.inspect(&moved, &expected, Some(RuntimeMode::Proton)), (ImportState::Changed, None));
         assert!(body.is_dir());
         Ok(())
     })

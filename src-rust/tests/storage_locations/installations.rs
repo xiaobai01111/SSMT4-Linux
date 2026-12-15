@@ -128,13 +128,14 @@ fn installation_cut(action: &str) -> Result<(), Box<dyn std::error::Error>> {
         unsafe { auto_extension::register_auto_extension(cut_registration)? };
         let _lease = ssmt4_linux::storage_session(false)?;
         let mut output = Vec::new();
-        ssmt4_linux::proton::ui_proton(&["local".into()], &mut output)?;
+        ssmt4_linux::proton::ui_legacy_component("proton", &["local".into()], &mut output)?;
         let scan: Value = serde_json::from_slice(&output)?;
         assert!(scan["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("cut-register")), "{scan}");
     } else {
         unsafe { auto_extension::register_auto_extension(cut_removal)? };
         let _lease = ssmt4_linux::storage_session(false)?;
-        let error = ssmt4_linux::proton::ui_proton(&["remove".into(), ID.into()], io::sink()).expect_err("卸载登记应被 SQLite 拒绝");
+        let error = ssmt4_linux::proton::ui_legacy_component("proton", &["remove".into(), ID.into()], io::sink())
+            .expect_err("卸载登记应被 SQLite 拒绝");
         assert!(error.to_string().contains("cut-remove"), "{error}");
     }
     Ok(())

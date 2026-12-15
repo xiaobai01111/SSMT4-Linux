@@ -9,19 +9,13 @@ use super::{
 };
 use crate::server::{
     filesystem::{FileMark, descriptor, remove_held_dir},
-    game_launch::runtime,
-    task_cache::{child, local_child, open_business_path},
+    task_cache::{child, local_child},
 };
 use rustix::fs::{AtFlags, RenameFlags, renameat_with, unlinkat};
-use serde_json::{Value, json};
 use std::{
     fs::{File, Permissions},
     io,
-    os::{
-        fd::AsRawFd,
-        unix::fs::{MetadataExt, PermissionsExt},
-    },
-    path::Path,
+    os::unix::fs::{MetadataExt, PermissionsExt},
 };
 use tree::{Marks, conflict, directory, identity, names, observe, optional, pinned};
 
@@ -140,14 +134,8 @@ fn confirm_publication((parent, name): Slot<'_>, workspace: &File, ready: &File)
     parent.sync_all().and_then(|()| workspace.sync_all()).map_err(|_| partial())
 }
 
-pub(super) fn install_dx11(data: &Path, task: &str, input: &Value) -> io::Result<()> {
-    let parent = child(&open_business_path(data)?, "3DMigoto".as_ref())?;
-    stage(&parent, task, |ready| {
-        // Node 只构造已固定的私有暂存目录，不能直接发布或生成归属证明。
-        let mut input = input.clone();
-        input["stage"] = json!(format!("/proc/{}/fd/{}/.", std::process::id(), ready.as_raw_fd()));
-        runtime::deploy_migoto(&input)
-    })
+pub(super) fn walk(directory: &File, visit: impl FnMut(&str, &File) -> io::Result<bool>) -> io::Result<()> {
+    tree::walk(directory, visit)
 }
 
 struct Scratch {

@@ -93,8 +93,8 @@ impl Service {
         }
         task_record::save(db, (id, &dir), &record)?;
         crate::logging::business::phase("game_install", (id, Some(game)), ("new", "queued", None));
-        let slot = Slot::new(dir, record);
-        slot.sample(&state.receipts, true)?;
+        let mut slot = Slot::new(dir, record);
+        slot.sample(true);
         let row = slot.public();
         state.maintenance.forget(game);
         // 工人收到通知时，可从活动表读取同一份已经持久化的父记录。

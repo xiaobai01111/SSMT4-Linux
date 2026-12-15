@@ -27,7 +27,7 @@ fn browser_payloads_exclude_invalid_and_private_fields() {
     let secret = json!({"formatVersion":1,"draft":{"launch":{"args":"--token secret"}}});
     assert!(validate("draft:preview", &secret).is_err());
     // 字段角色可以提示重新配置，但不会把真实值或占位符写回。
-    for mode in ["dx12", "zzmidx12", "wwmi-dx12"] {
+    for mode in ["dx11", "dx12", "zzmidx12", "wwmi-dx12"] {
         let draft = json!({
             "formatVersion": 1,
             "draft": {"launch":{"args":"--quiet","migotoMode":mode},"runtime":{"proton":{"fsync":false}}},
@@ -35,7 +35,8 @@ fn browser_payloads_exclude_invalid_and_private_fields() {
         });
         assert!(validate("draft:preview", &draft).is_ok());
     }
-    for mode in ["efmi-vulkan", "wwmi-dx12-rt"] {
+    // 状态协议不能作为运行模式，错误形状也不得在恢复时默认回落。
+    for mode in [json!("efmi-vulkan"), json!("wwmi-dx12-rt"), json!(""), json!(null), json!(["dx11"]), json!({"dx11":null})] {
         let invalid_mode = json!({"formatVersion":1,"draft":{"launch":{"migotoMode":mode}}});
         assert!(validate("draft:preview", &invalid_mode).is_err());
     }

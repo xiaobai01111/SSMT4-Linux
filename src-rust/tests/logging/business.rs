@@ -24,9 +24,10 @@ fn reproduce(hosted: bool) -> TestResult {
     let output = cmd
         .current_dir(root)
         .env("HOME", temp.path())
+        .env_remove("XDG_DATA_HOME")
         .env("PATH", search)
         .env_remove("SSMT4_LOG_SOCKET")
-        .env_remove("SSMT4_PROTON_SOCKET")
+        .env_remove("SSMT4_DOWNLOAD_SOCKET")
         .env("SSMT4_HOST_BINARY", APP)
         .env("SSMT4_TEST_BUSINESS", &reply)
         .output()?;
@@ -40,9 +41,12 @@ fn reproduce(hosted: bool) -> TestResult {
 
 // 用界面收到的诊断号关联原生记录，不依赖异步消息在日志中的到达顺序。
 fn verify(replies: &Value, logs: &str) {
-    for (index, expected) in ["找不到此游戏的登记", "没有这个下载任务", "没有这个下载任务"].iter().enumerate() {
+    for (index, expected) in [(0, "找不到此游戏的登记"), (1, "没有这个下载任务"), (2, "没有这个下载任务"), (4, "旧部署记录已变化")]
+    {
         let id = replies[index]["operationId"].as_str().unwrap();
-        assert!(replies[index]["error"].as_str().unwrap().contains(id));
+        // 桥保留原生业务原因，只有界面和落盘日志才格式化诊断号。
+        let reason = replies[index]["error"].as_str().unwrap();
+        assert!(reason.contains(expected) && !reason.contains(id), "{replies}");
         // 如果同一失败在原生与页面各写一次，这里的唯一性断言会立即失败。
         let events: Vec<_> = logs.lines().filter(|line| line.contains(id)).collect();
         assert_eq!(events.len(), 1, "{logs}");

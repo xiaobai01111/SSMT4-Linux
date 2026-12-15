@@ -9,6 +9,11 @@ pub(super) enum Domain {
     Browser,
 }
 
+// 毫秒时间直接交给页面，超出 JavaScript Date 范围则不能充当有效的结算时间。
+pub(super) fn display_time(at: u64) -> io::Result<u64> {
+    if at <= 8_640_000_000_000_000 { Ok(at) } else { Err(super::invalid("恢复结算时间无效")) }
+}
+
 impl Domain {
     // 每个域的旧时间与新明细互斥，不允许跨域清理。
     fn names(&self) -> (&'static str, &'static str) {
@@ -35,11 +40,26 @@ impl Domain {
         let (legacy, detailed) = self.names();
         // 时间和明细来自同一个已结算对象；旧时间本身不能证明任何项目成功。
         if let Some(receipt) = scan::state::<Receipt>(db, detailed)? {
-            value[legacy] = receipt.at.into();
+            self.validate(&receipt.items)?;
+            value[legacy] = display_time(receipt.at)?.into();
             value[detailed] = serde_json::to_value(receipt.items)?;
         } else {
-            value[legacy] = serde_json::to_value(scan::state::<u64>(db, legacy)?)?;
+            value[legacy] = serde_json::to_value(scan::state::<u64>(db, legacy)?.map(display_time).transpose()?)?;
             value[detailed] = serde_json::Value::Null;
+        }
+        Ok(())
+    }
+
+    fn validate(&self, items: &[Item]) -> io::Result<()> {
+        let browser = matches!(self, Self::Browser);
+        // 编号必须遵循用户确认时的展示顺序，数据库与档案不得互换回执。
+        let ordered = items.iter().enumerate().all(|(index, item)| {
+            let from_browser =
+                matches!(item.kind, Kind::Browser | Kind::BrowserBookmarks | Kind::BrowserDraft | Kind::BrowserModPreferences);
+            item.number == index + 1 && from_browser == browser
+        });
+        if items.is_empty() || !ordered {
+            return Err(super::invalid("重建回执的范围或顺序无效"));
         }
         Ok(())
     }

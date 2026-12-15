@@ -1,6 +1,6 @@
 import { expect, vi } from 'vitest'
 import { nextTick } from 'vue'
-import { translate } from '../../../locales/translate.mjs'
+import { translate } from '../../../src/shared/translate.ts'
 
 export const t = (key: string, params?: Record<string, string | number>) => translate('zh-CN', key, params)
 

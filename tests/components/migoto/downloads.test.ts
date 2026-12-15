@@ -4,7 +4,7 @@ import MigotoPackages from '@/components/settings/migoto/MigotoPackages.vue'
 import type { DownloadJob, ProtonReply } from '@/desktop/bridge'
 import type { MigotoMode } from '@/features/games/launch'
 import { mountSurface } from '../support/mount'
-import { action, at, core, desktopDownloads, desktopMigoto, expectFailure, failure, gimi, job, originalRelease, panel, projectBunny, restoreJobs, row, t, version, wwmi, wwmiDx12, zzmidx12 } from './fixtures'
+import { action, at, hostImporter, core, desktopDownloads, desktopMigoto, expectFailure, failure, gimi, job, originalRelease, panel, projectBunny, restoreJobs, row, t, version, wwmi, wwmiDx12, zzmidx12 } from './fixtures'
 
 function availableDownload(releases: ParentNode, version: string) {
   return vi.waitFor(() => {
@@ -21,7 +21,7 @@ test('发行行按来源去重，入队失败可重试，结算后重读两个�
   const { rows, downloads } = desktopDownloads([existing, otherSource])
   const pending = Promise.withResolvers<ProtonReply<DownloadJob>>()
   // 稳定宿主代码应映射为下载提示，同时保留诊断号并隐藏错误原文。
-  downloads.enqueueMigoto.mockResolvedValueOnce({ ...failure, errorCode: 'DOWNLOAD_TIMEOUT' }).mockReturnValueOnce(pending.promise)
+  downloads.enqueueLoaderRelease.mockResolvedValueOnce({ ...failure, errorCode: 'DOWNLOAD_TIMEOUT' }).mockReturnValueOnce(pending.promise)
   const migoto = desktopMigoto()
   const old = version('v1.0.0'), next = version('v2.0.0'), inQueue = version('v3.0.0')
   migoto.local.mockImplementation(async source => source === core ? [old] : [version('v7.0.0')])
@@ -48,7 +48,7 @@ test('发行行按来源去重，入队失败可重试，结算后重读两个�
   await nextTick()
   expect(download.disabled).toBe(true)
   download.click()
-  expect(downloads.enqueueMigoto.mock.calls).toEqual([[core, next.version], [core, next.version]])
+  expect(downloads.enqueueLoaderRelease.mock.calls).toEqual([[core, next.version], [core, next.version]])
 
   // 真实任务号由入队回执分配；在状态读取与进度链接两处保持同一标识。
   rows.active.push(queued)
@@ -77,7 +77,7 @@ test('入队返回已结算任务时也重新读取该来源的本地清单', as
   const { downloads } = desktopDownloads([], [complete])
   const migoto = desktopMigoto()
   migoto.releases.mockResolvedValue([installed])
-  downloads.enqueueMigoto.mockImplementationOnce(async () => {
+  downloads.enqueueLoaderRelease.mockImplementationOnce(async () => {
     migoto.local.mockImplementation(async source => source === core ? [installed] : [])
     return { value: complete }
   })
@@ -93,13 +93,13 @@ test('入队返回已结算任务时也重新读取该来源的本地清单', as
   // 现有任务在账本中已结算，不会再次触发完成计数；列表刷新必须来自本次下载回执。
   download.click()
   await vi.waitFor(() => expect(row(releases, installed.version).textContent).toContain(t('migoto.download.downloaded')))
-  expect(downloads.enqueueMigoto).toHaveBeenCalledExactlyOnceWith(core, installed.version)
+  expect(downloads.enqueueLoaderRelease).toHaveBeenCalledExactlyOnceWith(core, installed.version)
   expect(migoto.local.mock.calls.slice(readsBefore)).toEqual([[core]])
   expect(jobs.completed.migoto).toBe(1)
 })
 
 test('选择 ZZMIDX12 来源后只允许明确下载登记的版本', async () => {
-  const importer = { ...gimi, id: 'zzmi', name: 'ZZMI', dx12: { ...projectBunny, package: 'projectbunny' as const, adapter: zzmidx12 } }
+  const importer = hostImporter({ ...gimi, id: 'zzmi', name: 'ZZMI', dx12: { ...projectBunny, package: 'projectbunny' as const, adapter: zzmidx12 } })
   const { rows, downloads } = desktopDownloads()
   const migoto = desktopMigoto()
   const pinned = version(zzmidx12.version)
@@ -107,7 +107,7 @@ test('选择 ZZMIDX12 来源后只允许明确下载登记的版本', async () =
   const other = version('V0.2.0')
   const queued = job('29', zzmidx12.id, pinned.version)
   migoto.releases.mockImplementation(async source => source === zzmidx12.id ? [other, pinned] : [])
-  downloads.enqueueMigoto.mockImplementationOnce(async () => {
+  downloads.enqueueLoaderRelease.mockImplementationOnce(async () => {
     rows.active = [queued]
     return { value: queued }
   })
@@ -124,7 +124,7 @@ test('选择 ZZMIDX12 来源后只允许明确下载登记的版本', async () =
   expect(unpinned.textContent).toContain(t('migoto.download.unavailable'))
   expect(unpinned.querySelector('button, a')).toBeNull()
   // 看版本和选择来源都不授权下载，只有这个按钮能提交所选附件。
-  expect(downloads.enqueueMigoto).not.toHaveBeenCalled()
+  expect(downloads.enqueueLoaderRelease).not.toHaveBeenCalled()
   download.click()
   await vi.waitFor(() => expect(at(row(releases, pinned.version), 'a').getAttribute('href')).toBe('/downloads?job=29'))
   await vi.waitFor(() => expect(jobs.loading).toBe(false))
@@ -136,18 +136,18 @@ test('选择 ZZMIDX12 来源后只允许明确下载登记的版本', async () =
   await vi.waitFor(() => expect(row(releases, pinned.version).textContent).toContain(t('migoto.download.downloaded')))
   // 部署需要同时看两个本地包，但不能预读 DX11 的版本。
   expect(migoto.local.mock.calls).toEqual([['projectbunny'], [zzmidx12.id], ['projectbunny'], [zzmidx12.id]])
-  expect(downloads.enqueueMigoto).toHaveBeenCalledExactlyOnceWith(zzmidx12.id, pinned.version)
+  expect(downloads.enqueueLoaderRelease).toHaveBeenCalledExactlyOnceWith(zzmidx12.id, pinned.version)
   expect(migoto.save).not.toHaveBeenCalled()
   expect(migoto.deploy).not.toHaveBeenCalled()
 })
 
 // 下载缓存不归某个游戏任务所有，即使游戏尚未安装也可以下载。
-const managedImporter = { ...gimi, id: 'zzmi', gameId: 'zenless-zone-zero', taskId: undefined,
-  dx12: { ...projectBunny, package: 'projectbunny' as const } }
+const managedImporter = hostImporter({ ...gimi, id: 'zzmi', gameId: 'zenless-zone-zero', taskId: undefined,
+  dx12: { ...projectBunny, package: 'projectbunny' as const } })
 
 const managedSources = [
   { runtime: 'projectbunny', mode: 'dx12' as const, importer: managedImporter, pinned: version(projectBunny.version, { sha256: projectBunny.sha256 }) },
-  { runtime: wwmiDx12.package, mode: 'wwmi-dx12' as const, importer: { ...wwmi, wwmiDx12 }, pinned: originalRelease },
+  { runtime: wwmiDx12.package, mode: 'wwmi-dx12' as const, importer: hostImporter({ ...wwmi, wwmiDx12 }), pinned: originalRelease },
 ]
 
 test.each(managedSources)('没有游戏或 Bridge 也可下载清单中的 $runtime，收据到达前不显示已下载', async ({ runtime, mode, importer, pinned }) => {
@@ -156,7 +156,7 @@ test.each(managedSources)('没有游戏或 Bridge 也可下载清单中的 $runt
   const queued = job('30', runtime, pinned.version), other = version('v9.0.0')
   // 即使列表意外含有更新标签，界面也只能提交当前清单固定的那一行。
   migoto.releases.mockImplementation(async source => source === runtime ? [pinned, other] : [])
-  downloads.enqueueMigoto.mockImplementationOnce(async () => { rows.active = [queued]; return { value: queued } })
+  downloads.enqueueLoaderRelease.mockImplementationOnce(async () => { rows.active = [queued]; return { value: queued } })
   const { root, pinia } = await mountSurface(MigotoPackages, {
     props: { bridge: migoto, importer, mode, bridgeConfigured: false, bridgeModified: false },
     globals: { ssmt4Desktop: { downloads } },
@@ -166,7 +166,7 @@ test.each(managedSources)('没有游戏或 Bridge 也可下载清单中的 $runt
   const download = await availableDownload(releases, pinned.version)
   expect(row(releases, other.version).querySelector('button, a')).toBeNull()
   expect(root.textContent).toContain(t('migoto.deployment.noGameInstall'))
-  expect(downloads.enqueueMigoto).not.toHaveBeenCalled()
+  expect(downloads.enqueueLoaderRelease).not.toHaveBeenCalled()
   // 入队不是下载收据，也不等同于部署。
   download.click()
   await vi.waitFor(() => expect(at(row(releases, pinned.version), 'a').getAttribute('href')).toBe('/downloads?job=30'))
@@ -178,7 +178,7 @@ test.each(managedSources)('没有游戏或 Bridge 也可下载清单中的 $runt
   migoto.local.mockImplementation(async source => source === runtime ? [pinned] : [])
   await jobs.refresh()
   await vi.waitFor(() => expect(row(releases, pinned.version).textContent).toContain(t('migoto.download.downloaded')))
-  expect(downloads.enqueueMigoto).toHaveBeenCalledExactlyOnceWith(runtime, pinned.version)
+  expect(downloads.enqueueLoaderRelease).toHaveBeenCalledExactlyOnceWith(runtime, pinned.version)
   expect(migoto.deploy).not.toHaveBeenCalled()
   expect(migoto.save).not.toHaveBeenCalled()
   if (runtime === wwmiDx12.package) expect(row(panel(root, 'local'), pinned.version).textContent).toContain(t('migoto.download.downloaded'))
@@ -206,7 +206,7 @@ test.each([{ size: originalRelease.size - 1 }, { sha256: 'f'.repeat(64) }])('不
   // 保留清单标签，避免把附件校验失败误测成找不到登记版本。
   migoto.releases.mockImplementation(async source => source === wwmiDx12.package ? [{ ...originalRelease, ...mismatch }] : [])
   const { root } = await mountSurface(MigotoPackages, {
-    props: { bridge: migoto, importer: { ...wwmi, wwmiDx12 }, mode: 'wwmi-dx12', bridgeConfigured: false, bridgeModified: false },
+    props: { bridge: migoto, importer: hostImporter({ ...wwmi, wwmiDx12 }), mode: 'wwmi-dx12', bridgeConfigured: false, bridgeModified: false },
   })
   const release = await vi.waitFor(() => row(panel(root, 'releases'), wwmiDx12.version))
   expect(release.textContent).toContain(t('migoto.download.unavailable'))
@@ -219,7 +219,7 @@ test.each([true, false])('切换模式不清除入队请求，迟到回执不重
   // 已记录的结算不会再次增加完成计数，未记录的结算则会通知所有列表。
   const { rows, downloads } = desktopDownloads([], alreadySettled ? [complete] : [])
   const pending = Promise.withResolvers<ProtonReply<DownloadJob>>()
-  downloads.enqueueMigoto.mockReturnValue(pending.promise)
+  downloads.enqueueLoaderRelease.mockReturnValue(pending.promise)
   const migoto = desktopMigoto()
   migoto.releases.mockImplementation(async source => source === runtime ? [pinned] : [])
   const props = shallowReactive({
@@ -247,7 +247,7 @@ test.each([true, false])('切换模式不清除入队请求，迟到回执不重
   await vi.waitFor(() => expect(jobs.isSubmitted('migoto', complete.releaseId)).toBe(false))
   expect(jobs.completed.migoto).toBe(1)
   expect(migoto.local).not.toHaveBeenCalled()
-  expect(downloads.enqueueMigoto).toHaveBeenCalledExactlyOnceWith(runtime, pinned.version)
+  expect(downloads.enqueueLoaderRelease).toHaveBeenCalledExactlyOnceWith(runtime, pinned.version)
 
   // 返回有资源的模式才重读磁盘；下载状态来自新读取的收据，而非旧界面。
   props.mode = 'dx12'

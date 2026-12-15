@@ -10,6 +10,13 @@ use std::{
     },
 };
 
+// 每个资源助手只受理一次发布；该值只对带桌面确认的发布存在。
+static DESKTOP_GAMES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+pub(super) fn desktop_games(count: usize) -> io::Result<()> {
+    DESKTOP_GAMES.set(count).map_err(|_| io::Error::other("资源发布请求重复"))
+}
+
 static ENABLED: LazyLock<AtomicBool> = LazyLock::new(|| AtomicBool::new(std::env::var_os("SSMT4_RESOURCE_PROGRESS").is_some()));
 
 fn emit(event: impl FnOnce() -> Value) {
@@ -25,7 +32,11 @@ fn emit(event: impl FnOnce() -> Value) {
 
 pub(super) fn manifests(count: usize) {
     // 包含总索引；游戏包数量由同一固定提交的检测回执给出。
-    emit(|| json!({ "manifests": count }));
+    let registered = DESKTOP_GAMES.get();
+    emit(|| match registered {
+        Some(games) => json!({"total":count+games}),
+        None => json!({"manifests":count}),
+    });
 }
 
 pub(super) fn current(name: &str) {

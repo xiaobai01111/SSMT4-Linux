@@ -51,7 +51,7 @@ export function useGameInstallStatus(gameId: () => string | undefined) {
     readError.value = ''
     void refresh()
   }, { immediate: true })
-  const belongs = (job: DownloadJob) => job.kind === 'game' && job.gameId === gameId()
+  const belongs = (job: DownloadJob) => job.kind === 'game' && 'gameId' in job && job.gameId === gameId()
   // 瞬时完成的任务可能只在历史首屏出现；阶段切换和每次字节增加则不重读清单。
   watch([() => jobs.active.find(belongs)?.jobId, () => jobs.history.find(belongs)?.jobId], () => void refresh())
   const focus = () => void refresh()

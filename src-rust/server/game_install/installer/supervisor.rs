@@ -51,6 +51,7 @@ pub(super) fn spawn(id: i64, token: &str, lease: File) -> io::Result<()> {
     let mut command = Command::new("/proc/self/exe");
     // 只传本次宿主实际选中的工作树，不让继承的旧环境把生产安装导向开发库。
     command.env_remove(crate::RESOURCE_ENV);
+    crate::server::filesystem::runtime::release::pass_selection(&mut command)?;
     if let Some(root) = crate::development_resources() {
         command.env(crate::RESOURCE_ENV, root);
     }
@@ -90,14 +91,16 @@ fn launch((id, warning): (i64, &mut Option<String>), attempt: &Attempt, held: (&
     let roots = (deploy.media()?, deploy.reserved()?);
     let data = evidence(held.0, &attempt.sha)?;
     let bound = data.bind((&roots.0, &roots.1), &plan)?;
-    let (umu, proton) = runtime::selected(&attempt.runtime)?;
     let paths = layout::paths(id, &plan.folder)?;
     // G: 只映射到本次正式任务，绑定后的 Prefix 必须仍是公开布局里的那一个。
     if media::bound_path(&bound.prefix)? != paths.prefix {
         return Err(bad("最终 Prefix 的绑定已改变"));
     }
-    media::map_drive(&bound.prefix)?;
-    let code = run_umu((&umu, &proton), (&bound, &data.setup), (id, held.1, warning))?;
+    let code = crate::server::game_launch::runtime::for_game(&data.game_id, |_| {
+        let (umu, proton) = runtime::selected(&attempt.runtime)?;
+        media::map_drive(&bound.prefix)?;
+        run_umu((&umu, &proton), (&bound, &data.setup), (id, held.1, warning))
+    })?;
     // 只有此执行者亲眼观察到正常退出，才可为此次向导写产物基线；宿主重启只重放回执。
     if code == 0 {
         deploy.capture_installer_product()?;
@@ -116,16 +119,8 @@ fn run_umu(runtime: (&Path, &Path), media: (&Bound, &str), task: (i64, &File, &m
     }
     // 保留目录和文件 FD 到兼容层完全退出；argv 保留真实的 EXE 名，以便向导按 $EXEDIR 读取相邻介质。
     let mut cmd = Command::new(runtime.0);
-    cmd.arg(&image)
-        .current_dir(descriptor(&bound.cwd))
-        .env("WINEPREFIX", media::bound_path(&bound.prefix)?)
-        .env("PROTONPATH", runtime.1)
-        .env("PROTON_VERB", "waitforexitandrun")
-        .env("GAMEID", "umu-default");
-    // 不继承外层游戏注入的安装位置或配置标识。没有页面参数、启动前后脚本或系统 Wine 回退。
-    for name in ["STEAM_COMPAT_DATA_PATH", "STEAM_COMPAT_INSTALL_PATH", "EXE", "STORE"] {
-        cmd.env_remove(name);
-    }
+    cmd.arg(&image).current_dir(descriptor(&bound.cwd));
+    crate::server::game_launch::runtime::installer_policy()?.bind(&mut cmd, &media::bound_path(&bound.prefix)?, runtime.1);
     cmd.stdin(Stdio::from(task.1.try_clone()?));
     let status = container_logs::run(task.0, cmd, task.2)?;
     // 收尾时再次比对介质，成功退出码不能掩盖运行中的绑定变化。

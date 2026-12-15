@@ -102,8 +102,7 @@ impl Center<'_> {
 
     fn transfer_migoto(&self, store: &Store, job: &mut Frozen) -> io::Result<bool> {
         let members = self.migoto_transfers(job)?;
-        let count = job.package().ok_or_else(missing_plan)?.members();
-        for (index, task) in members.iter().take(count).enumerate() {
+        for (index, task) in members.iter().enumerate() {
             let Some(task) = task else { return self.submit_migoto_asset(job, index) };
             if task.phase != Phase::Completed {
                 return self.observe_migoto_asset(store, job, task);
@@ -182,16 +181,15 @@ impl Center<'_> {
     }
 
     fn unpack_migoto(&self, dirs: &UserDirs, job: &mut Frozen) -> io::Result<()> {
-        let zip = self.checked_migoto_asset(job, 0)?;
         let count = job.package().ok_or_else(missing_plan)?.members();
-        let manifest = (count == 2).then(|| self.checked_migoto_asset(job, 1)).transpose()?;
+        let files = (0..count).map(|index| self.checked_migoto_asset(job, index)).collect::<io::Result<_>>()?;
         // 解包阶段落盘后归还账本，再调用应用私有的原子发布器。
         {
             let store = self.ledger()?;
             self.set_migoto_phase(&store, job, ("extracting", None)).map_err(retry)?;
         }
         let plan = job.package().ok_or_else(missing_plan)?;
-        packages::publish(&dirs.open_data_dir()?, plan, (zip, manifest))
+        packages::publish(&dirs.open_data_dir()?, plan, files)
     }
 
     // 已提交历史的任务只重放清理，不能再进入队列。

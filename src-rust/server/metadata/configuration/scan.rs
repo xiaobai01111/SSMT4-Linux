@@ -6,7 +6,7 @@ use super::{
     try_read_lock, value,
 };
 use crate::server::{
-    config::{Scope, Settings, game},
+    config::{Scope, Settings, game, remote_token},
     filesystem::{descriptor, open_existing},
     metadata::Snapshot,
 };
@@ -53,11 +53,16 @@ impl<'a> ConfigFile<'a> {
     }
 }
 
+// 两类子项都只取受信目录下的文件名，不跟随目标。
+fn names(root: &File) -> io::Result<impl Iterator<Item = io::Result<std::ffi::OsString>>> {
+    Ok(fs::read_dir(descriptor(root))?.map(|entry| entry.map(|file| file.file_name())))
+}
+
 fn each_game(root: &File, mut visit: impl FnMut(&File, ConfigFile<'_>) -> io::Result<()>) -> io::Result<()> {
     let Some(games) = optional_directory(game::open_directory(root))? else { return Ok(()) };
     // 目录描述符固定为 games；只取文件名，不沿目录项递归或跟随目录链接。
-    for entry in fs::read_dir(descriptor(&games))? {
-        let name = entry?.file_name();
+    for name in names(&games)? {
+        let name = name?;
         let Some(file) = name.to_str().and_then(ConfigFile::game) else { continue };
         visit(&games, file)?;
     }
@@ -150,7 +155,12 @@ pub(in crate::server::metadata) fn capture(_: &Path, config: &Path, snapshot: &m
     observe(ConfigFile { scope: Scope::Global, name: "global.bak", backup: true }, &root, snapshot);
     capture_games(&root, snapshot);
     capture_credential(&root, snapshot, ("github.token", "GitHub token"))?;
-    capture_credential(&root, snapshot, ("nexus.token", "Nexus API key"))?;
+    for file in names(&root)? {
+        let file = file?;
+        if let Some(name) = file.to_str().filter(|name| remote_token::file_key(name).is_some()) {
+            capture_credential(&root, snapshot, (name, name))?;
+        }
+    }
     Ok(())
 }
 

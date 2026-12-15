@@ -27,7 +27,7 @@ test('仅保存 Bridge 后才能部署所选本地包；失败重试使用相同
   migoto.deploy.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(deployed)
   const value = installStatus({ gameId: gimi.gameId, installed: { ...installed, jobId: taskId } })
   const downloads = { gameStatus: vi.fn().mockResolvedValue({ value }) }
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, downloads } } })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto, downloads } } })
   // 发行来源单选按钮使用相同译文，只在部署区按标签查找版本选择框；统一工作区无需切换标签页。
   const deployment = await vi.waitFor(() => at(root, '.deploy-panel'))
   const lib = field<HTMLSelectElement>(deployment, 'migoto.download.libraries')
@@ -80,7 +80,7 @@ test('仅保存 Bridge 后才能部署所选本地包；失败重试使用相同
 
   // 成功状态须展示宿主确认的任务号和两种资源包版本。
   deploy.click()
-  await vi.waitFor(() => expect(root.textContent).toContain(t('migoto.deployment.deployDone')))
+  await notice(t('migoto.deployment.deployDone'))
   expect(migoto.deploy).toHaveBeenNthCalledWith(2, gimi.id, taskId, 'dx11', packages)
   expect(root.textContent).toContain(t('migoto.deployment.deployed', { task: taskId, library, importer: gimi.name, version: importer }))
   expect(root.querySelector('[role="alert"]')).toBeNull()
@@ -95,7 +95,7 @@ test('C: 已登记的启动器仍须先关联有效游戏入口，部署沿用�
   const downloads = { gameStatus: vi.fn().mockResolvedValue({ value }) }
   const packages = { library, importer }
   migoto.deploy.mockResolvedValue({ ...snapshot, importers: [{ ...gimi, deployment: packages }, srmi] })
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, downloads } } })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto, downloads } } })
   const panel = await vi.waitFor(() => at(root, '.deploy-panel'))
   const lib = field<HTMLSelectElement>(panel, 'migoto.download.libraries')
   const imp = field<HTMLSelectElement>(panel, 'migoto.download.package', { importer: gimi.name })
@@ -120,7 +120,7 @@ test('取消旧版部署以宿主回执为准，不会移除已下载的资源�
   const migoto = withLocalPackages({ ...snapshot, importers: [{ ...gimi, deployment: { library: '', importer: '' } }, srmi] })
   const pending = Promise.withResolvers<MigotoSnapshot | IpcFailure>()
   migoto.undeploy.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(snapshot)
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto } } })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto } } })
   const undeploy = await vi.waitFor(() => action(root, 'migoto.deployment.undeploy'))
   // 旧手动部署没有两个版本号，仍应识别为已部署而非未部署。
   expect(root.textContent).toContain(t('migoto.deployment.legacy', { task: taskId }))
@@ -140,7 +140,7 @@ test('取消旧版部署以宿主回执为准，不会移除已下载的资源�
   expect(undeploy.disabled).toBe(false)
 
   undeploy.click()
-  await vi.waitFor(() => expect(root.textContent).toContain(t('migoto.deployment.undeployDone')))
+  await notice(t('migoto.deployment.undeployDone'))
   expect(migoto.undeploy.mock.calls).toEqual([[gimi.id, taskId, 'dx11'], [gimi.id, taskId, 'dx11']])
   expect(root.contains(undeploy)).toBe(false)
   expect(root.textContent).toContain(t('migoto.deployment.notDeployed', { task: taskId }))
@@ -155,7 +155,7 @@ test('取消部署区分原样保留与部分清理，重读的状态不会覆�
   const partial = { ...failure, operationId: 'b-1-2', errorCode: 'MIGOTO_CLEANUP_PARTIAL' }
   migoto.undeploy.mockResolvedValueOnce({ ...failure, errorCode: 'MIGOTO_DEPLOYMENT_KEPT' }).mockResolvedValueOnce(partial)
   migoto.read.mockResolvedValueOnce(initial).mockResolvedValueOnce(snapshot)
-  const { root, pinia } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto } } })
+  const { root, pinia } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto } } })
   const executable = await vi.waitFor(() => field<HTMLInputElement>(root, 'migoto.bridge.executable'))
   await setValue(executable, '/draft/Bridge.exe')
   const undeploy = action(root, 'migoto.deployment.undeploy')

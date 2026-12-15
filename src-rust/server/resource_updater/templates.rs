@@ -25,7 +25,7 @@ const OLD_PROTON: &[(usize, &str)] = &[
     (1544, "3f53df997626cac53dc5e948de00a71b5765cbc70ba13cb96db6f6a88b752491"),
 ];
 
-pub(super) fn digest(bytes: &[u8]) -> String {
+pub(in crate::server) fn digest(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 

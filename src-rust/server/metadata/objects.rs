@@ -21,7 +21,7 @@ pub(super) fn digest(data: &[u8]) -> String {
 }
 
 // 摘要既是身份也是文件名，必须先验证再交给目录句柄下的文件操作。
-fn valid(id: &str) -> bool {
+pub(super) fn valid(id: &str) -> bool {
     id.len() == 64 && id.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 fn hash(mut input: impl Read) -> io::Result<String> {

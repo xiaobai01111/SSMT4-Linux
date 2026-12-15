@@ -24,15 +24,13 @@ const components = failures.map(([section, reason]): MetadataItem => ({
 }))
 const blocked: MetadataStatus = { ...healthy, reportId: 'blocked', mode: 'recovery', items: components }
 
-// 即使缓存报告仍携带旧状态，凭据也没有可选恢复方向。
-test.each(['excluded', 'unavailable'])('凭据状态 %s 只展示说明，不算关注或还原候选', async state => {
+// 旧缓存由宿主兼容，页面只显示已排除的凭据，且不把它当成通过校验的记录。
+test('凭据只展示说明，不算关注或还原候选', async () => {
   const credential: MetadataItem = {
-    id: 'credential', kind: 'credential', key: 'Nexus API key', state, fields: [], generation: 0,
-    // 除了当前语义键，也接收旧报告携带的原始原因，但两者都不可还原。
-    reason: state === 'excluded' ? 'dataRecovery.reason.credentialExcluded' : 'Excluded from recovery; configure separately if needed',
-    actions: ['restore'],
+    id: 'credential', kind: 'credential', key: 'Nexus API key', state: 'excluded', fields: [], generation: 0,
+    reason: 'dataRecovery.reason.credentialExcluded', actions: [],
   }
-  const { root } = await mountRecovery(recoveryHost({ ...healthy, items: [credential] }))
+  const { root } = await mountRecovery(recoveryHost({ ...healthy, consistency: 'empty', items: [credential] }))
   await vi.waitFor(() => expect(control(root, 'toggle-groups')).not.toBeNull())
   control(root, 'toggle-groups').click()
   await nextTick()
@@ -56,7 +54,7 @@ test('未核验的组件可重新校验并前往管理设置，不提供还原�
   for (const [section, , text] of failures) {
     const item = row(root, 'installed-component', { key: `${section}/version` })
     expect(item.textContent).toContain(text)
-    expect(item.querySelector('a')?.getAttribute('href')).toBe(`/settings?section=${section}`)
+    expect(item.querySelector('a')?.getAttribute('href')).toBe(`/settings?component=${section}`)
     expect(item.querySelector('input')).toBeNull()
   }
   const dxvk = row(root, 'installed-component', { key: 'dxvk/version' })
@@ -72,8 +70,9 @@ test('未核验的组件可重新校验并前往管理设置，不提供还原�
   await vi.waitFor(() => expect(dxvk.textContent).toContain('原始 I/O 诊断'))
   // 校验结算后管理链接才恢复原来的导航，不会先生成组件恢复待办。
   dxvk.querySelector<HTMLAnchorElement>('a')!.click()
-  await vi.waitFor(() => expect(router.currentRoute.value.query.section).toBe('dxvk'))
-  expect(root.querySelector('#settings-page-heading')?.textContent).toBe('DXVK管理')
+  await vi.waitFor(() => expect(router.currentRoute.value.query.component).toBe('dxvk'))
+  // 路由先提交，设置页在异步组件加载完成后才切换标题。
+  await vi.waitFor(() => expect(root.querySelector('#settings-page-heading')?.textContent).toBe('DXVK管理'))
   expect(metadata.plan).not.toHaveBeenCalled()
 })
 

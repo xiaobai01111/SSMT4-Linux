@@ -31,6 +31,8 @@ const consistencyStyle: Record<ConsistencyState, { panel: string, badge: string,
 }
 
 const currentStyle = computed(() => consistencyStyle[props.summary.consistency])
+// 独立的启动故障仍显示警告，不改写后端的恢复模式。
+const displayMode = computed(() => props.report.startupNotices?.length ? 'recovery' : props.report.mode)
 
 const sessionText = computed(() => {
   if (props.report.interrupted == null) return t('dataRecovery.notRecorded')
@@ -86,9 +88,9 @@ const latestCheckSourceText = computed(() => {
           <dt class="overview-label">{{ t('dataRecovery.center.overview.runtimeMode') }}</dt>
           <dd class="overview-value">
             <span class="status status-sm"
-              :class="report.mode === 'recovery' || temporaryProfile || databaseUnavailable ? 'status-warning' : summary.waitingCount ? 'status-info' : 'status-success'"
+              :class="displayMode === 'recovery' || temporaryProfile || databaseUnavailable ? 'status-warning' : summary.waitingCount ? 'status-info' : 'status-success'"
               aria-hidden="true" />
-            <span>{{ label('mode', report.mode) }}</span>
+            <span>{{ label('mode', displayMode) }}</span>
           </dd>
         </div>
 

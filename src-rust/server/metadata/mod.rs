@@ -34,7 +34,7 @@ pub(crate) use fixed::registered_download_device;
 pub(crate) use groups::{Delta, finish_batch, prepare_batch, prepare_deletion};
 
 use crate::server::game_install::import_recovery as directory_imports;
-pub(crate) use browser::relocate_browser_profile;
+pub(crate) use browser::{browser_profile_root, has_fixed_browser_profile, relocate_browser_profile};
 pub use command::ui_metadata;
 pub(crate) use fixed::is_managed_fixed;
 pub(crate) use receipts::{finish, prepare_change, prepared_deletion, unprotected};
@@ -187,8 +187,7 @@ impl Independent {
     const LAYOUT: Self = Self { preflight: |(d, c), item| layout::preflight_write(d, c, item), restore: layout::restore };
     const GAME_FILES: Self = Self { preflight: game_files::preflight_write, restore: game_files::restore };
     // 浏览器的方向由当前档案核对，不使用其他域的文件见证。
-    const BROWSER: Self =
-        Self { preflight: |(d, c), item| browser::preflight(d, c, item), restore: |(d, c), item, _| browser::restore(d, c, item) };
+    const BROWSER: Self = Self { preflight: |_, item| browser::preflight(item), restore: |_, item, _| browser::restore(item) };
 
     fn for_kind(kind: &str) -> io::Result<Self> {
         match kind {

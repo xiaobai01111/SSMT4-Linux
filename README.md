@@ -69,9 +69,8 @@ SSMT4-Linux 是面向 Linux 的游戏启动器，可下载和校验游戏、导�
 
 ## 交流群
 
-用微信扫码加入 SSMT4-Linux 交流群。二维码在 12 月 15 日前有效。
-
-![SSMT4-Linux 微信交流群二维码](access/交流群.png)
+- Discord：[https://discord.gg/MDkKPeAAa](https://discord.gg/MDkKPeAAa)
+- QQ：1137479884
 
 ## 安装
 

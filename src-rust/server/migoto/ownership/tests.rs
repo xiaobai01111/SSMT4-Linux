@@ -1,11 +1,12 @@
 //! 每个用例在临时根中检验归属证明，正文、用户数据和隔离项各有独立哨兵。
 
 use super::*;
+use crate::server::migoto::Protocol;
 use crate::{
     UiIssue,
-    server::migoto::dx12_deployment::{self, Mode},
+    server::migoto::{MigotoMode as Mode, dx11, dx12_deployment},
 };
-use std::{env, fs, os::unix::fs::symlink};
+use std::{env, fs, os::unix::fs::symlink, path::Path};
 
 const SLOT: &str = "42";
 
@@ -190,7 +191,7 @@ fn wwmi_dx12_retirement_unlinks_all_references_without_touching_targets() -> io:
     let parent = child(&child(&child(&data, "3DMigoto".as_ref())?, "dx12".as_ref())?, SLOT.as_ref())?;
     let outside = tempfile::tempdir()?;
     write_fixture(outside.path().join("original"), b"untouched")?;
-    let mode = Mode::WwmiDx12;
+    let mode = Mode::for_protocol(Protocol::Addon)?;
     stage(&parent, mode.folder(), |ready| {
         // 每条引用都指向真实目标，以验证撤销解除的是链接而不是目标。
         for link in ["wwmiDx12Files", "wwmiCoreDirectory", "reshadeLibrary"] {
@@ -207,12 +208,9 @@ fn wwmi_dx12_retirement_unlinks_all_references_without_touching_targets() -> io:
 }
 
 #[test]
-fn signed_dx11_worker_stage_receives_proof_before_publication() -> io::Result<()> {
+fn signed_dx11_stage_receives_proof_before_publication() -> io::Result<()> {
     let Some(library) = env::var_os("SSMT4_TEST_XXMI_DIR") else { return Ok(()) };
-    // 有签名夹具时必须运行真实工作器，不能以只构建本地正文替代。
-    if env::var_os("SSMT4_RUNTIME_NODE").is_none() {
-        return Err(io::Error::other("签名 DX11 跨进程测试需要 SSMT4_RUNTIME_NODE"));
-    }
+    // Rust 直接部署真实签名库，运行环境无需 Node。
     let (temp, data) = fixture()?;
     let package = temp.path().join("package");
     fs::create_dir_all(package.join("Core"))?;
@@ -220,13 +218,15 @@ fn signed_dx11_worker_stage_receives_proof_before_publication() -> io::Result<()
     write_fixture(package.join("Core/base.ini"), b"[Constants]\n")?;
     let bridge = temp.path().join("bridge.exe");
     write_fixture(&bridge, b"bridge")?;
-    let mods = temp.path().join("Game/42/Mod");
+    let mods = temp.path().join("Game/42/Mod/DX11/Mods");
     fs::create_dir_all(&mods)?;
     write_fixture(mods.join("keep.ini"), b"user mod")?;
-    let request = json!({"dataDir": temp.path(), "taskId": SLOT,
-        "options": {"packageDirectory": package, "libraryDirectory": Path::new(&library), "executable": bridge},
-        "deployment": {"importerId": "efmi"}});
-    install_dx11(temp.path(), SLOT, &request)?;
+    let sources = dx11::Sources { importer: package.clone(), library: library.into(), bridge: &bridge };
+    dx11::install(
+        temp.path(),
+        (SLOT, super::super::MigotoMode::for_protocol(super::super::Protocol::Importer)?),
+        (sources, "efmi", &Default::default()),
+    )?;
     let parent = directory(&data, "3DMigoto")?;
     let installed = directory(&parent, SLOT)?;
     // Bridge 看见用户 Mod 的引用，但正文与其证明由宿主发布。

@@ -2,7 +2,34 @@ import type { IpcFailure } from '../../desktop/bridge'
 import type { MigotoMode } from '../games/launch'
 import type { LocalModEntry } from './model'
 
-export const reshadeAddonSource = 'reshade-addon'
+// 角色表示检查或选择方式。来源是宿主核对过的资源条目 ID，手动依赖可以没有来源。
+export interface MigotoDependency {
+  role: string
+  source?: string
+  version?: string
+  size?: number
+  sha256?: string
+}
+
+export type ModWorkspace = string
+
+export interface MigotoCapability {
+  mode: MigotoMode
+  workspace: ModWorkspace
+  dependencies: MigotoDependency[]
+}
+
+// 历史任务缺少当前映射，只允许按原游戏、任务和模式撤销。
+export interface RetiredDeployment {
+  gameId: string
+  taskId: string
+  mode: MigotoMode
+}
+
+// 资源声明字段及类型，存档仍以加载器标识隔离，未设置的可选项沿用上游模板。
+export type ToolValue = string | boolean | number
+export type ToolOptions = Record<string, ToolValue>
+export type ToolSettings = Partial<Record<MigotoMode, ToolOptions>>
 
 // 尚未保存的导入器使用宿主填充的默认值；空路径表示尚未配置。
 export interface MigotoOptions {
@@ -10,6 +37,7 @@ export interface MigotoOptions {
   packageDirectory: string
   libraryDirectory: string
   dx12Library?: string
+  tools?: Record<string, ToolSettings>
   arguments: string
   method: 'direct' | 'shell'
   priority: 'idle' | 'belowNormal' | 'normal' | 'aboveNormal' | 'high'
@@ -45,6 +73,7 @@ export interface MigotoVersion {
 export interface MigotoSnapshot {
   enabled: boolean
   dataDir: string
+  retiredDeployments?: RetiredDeployment[]
   // 安装任务编号可能超过 JS 安全整数；没有安装记录时省略 taskId。
   importers: {
     id: string
@@ -55,25 +84,40 @@ export interface MigotoSnapshot {
     options: MigotoOptions
     taskId?: string
     deployment?: MigotoDeployment
-    dx12Deployments?: Exclude<MigotoMode, 'dx11'>[]
+    deploymentMode?: MigotoMode
+    dx12Deployments?: MigotoMode[]
+    staleDeployments?: MigotoMode[]
+    capabilities?: MigotoCapability[]
+    // 资源策略独立于直启参数，旧版宿主的快照可能未提供。
+    optimizeDx11Ini?: boolean
+    // 仅用于游戏本体直启，旧版清单可省略。
+    dx11?: { argument: string }
     // 登记的上游发行物；本地文件是否匹配须另行检测。
     dx12?: {
       importer: string, argument: string, version: string, sha256: string
-      package?: 'projectbunny'
-      adapter?: { id: 'zzmidx12', version: string, sha256: string }
+      package?: string
+      adapter?: { id: string, version: string, sha256: string }
     }
     wwmiDx12?: {
-      package: 'wwmi-dx12', version: string, size: number, sha256: string, runtimeSha256: string
+      package: string, version: string, size: number, sha256: string, runtimeSha256: string
       reshade?: { version: string, size: number, sha256: string, runtimeSha256: string }
     }
-    // 信息项不表示支持启动，也不提供下载或测试操作。
-    dx12Status?: { importer: 'wwmi-dx12-rt', version: string }
-    vulkan?: { importer: 'efmi-vulkan', version: string }
+    overtone?: {
+      version: string, game: string, library: string, argument: string, releaseUrl: string
+      dxgiSha256: string, d3d12Sha256: string, startSha256: string
+      compiler?: { version: string, sha256: string }
+    }
+    // 兼容旧清单。信息项不表示支持启动，也不提供下载或测试操作。
+    dx12Status?: { importer: string, version: string }
+    vulkan?: { importer: string, version: string }
   }[]
 }
 
 export interface MigotoCheckResult {
-  checks: { id: string, status: 'verified' | 'present' | 'missing' | 'unknown', detail?: string }[]
+  checks: {
+    id: string, status: 'verified' | 'present' | 'missing' | 'unknown', detail?: string
+    entryConflict?: { registered: string, custom: string }
+  }[]
   ready: boolean
 }
 
@@ -90,8 +134,31 @@ export type MigotoChange = { enabled: boolean } | { importer: string, settings: 
 export type ModAction = 'enable' | 'disable' | 'uninstall'
 export type ModOperation = { kind: 'list' }
   | { kind: 'change', ids: string[], action: ModAction }
-  | { kind: 'import', enabled: boolean }
+  | { kind: 'import' }
   | { kind: 'import-archive' }
+
+// 只有原生库的当前搭配决定启停。WWMI 的双目录标识不进入此协议。
+export interface OvertoneMod {
+  id: string
+  name: string
+  object: string
+  relativePath: string
+  enabled: boolean
+  hasCover: boolean
+}
+
+export interface OvertoneLibrary {
+  entries: OvertoneMod[]
+  presets: string[]
+  current: string | null
+  revision: string
+}
+
+export type OvertoneChange =
+  | { kind: 'import' | 'import-archive' }
+  | { kind: 'toggle', id: string, enabled: boolean }
+  | { kind: 'remove', id: string }
+  | { kind: 'save' | 'apply' | 'delete', name: string }
 
 export interface MigotoBridge {
   read(): Promise<MigotoSnapshot | IpcFailure>
@@ -100,9 +167,11 @@ export interface MigotoBridge {
   releases(source: string): Promise<MigotoVersion[] | IpcFailure>
   deploy(importer: string, taskId: string, mode: MigotoMode, packages: MigotoDeployment): Promise<MigotoSnapshot | IpcFailure>
   undeploy(importer: string, taskId: string, mode: MigotoMode): Promise<MigotoSnapshot | IpcFailure>
-  mods(game: string, task: string, operation: ModOperation): Promise<LocalModEntry[] | IpcFailure | null>
+  undeployRetired(gameId: string, taskId: string, mode: MigotoMode): Promise<MigotoSnapshot | IpcFailure>
+  mods(game: string, task: string, operation: { kind: 'cover', id: string }, workspace: ModWorkspace): Promise<{ image: string } | IpcFailure>
+  mods(game: string, task: string, operation: ModOperation | (OvertoneChange & { revision?: string }), workspace: ModWorkspace): Promise<LocalModEntry[] | OvertoneLibrary | IpcFailure | null>
   /** 原生端按当前安装代次与条目标识解析目录，由系统文件管理器打开。 */
-  openModFolder(game: string, task: string, modId?: string): Promise<{ path: string } | IpcFailure>
-  inspectModAssets(game: string, task: string): Promise<ModAssetInspection | IpcFailure>
-  openModAssets(game: string, task: string): Promise<{ path: string } | IpcFailure>
+  openModFolder(game: string, task: string, modId: string | undefined, workspace: ModWorkspace): Promise<{ path: string } | IpcFailure>
+  inspectModAssets(game: string, task: string, workspace: ModWorkspace): Promise<ModAssetInspection | IpcFailure>
+  openModAssets(game: string, task: string, workspace: ModWorkspace | MigotoMode): Promise<{ path: string } | IpcFailure>
 }

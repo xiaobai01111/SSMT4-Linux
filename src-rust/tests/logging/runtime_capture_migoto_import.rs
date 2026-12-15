@@ -29,7 +29,7 @@ fn offline_import() -> Result<Fixture, Box<dyn std::error::Error>> {
 }
 
 fn open_mod_folder(home: &Path) -> io::Result<Output> {
-    complete(app(home).args(["ui-migoto", "mod-folder"]), &[json!({"game":"first","task":"43"})])
+    complete(app(home).args(["ui-migoto", "mod-folder"]), &[json!({"game":"first","task":"43","workspace":"dx11"})])
 }
 
 fn reply(output: Output) -> io::Result<Value> {
@@ -57,9 +57,9 @@ fn offline_game_import_keeps_owned_mods_separate_from_the_body() -> TestResult {
     "#,
     )?;
     let actual = reply(open_mod_folder(home.path())?)?;
-    assert_eq!(actual["path"], json!(task.join("Mod")));
+    assert_eq!(actual["path"], json!(task.join("Mod/DX11/Mods")));
     let deployed = stage(&data, "43")?;
-    let retained = task.join("ShaderFixes/keep.ini");
+    let retained = task.join("Mod/DX11/ShaderFixes/keep.ini");
     // 外部盘离线不妨碍本地工作区，但任务号仍不能授权清空没有签发凭据的部署。
     assert_kept(&switch(home.path(), None, false)?);
     assert!(deployed.exists());

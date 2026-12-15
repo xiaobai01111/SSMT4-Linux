@@ -13,9 +13,10 @@ use std::{
     io,
     time::{Duration, SystemTime},
 };
+pub(super) use totals::SOURCES;
 use totals::Totals;
 
-const PAGE_SIZE: usize = 50;
+pub(super) const PAGE_SIZE: usize = 50;
 
 struct DisplayRow {
     // first 是原始条目序号，不是当前行号；只有原始序号能进入清理预览。
@@ -164,7 +165,7 @@ fn source_range<T>(rows: &[T], source: Option<Source>, category: impl Fn(&T) -> 
     }
 }
 
-fn item_index(id: &str) -> io::Result<usize> {
+pub(super) fn item_index(id: &str) -> io::Result<usize> {
     let index = id.parse::<usize>().map_err(|_| io::Error::other("快照条目编号需要十进制数字"))?;
     if id.starts_with('+') || (id.len() > 1 && id.starts_with('0')) {
         return Err(io::Error::other("快照条目编号形式无效"));

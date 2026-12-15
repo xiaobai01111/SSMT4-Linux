@@ -3,10 +3,9 @@ import type { IpcFailure, ProtonReply } from '@/desktop/bridge'
 import type { MetadataBridge, MetadataStatus } from '@/desktop/metadata'
 import { diagnosticReference, handledFailure } from '@/diagnostics/operations'
 import { browserStorageClosing } from '@/features/storage/browser'
-import { isResourceBusy } from '@/shared/metadata-status'
 
 type Reply = ProtonReply<MetadataStatus>
-type Page = { pending: () => boolean, blocked: () => boolean, onResult: (reply: Reply | 'cancelled', automatic: boolean) => void }
+type Page = { pending: () => boolean | undefined, blocked: () => boolean, onResult: (reply: Reply | 'cancelled', automatic: boolean) => void }
 type Startup = { pending: Ref<boolean>, starting: Ref<boolean>, onResult: (reply: Reply, pageOpen: boolean) => void }
 type RetainedReport = { report?: MetadataStatus }
 type ManualCheck = RetainedReport & { id: string }
@@ -23,11 +22,6 @@ interface RecoveryCheck {
   observe: (observer: Page) => void
 }
 const recoveryCheck: InjectionKey<RecoveryCheck> = Symbol('recoveryCheck')
-
-// 真正的恢复问题或待执行的计划交给现有界面，不继续后台复查。
-export function shouldRetryResourceCheck(report: MetadataStatus) {
-  return report.mode === 'normal' && !report.pending && report.items.some(isResourceBusy)
-}
 
 function disconnected(cause: unknown, notice: string): IpcFailure {
   // IPC 断开时主进程可能来不及发出诊断；留下编号交给页面或启动通知。
@@ -97,9 +91,13 @@ function createRecoveryCheck(bridge?: MetadataBridge, startup?: Startup): Recove
     }
   }
 
+  // 页面的新报告可结束启动时的等待。离开页面不应恢复过期的复查标记。
+  watch(() => page.value?.pending(), pending => {
+    if (startup && pending === false) startup.pending.value = false
+  })
   // 手工校验与启动重查共用一笔请求；有待提交的选择、确认框或其他操作时不更换报告。
   const canFollow = () => !checkFailed.value && !checking.value && !page.value?.blocked()
-    && (startup?.pending.value || page.value?.pending())
+    && (page.value?.pending() ?? startup?.pending.value)
   watch(canFollow, (needed, _previous, onCleanup) => {
     if (!bridge || !needed) return
     const timer = window.setTimeout(() => {

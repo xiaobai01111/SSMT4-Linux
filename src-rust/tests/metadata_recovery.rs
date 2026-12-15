@@ -4,8 +4,13 @@
 mod browser_startup;
 #[path = "metadata/business_db.rs"]
 mod business_db;
+#[path = "metadata/cached_report.rs"]
+mod cached_report;
 #[path = "metadata/config_consent.rs"]
 mod config_consent;
+mod config_document;
+#[path = "metadata/config_fixture.rs"]
+mod config_fixture;
 #[path = "metadata/diagnostic_report.rs"]
 mod diagnostic_report;
 #[path = "metadata/history.rs"]
@@ -35,6 +40,7 @@ mod truncated_config;
 #[path = "metadata/volume.rs"]
 mod volume;
 use anyhow::Context;
+use config_fixture::{edit, home_games, replace_first_game};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -118,6 +124,9 @@ impl Home {
     fn root(&self) -> PathBuf {
         self.0.path().join(".SSMT4-Linux")
     }
+    fn profile(&self) -> PathBuf {
+        self.0.path().join(".local/share/ssmt4-linux/electron")
+    }
     // 默认配置路径只供未迁卷的场景使用；迁卷场景从布局回执读取活动路径。
     fn conf(&self) -> PathBuf {
         self.root().join("config/global.conf")
@@ -132,6 +141,7 @@ impl Home {
         command
             .env_remove("SSMT4_WORKTREE_RESOURCES")
             .env("HOME", self.0.path())
+            .env_remove("XDG_DATA_HOME")
             .env("XDG_CONFIG_HOME", self.0.path().join("xdg"))
             .current_dir(self.0.path());
         command
@@ -245,16 +255,6 @@ fn move_fixture(source: impl AsRef<Path>, target: impl AsRef<Path>) -> Result {
     Ok(moved.with_context(|| format!("移动夹具 {} 到 {}", source.display(), target.display()))?)
 }
 
-fn home_games(report: &Value) -> &Value {
-    // 同一配置可能展示可信头与旧备份；检查对象固定为可信头。
-    report["items"]
-        .as_array()
-        .expect("校验报告应包含条目数组")
-        .iter()
-        .find(|value| value["kind"] == "config-home-games" && value["source"] == "trusted")
-        .expect("首页游戏的可信关联")
-}
-
 // 注册真实 inode 和内容摘要，模拟升级前已经发布的旧对象。
 fn legacy_object(h: &Home, index: &Connection, value: &Value) -> Result<String> {
     let bytes = serde_json::to_vec(value)?;
@@ -277,14 +277,16 @@ fn writers_advance_one_key_but_external_edits_need_a_direction() -> Result {
     h.json(&["ui-preferences", "home-games", "select", "first"])?;
     h.json(&["ui-preferences", "language", "en"])?;
     let stored = fs::read_to_string(h.conf())?;
-    assert!(stored.contains("home_game_ids=first") && stored.contains("language=en"));
+    let fields = config_document::parse(&stored)?;
+    assert_eq!(fields["home_game_ids"].as_str(), Some("first"));
+    assert_eq!(fields["language"].as_str(), Some("en"));
     // 保存返回后立即检查可信头，不通过额外启动或退出补录。
     let first = h.check()?;
     let head = home_games(&first)["generation"].clone();
     assert_eq!(home_games(&first)["state"], "consistent");
     // 重复检查不属于业务保存，不能生成新代次。
     assert_eq!(home_games(&h.check()?)["generation"], head);
-    let changed = stored.replace("=first", "=second").replace("language=en", "language=zh-CN");
+    let changed = edit(&replace_first_game(&stored, "second"), "language", ("en", "zh-CN"));
     write_fixture(h.conf(), &changed)?;
     let r = h.check()?;
     let row = home_games(&r);
@@ -310,10 +312,10 @@ fn stale_plans_refuse_third_values_and_damaged_objects_do_not_reinitialize() -> 
     h.ok(&[], None)?;
     h.json(&["ui-preferences", "home-games", "select", "first"])?;
     let v = fs::read_to_string(h.conf())?;
-    write_fixture(h.conf(), v.replace("=first", "=second"))?;
+    write_fixture(h.conf(), replace_first_game(&v, "second"))?;
     let r = h.check()?;
     h.choose_item(&r, home_games(&r), "restore")?;
-    let third = v.replace("=first", "=third");
+    let third = replace_first_game(&v, "third");
     // 报告之后又写入第三值，即使仍是合法配置也不能发布旧计划。
     write_fixture(h.conf(), &third)?;
     h.reject(&["ui-metadata", "apply"])?;
@@ -384,7 +386,7 @@ fn baseline_excludes_credentials_external_links_and_game_body() -> Result {
     h.bind_roots()?;
     let c = h.root().join("config");
     // 密钥文件虽与受管配置同目录，也不应随着配置进入对象库。
-    for name in ["github.token", "nexus.token"] {
+    for name in ["github.token", "nexus.token", "retired-source.token"] {
         write_fixture(c.join(name), "secret-fixture-not-an-auth-token")?;
     }
     let game = h.root().join("Game/8000000000000001");
@@ -400,7 +402,7 @@ fn baseline_excludes_credentials_external_links_and_game_body() -> Result {
     let report = h.check()?;
     assert_eq!(report["mode"], "normal", "已有密钥不应导致启动告警");
     let rows = report["items"].as_array().context("缺少异常处理报告项目")?;
-    for key in ["GitHub token", "Nexus API key"] {
+    for key in ["GitHub token", "nexus.token", "retired-source.token"] {
         let row = rows.iter().find(|row| row["kind"] == "credential" && row["key"] == key).context("缺少凭据排除提示")?;
         assert_eq!(row["state"], "excluded");
         assert_eq!(row["actions"], json!([]));

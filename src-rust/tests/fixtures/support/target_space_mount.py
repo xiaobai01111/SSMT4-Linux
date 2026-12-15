@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from readonly_mount import (
     Fixture, META, SETTLED, apply_after_database_commit, disable_migoto, image,
-    migoto_value, mount_id, private_mount_namespace, ro_query, tmpfs,
+    migoto_value, mount_id, private_mount_namespace, restored_game, ro_query, tmpfs,
 )
 
 
@@ -47,13 +47,15 @@ def fill(scratch, mode):
 def prepare_configs(f, ids):
     # 先登记可信版，再以同一 inode 写入外部版本作为待保全原件。
     paths = {key: f.games / f'{key}.conf' for key in ids}
-    trusted = {key: f'version=2\ngame_id={key}\nquality=trusted\n'.encode() for key in ids}
+    legacy = {key: f'version=2\ngame_id={key}\nquality=trusted\n'.encode() for key in ids}
     for key, path in paths.items():
-        path.write_bytes(trusted[key])
+        path.write_bytes(legacy[key])
     f.call()
     f.call('ui-migoto', 'save', data='{"enabled":true}')
     for key, path in paths.items():
-        path.write_bytes(trusted[key].replace(b'trusted', b'outside'))
+        assert path.read_bytes() == legacy[key]
+        path.write_bytes(legacy[key].replace(b'trusted', b'outside'))
+    trusted = {key: restored_game(key) for key in ids}
     return paths, trusted, {key: image(path) for key, path in paths.items()}
 
 

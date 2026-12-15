@@ -68,11 +68,21 @@ fn migoto_only_exposes_explicit_adapter_and_vulkan_metadata() -> anyhow::Result<
         sources.replace("ZZMIDX12-Package-{tag}.zip", "other-{tag}.zip"),
         sources.replace("name = \"ZZMIDX12\"", "name = \"ZZMIDX12\"\n    game_id = \"wrong-game\""),
         sources.replace("version = \"V0.1.0\"", "version = \"V0.1.0\"\n    ini = \"/unmanaged/d3dx.ini\""),
-        sources.replace("id = \"zzmi\"", "id = \"wwmi\""),
+        format!("{sources}{PROJECT_BUNNY}"),
         sources.replace("importer = \"efmi-vulkan\"", "importer = \"runnable-vulkan\""),
     ] {
         assert!(parse_importers(invalid.as_bytes()).is_err(), "{invalid}");
     }
+    // 改名不改变授权；即使换为原来专属的 ID 也只看声明和兼容组合。
+    let renamed = sources.replace("id = \"zzmi\"", "id = \"wwmi\"").replace("id = \"efmi\"", "id = \"cloud-mi\"");
+    let mapped = serde_json::to_value(parse_importers(renamed.as_bytes())?)?;
+    assert_eq!(mapped[1]["dx12"], dx12);
+    assert_eq!(mapped[2]["vulkan"]["importer"], "efmi-vulkan");
+    let denied_dx12 = mapped[2].get("dx12");
+    assert!(denied_dx12.is_none());
+    let alias = ADAPTER_PACKAGE.replace("id = \"zzmidx12\"", "id = \"other\"");
+    let error = parse_importers(alias.as_bytes()).expect_err("受保护来源不得改挂到普通 ID");
+    assert!(error.to_string().contains("受保护的发行方"));
     Ok(())
 }
 

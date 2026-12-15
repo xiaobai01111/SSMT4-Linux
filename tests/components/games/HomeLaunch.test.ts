@@ -1,7 +1,7 @@
 import { expect, test, vi } from 'vitest'
 import HomeView from '../../../src/views/HomeView.vue'
 import type { GameSession, IpcFailure } from '../../../src/desktop/bridge'
-import type { GameCaptureWarning } from '../../../src/shared/diagnostics/game-capture-warning'
+import type { GameCaptureWarning } from '../../../src/shared/diagnostics/gameCaptureWarning'
 import { mountSurface } from '../support/mount'
 import { button, importedDirectory, installed, installStatus, notice, resource, t } from './fixtures'
 

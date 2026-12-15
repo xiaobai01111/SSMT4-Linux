@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import 'daisyui/components/button.css'
-import { errorText, replyValue, type GameDirectoryUpdatePage, type GameInstallStatus } from '@/desktop/bridge'
+import { replyValue, type GameDirectoryUpdatePage, type GameInstallStatus } from '@/desktop/bridge'
 import { formatBytes } from '@/features/downloads/jobs'
-import { gameErrorKey } from '@/features/games/error'
+import { gameResultError } from '@/features/games/maintenance'
 
 const props = defineProps<{
   status: GameInstallStatus, disabled: boolean, refresh: (gameId: string) => Promise<void>,
@@ -42,7 +42,7 @@ watch([previewToken, offset, retry], async ([token, start], _, onCleanup) => {
     if (result.total !== plan.value?.missingFiles) throw new Error(prefix + 'filesUnavailable')
     page.value = result
   } catch (cause) {
-    if (current) filesError.value = errorText(cause, prefix + 'filesUnavailable')
+    if (current) filesError.value = gameResultError(cause, t) || prefix + 'filesUnavailable'
   }
 }, { immediate: true })
 
@@ -57,7 +57,7 @@ async function send(action: 'preview' | 'apply' | 'cancel') {
       : action === 'apply' ? bridge.repairApply(gameId, jobId, token!) : bridge.repairCancel(gameId, jobId, token!), prefix + 'commandUnavailable')
     if (result.ok !== true) throw new Error(prefix + 'commandUnavailable')
   } catch (cause) {
-    commandError.value = gameErrorKey(cause) ?? errorText(cause, prefix + 'commandUnavailable')
+    commandError.value = gameResultError(cause, t) || prefix + 'commandUnavailable'
   } finally {
     // 受理不代表执行成功：始终读取登记和当前计划，包括显式取消的最终状态。
     await props.refresh(gameId)

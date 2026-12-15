@@ -113,11 +113,33 @@ fn malformed_document(scope: Scope<'_>, bytes: &[u8]) -> bool {
     if bytes.is_empty() {
         return scope == Scope::Global;
     }
+    if let Some(body) = bytes.strip_prefix(crate::server::config::validation::header(scope).as_bytes()) {
+        return damaged_toml(bytes, body);
+    }
     if !matching_headers(scope, bytes) {
         return false;
     }
     // 正文完整但未通过业务校验或迁移时，不能授权用公开字段替换原件。
     std::str::from_utf8(bytes).map_or(true, |text| crate::server::config::validation::read_document(scope, text).is_err())
+}
+
+// 只有当前写入器生成的单行简单键能证明损坏文件的归属。可正常解析的其他 TOML
+// 结构可能来自新版程序，不能把字段类型不支持当成允许恢复的截断现场。
+fn damaged_toml(bytes: &[u8], body: &[u8]) -> bool {
+    if toml::from_slice::<toml::Table>(bytes).is_ok() {
+        return false;
+    }
+    body.split(|&b| b == b'\n').all(unambiguous_field)
+}
+
+fn unambiguous_field(line: &[u8]) -> bool {
+    let line = line.trim_ascii();
+    if line.is_empty() {
+        return true;
+    }
+    // 归属头不能重复、缺值、部分截断，遇到带引号的键或子表也不猜测。
+    let key = line.split(|&b| b == b'=').next().unwrap_or_default().trim_ascii();
+    !b"version".starts_with(key) && !b"game_id".starts_with(key) && key.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
 }
 
 fn matching_headers(scope: Scope<'_>, bytes: &[u8]) -> bool {
@@ -154,6 +176,19 @@ mod tests {
     use std::fs;
 
     const GLOBAL: &str = "global.conf";
+
+    #[test]
+    fn damaged_toml_requires_an_unambiguous_scope() {
+        let broken = b"version = 3\ngame_id = \"demo\"\nquality = \"trunca";
+        assert!(malformed_document(Scope::Game("demo"), broken));
+        assert!(!malformed_document(Scope::Game("other"), broken));
+        assert!(!malformed_document(Scope::Global, broken));
+        assert!(malformed_document(Scope::Global, b"version = 3\nlanguage = \"fr\","));
+        // 完整但不受支持的结构、第二个头和有歧义的半个头不能授权覆盖。
+        for tail in ["theme = 12", "game_i", "game_id = ", "version = 3", "[nested]\nitem = "] {
+            assert!(!malformed_document(Scope::Global, format!("version = 3\n{tail}").as_bytes()));
+        }
+    }
 
     #[test]
     fn empty_home_projection_ignores_preferences_but_binds_its_parent() -> io::Result<()> {

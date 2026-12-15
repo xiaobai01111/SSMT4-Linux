@@ -31,6 +31,13 @@ function clampDelay(value: number) {
 
 const enabledCount = computed(() => advancedKeys.filter(key => props.draft[key]).length)
 const delayDisplay = computed(() => clampDelay(Number(props.draft.delay)))
+// 折叠栏与管理页共用规范化后的草稿摘要，输入越界时也与保存值一致。
+const launchSummary = computed(() => t('migoto.panel.launchSummary', {
+  method: t(`migoto.bridge.method.${props.draft.method}`),
+  delay: t('migoto.bridge.delayValue', { n: delayDisplay.value }),
+}))
+defineExpose({ launchSummary })
+
 const timeoutDisplay = computed(() => clampTimeout(Number(props.draft.timeout)))
 
 function setDelay() {
@@ -43,7 +50,7 @@ function setTimeoutSeconds(value: number) {
 </script>
 
 <template>
-  <details class="collapse collapse-arrow disclosure advanced-section">
+  <details open class="collapse collapse-arrow disclosure advanced-section">
     <summary class="collapse-title advanced-summary">
       <span class="advanced-summary__title">
         <AppIcon name="settings" class="section-icon" />
@@ -51,7 +58,7 @@ function setTimeoutSeconds(value: number) {
       </span>
       <span class="advanced-summary__meta">
         <span class="badge badge-sm badge-ghost tabular-nums">
-          {{ t(`migoto.bridge.method.${draft.method}`) }} · {{ t('migoto.bridge.delayValue', { n: delayDisplay }) }}
+          {{ launchSummary }}
         </span>
         <span class="badge badge-sm tabular-nums" :class="enabledCount ? 'badge-soft badge-info' : 'badge-ghost'">
           {{ t('migoto.advanced.enabledCount', { count: enabledCount, total: advancedTotal }) }}

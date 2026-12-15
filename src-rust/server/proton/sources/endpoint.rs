@@ -53,10 +53,12 @@ pub(super) struct Listing {
 }
 
 impl Project {
+    pub fn validate_repo(repo: &str) -> io::Result<()> {
+        REPOSITORY.is_match(repo).then_some(()).ok_or_else(|| io::Error::other("仓库名无效"))
+    }
+
     pub fn new(provider: Provider, mut url: Url, repo: &str) -> io::Result<Self> {
-        if !REPOSITORY.is_match(repo) {
-            return Err(io::Error::other("仓库名无效"));
-        }
+        Self::validate_repo(repo)?;
         // GitLab 使用单个编码过的项目分量，GitHub/Forgejo 使用分开的 owner/repo。
         let mut path = url.path_segments_mut().map_err(|()| invalid_base())?;
         // 根地址可以带末尾斜杠，不在仓库前生成额外的空分量。
@@ -89,12 +91,20 @@ fn forgejo_base<'a>(base: &'a str, host: Option<&str>) -> io::Result<Cow<'a, str
     // 先验证主机名，再替换占位符，配置中的 host 不能改变 URL 结构。
     let host = host.filter(|host| HOST.is_match(host)).ok_or_else(|| io::Error::other("Forgejo 主机名无效"))?;
     // 明确的绝对地址也可用于自建镜像或反向代理。
-    if base.contains("{host}") { Ok(Cow::Owned(base.replace("{host}", host))) } else { Ok(Cow::Borrowed(base)) }
+    if !base.contains("{host}") {
+        return Ok(Cow::Borrowed(base));
+    }
+    // 主机占位符只能完整占据主机部分，路径中的重复占位符留给 parse_base 拒绝。
+    if base.split('/').nth(2) != Some("{host}") {
+        return Err(invalid_base());
+    }
+    Ok(Cow::Owned(base.replacen("{host}", host, 1)))
 }
 
 fn parse_base(base: &str) -> io::Result<Url> {
     // 根地址不能包含未展开的占位符、歧义分隔符或与分页冲突的查询参数。
-    if base.contains(['{', '}', '\\']) {
+    if base.contains(['{', '}', '\\', '%']) || base.split('/').any(|part| matches!(part, "." | "..")) || base.contains(char::is_whitespace)
+    {
         return Err(invalid_base());
     }
     let url = https_url(base)?;

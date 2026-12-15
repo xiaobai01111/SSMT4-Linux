@@ -22,8 +22,9 @@ test('历史深链接展开并聚焦原始任务号，分页不会丢掉失败�
   expect(section.open).toBe(true)
   expect(section.querySelector('summary')?.textContent).toBe('历史记录 (1+)')
   // 来源导航分别返回资源包设置和远程 Mod 目录，不会提交下载。
-  for (const kind of ['proton', 'dxvk', 'vkd3d', '3dmigoto'])
-    expect(root.querySelector(`nav.sources a[href="/settings?section=${kind}"]`)).not.toBeNull()
+  for (const library of ['proton', 'dxvk', 'vkd3d'])
+    expect(root.querySelector(`nav.sources a[href="/settings?component=${library}"]`)).not.toBeNull()
+  expect(root.querySelector('nav.sources a[href="/settings?section=mod-management"]')).not.toBeNull()
   expect(root.querySelector('nav.sources a[href="/mods?tab=remote"]')).not.toBeNull()
   expect(root.textContent).toContain('目前没有运行中的任务。')
   expect(root.textContent).toContain('没有等待或暂停的任务。')

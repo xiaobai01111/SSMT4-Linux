@@ -9,7 +9,7 @@ use super::{
     rebuild::probe,
     unavailable,
 };
-use crate::server::metadata::{fixed::Store, roots, scan::state, sql};
+use crate::server::metadata::{fixed::Store, scan::state, sql};
 use serde_json::Value;
 use std::{cell::RefCell, collections::BTreeMap, fs::File, io};
 
@@ -50,8 +50,7 @@ pub(in crate::server::metadata) fn archive_check<T>(
     store: &mut Store,
     read: impl FnOnce(&mut Store, &Profile) -> io::Result<T>,
 ) -> io::Result<T> {
-    let (data, _) = roots()?;
-    let profile = Profile::locate(&data)?;
+    let profile = Profile::current(store)?;
     profile.require_binding(store)?;
     let archive = profile.open_handoff()?;
     // 与桌面宿主使用同一目录锁，不关闭窗口或放弃活动业务的布局租约。
@@ -175,8 +174,7 @@ pub(in crate::server::metadata) fn remember_offline(store: &mut Store, id: &str,
         // 重置判断仍未解决，不能用探查产生的空读数替换上一轮观测。
         return Ok(());
     }
-    let (data, _) = roots()?;
-    let profile = Profile::locate(&data)?;
+    let profile = Profile::current(store)?;
     profile.verify_handoff()?;
     let resolved = state::<String>(&store.db, RECOVERY_ORIGIN)?;
     let host = Remembered { profile: &profile, id, resolved: resolved.as_deref() };

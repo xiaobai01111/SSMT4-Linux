@@ -1,17 +1,21 @@
-import runtime from '../../../electron/shared/game-runtime-defaults.json' with { type: 'json' }
-import { browserStorageTools } from '../../shared/browser-storage/records.mjs'
-import { webAddress } from '../../shared/web-address.ts'
+import { gameRuntimeDefaults as bundled } from '../../shared/runtimeDeclarations.ts'
+import type { ModPreferences } from '../mods/model.ts'
+import { runtimeResource } from '../../shared/runtimeResource.ts'
+import { browserStorageTools } from '../../shared/browserStorage/records.ts'
+import { webAddress } from '../../shared/webAddress.ts'
+
+const runtime = runtimeResource('gameRuntimeDefaults', bundled)
 
 export const browserRecords = browserStorageTools(webAddress, runtime)
 
 type Phase = 'start' | 'check' | 'close'
 type BrowserReply = { mode?: 'normal' | 'recovery', needsAttention?: true, resourcePending?: true,
-  change?: string | null, ok?: true, operationId?: string }
+  change?: string | null, ok?: true, operationId?: string, value?: unknown, rejected?: string, unprotected?: boolean }
 // 只传角色及投影内容；存储键和原始秘密留在 Chromium 档案内。
 type StorageChange = { role: string, before: unknown, after: unknown }
 type WriteReceipt<T> = { role: string, change: string | null, read: () => unknown, value: T }
 interface BrowserStorageBridge {
-  readonly request: (action: Phase | 'prepare' | 'finish', payload: unknown) => Promise<BrowserReply | null>
+  readonly request: (action: Phase | 'prepare' | 'finish' | 'data', payload: unknown) => Promise<BrowserReply | null>
   onClose(handler: (phase: 'check' | 'close') => void): void
 }
 declare global { interface Window { ssmt4BrowserStorage?: BrowserStorageBridge } }
@@ -26,10 +30,12 @@ export class BrowserSaveUnprotected<T = unknown> extends Error {
   }
 }
 
-export function browserStorageBridge(writing = false) {
+export function browserStorageBridge(access: 'observe' | 'data' | 'draft' = 'observe') {
   if (typeof window === 'undefined') return
   // 临时救援窗口没有观测桥，不能因此进入普通网页的持久化后备路径。
-  if (writing && window.ssmt4Desktop?.recovery) throw new Error('BROWSER_STORAGE_WRITE_UNAVAILABLE')
+  if (access !== 'observe' && window.ssmt4Desktop?.recovery) throw new Error('BROWSER_STORAGE_WRITE_UNAVAILABLE')
+  // 观测桥离线时仍允许原档案的界面草稿，正式业务数据不得切回网页预览。
+  if (access === 'data' && window.ssmt4Desktop?.recovery === false && !window.ssmt4BrowserStorage) throw new Error('BROWSER_STORAGE_WRITE_UNAVAILABLE')
   return window.ssmt4BrowserStorage
 }
 
@@ -87,8 +93,12 @@ export async function checkBrowserStorage(phase: Phase) {
 
 // 启动核对未成功、进入恢复模式或已经关闭时都不能准备新保存。
 export function withBrowserStorage<T>(bridge: BrowserStorageBridge, write: () => Promise<T>): Promise<T> {
-  if (closing === bridge || started !== bridge) return Promise.reject(new Error('BROWSER_STORAGE_WRITE_UNAVAILABLE'))
-  return queue(write)
+  if (closing === bridge || registered !== bridge) return Promise.reject(new Error('BROWSER_STORAGE_WRITE_UNAVAILABLE'))
+  // 页面可在启动握手期间接收输入。沿用观测队列，轮到保存时再核对当前档案的授权。
+  return queue(async () => {
+    if (started !== bridge || closing === bridge) throw new Error('BROWSER_STORAGE_WRITE_UNAVAILABLE')
+    return write()
+  })
 }
 
 export async function prepareBrowserStorage(bridge: BrowserStorageBridge, change: StorageChange) {
@@ -127,16 +137,46 @@ function writeLocal<T>(bridge: BrowserStorageBridge, { role, key, text, value }:
 
 // 网页预览没有桌面握手，沿用原有草稿键和同步 localStorage 写法。
 export function writeDraftStorage(key: string, text: string) {
-  const bridge = browserStorageBridge(true)
+  const bridge = browserStorageBridge('draft')
   if (!bridge) return localStorage.setItem(key, text)
   const role = browserRecords.localRole(key)
   if (!role?.startsWith('draft:')) throw new Error('BROWSER_STORAGE_INVALID')
   return writeLocal(bridge, { role, key, text, value: undefined })
 }
 
-export function writeModPreferenceStorage<T>(key: string, text: string, value: T) {
-  const bridge = browserStorageBridge(true)
-  if (bridge) return writeLocal(bridge, { role: 'mod-preferences', key, text, value })
-  window.localStorage.setItem(key, text)
-  return value
+type PreferenceEdit = { expected: ModPreferences, patch: Partial<ModPreferences> } | { expected: ModPreferences, reset: true }
+
+interface DataRequest<T> {
+  role: 'bookmarks' | 'mod-preferences'
+  edit: unknown
+  decode: (value: unknown) => T
+  rejection?: (reason: string) => Error
+}
+
+// 读写共用桌面握手和关窗队列。失败或无回执不能回退到旧浏览器档案。
+export function desktopData<T>(bridge: BrowserStorageBridge, request: DataRequest<T>) {
+  const payload = { role: request.role, edit: request.edit ?? null }
+  return withBrowserStorage(bridge, async () => {
+    const reply = await bridge.request('data', payload)
+    if (reply?.rejected && request.rejection) throw request.rejection(reply.rejected)
+    if (!reply || reply.rejected || reply.value == null) throw new Error('BROWSER_STORAGE_WRITE_UNAVAILABLE')
+    const value = request.decode(reply.value)
+    if (reply.unprotected) throw new BrowserSaveUnprotected(value, undefined)
+    return value
+  })
+}
+
+export async function desktopModPreferences(edit?: PreferenceEdit): Promise<ModPreferences | undefined> {
+  const bridge = browserStorageBridge('data')
+  if (!bridge) return
+  const role = 'mod-preferences'
+  return desktopData(bridge, {
+    role, edit,
+    decode: value => {
+      // 复用旧档案严格解码。失败时不对缺失或无效的开关应用显示默认值。
+      const raw = JSON.stringify(value)
+      if (!browserRecords.projectLocal(role, raw)) throw new Error('BROWSER_STORAGE_INVALID')
+      return value as ModPreferences
+    }
+  })
 }

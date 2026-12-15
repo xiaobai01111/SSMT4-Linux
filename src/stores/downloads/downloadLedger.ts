@@ -16,9 +16,7 @@ export function useDownloadLedger(t: (key: string, params?: Record<string, strin
   const active = computed(() => [...running.values()].sort((a, b) => compareIds(a.jobId, b.jobId)))
   const history = computed(() => [...finished.values()].sort((a, b) => compareIds(b.jobId, a.jobId)))
   const historyCursor = ref<string | null>(null)
-  const completed = shallowReactive<Record<DownloadJob['kind'], number>>({
-    proton: 0, dxvk: 0, vkd3d: 0, game: 0, migoto: 0, remoteMod: 0, launcherInstaller: 0,
-  })
+  const completed = shallowReactive<Record<string, number>>({ game: 0, migoto: 0, remoteMod: 0, launcherInstaller: 0 })
   const migotoPublications = shallowReactive<Record<string, number>>({})
   const completedRemoteMods = shallowReactive<Record<string, number>>({})
   // 卡片关闭或到期后保留展示记录，后续轮询不重开。
@@ -71,16 +69,16 @@ export function useDownloadLedger(t: (key: string, params?: Record<string, strin
   }
 
   function recordCompletion(job: DownloadJob) {
-    completed[job.kind]++
-    if (job.kind !== 'remoteMod') return
-    // 按游戏与安装代次刷新；另一份安装的迟到回执不得覆盖当前列表。
-    const [game, task] = job.releaseId.split(':', 2)
-    const target = `${game}:${task}`
+    completed[job.kind] = (completed[job.kind] ?? 0) + 1
+    // 缺少工作区的旧回执仍展示历史和通知，不猜测刷新目标。
+    if (job.kind !== 'remoteMod' || !('remoteMod' in job) || !job.remoteMod) return
+    const { game, task, workspace } = job.remoteMod
+    const target = `${game}:${task}:${workspace}`
     completedRemoteMods[target] = (completedRemoteMods[target] ?? 0) + 1
   }
 
   function trackMigotoPublication(job: DownloadJob, origin: Origin, known: boolean) {
-    if (job.kind !== 'migoto' || job.phase !== 'complete' || origin === 'older') return
+    if (job.kind !== 'migoto' || !('releaseId' in job) || job.phase !== 'complete' || origin === 'older') return
     // 重复入队也可能确认本地收据，通知依赖复检但不重复结算。
     if (known && origin !== 'submitted') return
     migotoPublications[job.releaseId] = (migotoPublications[job.releaseId] ?? 0) + 1
@@ -113,7 +111,7 @@ export function useDownloadLedger(t: (key: string, params?: Record<string, strin
     showProgress(job, origin === 'submitted')
     // 首次看到任务只记录基线，不重放恢复时已在等待的操作。
     if (!previous) return
-    if (job.kind === 'game' && job.phase === 'awaiting_installer' && previous.phase !== job.phase) {
+    if (job.actions?.includes('reviewInstaller') && !previous.actions?.includes('reviewInstaller')) {
       showNotification('info', jobTitle(job), t('download.installer.reviewNotice'))
     } else if (job.phase === 'paused' && job.error && (previous.phase !== 'paused' || !previous.error)) {
       // 宿主只在网络自动暂停时为 paused 附带错误原因，手动暂停的原因为空。

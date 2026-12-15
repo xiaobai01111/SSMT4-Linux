@@ -3,7 +3,7 @@
 //! 提交只登记定位关系；不生成受管安装、下载历史或外部路径写授权。
 
 use super::{
-    Binding, Spec, invalid, recovery,
+    Binding, RuntimeMode, Spec, entry, invalid, recovery,
     source::{self, Source},
     windows, workspace,
 };
@@ -11,6 +11,7 @@ use crate::server::{
     database::first_column,
     filesystem::{UserDirs, fixed_logs_path},
     game_install::{layout, manifest, registry},
+    game_launch::profile,
     metadata,
 };
 use rusqlite::{Connection, Row, TransactionBehavior, params};
@@ -38,6 +39,10 @@ fn receipt(db: &Connection, game: &str, expected: (i64, &str, &str)) -> io::Resu
 // 只按数据库登记读取，不触发目录恢复或新建工作区。
 pub(crate) fn lookup(db: &Connection, id: &str) -> io::Result<Option<Binding>> {
     let Some(mut binding) = stored(db, id)? else { return Ok(None) };
+    // 同样检查历史登记，不能让数据库中的绝对路径或折叠点段进入启动参数。
+    if !binding.associated() || !binding.entry.is_empty() {
+        manifest::validate_import_path(&binding.entry)?;
+    }
     // 物理收据可暂时失效；关联模式仍由原工作区令牌决定。
     binding.receipt = binding.linked_receipt(db, id)?;
     if let Some(path) = &binding.drive_relative {
@@ -73,13 +78,19 @@ pub(super) fn binding_from_row(row: &Row<'_>) -> io::Result<Binding> {
 pub(crate) fn bind(db: &mut Connection, cache: &Path, spec: Spec<'_>) -> io::Result<()> {
     validate(&spec)?;
     let source = Source::select(spec.root)?;
-    let selected = Selected { spec, source, cache, data: UserDirs::current()?.data_dir() };
+    // 关联正文和冻结的发行商启动器都不能替换实际启动命令。
+    let sync_entry = spec.explicit_entry && spec.associated.is_none() && spec.launcher.is_none();
+    if sync_entry {
+        // 与普通保存保持同一锁序。若仍有旧版配置，先迁移，再在事务内取最新值。
+        profile::load(db, spec.game)?;
+    }
+    let selected = Selected { spec, source, cache, data: UserDirs::current()?.data_dir(), sync_entry };
     // 同一把写锁覆盖可信前态、编号分配和登记，不能与另一次更正交错。
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate).map_err(io::Error::other)?;
     let change = selected.stage(&tx)?;
     let committed = tx.commit();
     committed.map_err(io::Error::other)?;
-    confirm(db, selected.spec.game, change)
+    change.confirm(db, selected.spec.game)
 }
 
 /// 传入旧任务号不会解除以后同一游戏的另一代绑定。
@@ -103,7 +114,7 @@ pub(crate) fn forget(db: &mut Connection, game: &str, job_id: i64) -> io::Result
     binding.detach()?;
     let committed = tx.commit();
     committed.map_err(io::Error::other)?;
-    confirm(db, game, change)
+    recovery::Pending::binding(change).confirm(db, game)
 }
 
 fn require_one(changed: rusqlite::Result<usize>, message: &str) -> io::Result<()> {
@@ -114,31 +125,16 @@ fn require_one(changed: rusqlite::Result<usize>, message: &str) -> io::Result<()
     Ok(())
 }
 
-// 可信头以提交后的实际行为准，准备阶段的候选不能代替回读。
-fn confirm(db: &Connection, game: &str, change: Option<String>) -> io::Result<()> {
-    if change.is_none() {
-        return Ok(());
-    }
-    let actual = recovery::read_value(db, game).map_err(metadata::unprotected)?;
-    metadata::finish(change, actual.as_ref())
-}
-
-// 用户只能选资源认可的名称；Windows 相对入口与工作区保留目录分开验证。
+// 用户只能选资源认可的名称；相对入口与工作区保留目录分开验证。
 pub(super) fn validate(spec: &Spec<'_>) -> io::Result<()> {
     if !manifest::valid_id(spec.game) || !manifest::valid_choice(spec.channel) {
         return Err(invalid("游戏标识或导入渠道无效"));
     }
     layout::check_folder(spec.folder)?;
-    if spec.associated.is_none() && matches!(spec.folder.to_ascii_lowercase().as_str(), "mod" | "mods" | "shaderfixes" | "cache") {
+    if spec.associated.is_none() && matches!(manifest::component_key(spec.folder).as_str(), "mod" | "cache") {
         return Err(invalid("游戏文件夹不能与工作区的保留目录重名"));
     }
-    if spec.associated.is_none() || !spec.entry.is_empty() {
-        manifest::validate_import_entry(spec.entry)?;
-    }
-    if let Some(launcher) = spec.launcher {
-        launcher.validate()?;
-    }
-    Ok(())
+    spec.validate_entry()
 }
 
 struct Selected<'a> {
@@ -146,31 +142,35 @@ struct Selected<'a> {
     source: Source,
     cache: &'a Path,
     data: PathBuf,
+    sync_entry: bool,
 }
 
 impl Selected<'_> {
-    fn check_entry(&self, directory: &std::fs::File) -> io::Result<()> {
-        source::entry_state(directory, self.spec.entry).require_ready()
+    fn check_entry(&self, directory: &std::fs::File, mode: RuntimeMode) -> io::Result<()> {
+        entry::selected(directory, self.spec.entry, mode).require_ready()
     }
 
-    fn stage(&self, db: &Connection) -> io::Result<Option<String>> {
+    fn stage(&self, db: &Connection) -> io::Result<recovery::Pending> {
         let game = self.spec.game;
         let old = lookup(db, game)?;
         if let Some(binding) = &old {
             self.check_existing(binding)?;
         }
-        self.check_entry(&self.source.directory)?;
+        let mode = self.spec.mode(db)?;
+        self.check_entry(&self.source.directory, mode)?;
         let protect = metadata::initialized()?;
         let before = old.as_ref().filter(|_| protect).map(|b| recovery::value(game, b)).transpose()?;
+        // 即使登记路径未变，重新确认也能修正旧自定义路径。失败时两行一起回滚。
+        let profile = if self.sync_entry { profile::sync_executable(db, game, &self.source.path.join(self.spec.entry))? } else { None };
         let current = self.apply(db, old.as_ref())?;
         let directory = recovery::verify_binding(&self.data, game, &current)?;
-        self.check_entry(&directory)?;
+        self.check_entry(&directory, mode)?;
         // 映射发布失败时，没有可供后续认可的业务提交。
         if !protect {
-            return Ok(None);
+            return Ok(recovery::Pending::default());
         }
         let after = recovery::value(game, &current)?;
-        metadata::prepare_change((recovery::KIND, game), before.as_ref(), Some(&after))
+        recovery::Pending::prepare((db, game), (before.as_ref(), &after), profile.as_ref())
     }
 
     fn apply(&self, db: &Connection, old: Option<&Binding>) -> io::Result<Binding> {
@@ -205,7 +205,7 @@ impl Selected<'_> {
         // 更正只能改入口，不重新授权原根、渠道、任务或冻结的启动器。
         let association = old.associated().then_some(old.job_id);
         let root = old.root_at(&self.data);
-        old.inspect(&self.data, &root).0.allow_missing_entry()?;
+        old.inspect(&self.data, &root, None).0.allow_missing_entry()?;
         let confirmed = (self.source.path.as_path(), self.source.id, self.spec.channel, self.spec.folder, self.spec.associated);
         if (root.as_ref(), old.root_id, old.channel.as_str(), old.folder.as_str(), association) != confirmed {
             return Err(invalid("此游戏已有不同绑定，不能覆盖目录身份、渠道或任务"));

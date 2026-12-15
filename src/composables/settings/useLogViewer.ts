@@ -1,7 +1,7 @@
 import { handledFailure } from '@/diagnostics/operations'
 import type { IpcFailure } from '@/desktop/bridge'
 import { showNotification } from '@/features/feedback/notifications'
-import type { LogStoragePolicy } from '@/shared/diagnostics/log-storage'
+import type { LogStorageForm, LogStoragePolicy } from '@/shared/diagnostics/logStorage'
 
 declare global {
   interface Window {
@@ -9,6 +9,8 @@ declare global {
       openViewer(): Promise<IpcFailure | null | undefined>
       // 返回已保存的存储策略，而不是本次启动仍在使用的策略。
       storagePolicy(): Promise<LogStoragePolicy | IpcFailure | null>
+      // 旧版预加载可能忽略读取选项，仍返回没有附加范围的快照。
+      storagePolicy(view: 'form'): Promise<LogStorageForm | LogStoragePolicy | IpcFailure | null>
       setStoragePolicy(policy: LogStoragePolicy): Promise<LogStoragePolicy | IpcFailure | null>
     }
   }

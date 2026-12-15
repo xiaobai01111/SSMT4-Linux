@@ -36,6 +36,7 @@ const GAME_EVENTS: &str = "SSMT4_GAME_LOG_FD";
 const DISPLAY_SIZE: &str = "SSMT4_GAME_DISPLAY_SIZE";
 const RESOURCE_PROGRESS: &str = "SSMT4_RESOURCE_PROGRESS";
 const DESKTOP_PORT: &str = "SSMT4_DESKTOP_PORT";
+const PROFILE: &str = "SSMT4_METADATA_PROFILE";
 const SOCKET: &str = "business.sock";
 // 上限覆盖仍占用连接的助手；完成者在接入下一请求前从表中回收。
 const CLIENTS: usize = 24;
@@ -45,13 +46,14 @@ const UPLOAD: Duration = Duration::from_secs(10);
 
 // 来源匹配和助手环境都使用同一窗口握手，不接受单次请求改写。
 pub(super) struct WindowAccess<'a> {
+    pub(super) profile: &'a Path,
     pub(super) port: Option<u16>,
     pub(super) database_ready: bool,
+    pub(super) runtime_selection: Option<&'a str>,
     pub(super) browser_session: Option<&'a str>,
 }
 
-pub(super) fn with_service<T>(runtime: &OsStr, access: WindowAccess<'_>, run: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
-    let runtime = resolve_runtime(runtime)?;
+pub(super) fn with_service<T>(access: WindowAccess<'_>, run: impl FnOnce(&Path) -> io::Result<T>) -> io::Result<T> {
     // 限制套接字父目录权限，资格凭据不通过一次性的普通文件发布。
     let dir = tempfile::Builder::new().permissions(Permissions::from_mode(0o700)).tempdir()?;
     let address = std::path::absolute(dir.path().join(SOCKET))?;
@@ -60,7 +62,7 @@ pub(super) fn with_service<T>(runtime: &OsStr, access: WindowAccess<'_>, run: im
     let key = Uuid::new_v4();
     // 保密凭据不出现在绑定的套接字名称和磁盘中。
     let endpoint = address.join(key.simple().to_string());
-    let service = Service { stopped: AtomicBool::new(false), key, runtime: &runtime, access };
+    let service = Service { stopped: AtomicBool::new(false), key, access };
     thread::scope(|scope| {
         let listening = scope.spawn(|| service.serve(listener));
         // 包括窗口启动失败和展开栈在内，都要先通知工作线程，再等待服务结束。
@@ -74,23 +76,6 @@ pub(super) fn with_service<T>(runtime: &OsStr, access: WindowAccess<'_>, run: im
     })
 }
 
-fn resolve_runtime(runtime: &OsStr) -> io::Result<OsString> {
-    use rustix::fs::{Access, AtFlags, CWD, accessat};
-    let path = Path::new(runtime);
-    // 已安装的 Flatpak 使用 Chromium 包装器，但 Node 模式与 process.execPath 一样使用真实二进制。
-    let packaged = env::var_os("SSMT4_INSTALLED_LAUNCHER").is_some() && path.file_name() == Some(OsStr::new("electron-wrapper"));
-    if path.is_absolute() {
-        return Ok(if packaged { path.with_file_name("electron").into_os_string() } else { runtime.to_owned() });
-    }
-    let search = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
-    // 先核对普通文件和实际执行权限，再固定首次找到的绝对路径。
-    let executable = env::split_paths(&search)
-        .map(|dir| dir.join(path))
-        .find(|path| path.is_file() && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "找不到桌面 Electron 运行时"))?;
-    Ok(std::path::absolute(executable)?.into_os_string())
-}
-
 // 释放前发布停止标志，让读循环和接入线程看到同一次关窗。
 struct Stop<'a>(&'a AtomicBool);
 impl Drop for Stop<'_> {
@@ -99,11 +84,10 @@ impl Drop for Stop<'_> {
     }
 }
 
-// 运行时、来源和资格凭据都是本轮不可变信息，工作线程只借用。
+// 来源和资格凭据都是本轮不可变信息，工作线程只借用。
 struct Service<'a> {
     stopped: AtomicBool,
     key: Uuid,
-    runtime: &'a OsStr,
     access: WindowAccess<'a>,
 }
 
@@ -137,7 +121,10 @@ impl Service<'_> {
         stream.set_read_timeout(Some(STALL))?;
         stream.set_write_timeout(Some(STALL))?;
         let (request, operation, input) = self.read_upload(&mut stream)?;
-        let command = self.prepare_command(&request, operation);
+        if request.arguments == ["runtime-declarations"] && self.access.runtime_selection.is_none() {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "恢复窗口没有已固定的运行声明"));
+        }
+        let command = self.prepare_command(&request);
         let body = if operation.check { relay::Input::Check } else { relay::Input::Bytes(&input) };
         relay::run((command, body), (stream, &self.stopped), (operation.game, request.game_events))
     }
@@ -157,7 +144,7 @@ impl Service<'_> {
         Ok((request, operation, input))
     }
 
-    fn prepare_command(&self, request: &Request, operation: request::Operation) -> Command {
+    fn prepare_command(&self, request: &Request) -> Command {
         // 固定执行当前宿主而不是客户端或磁盘路径选出的程序。
         let mut command = Command::new("/proc/self/exe");
         command.args(&request.arguments);
@@ -171,15 +158,23 @@ impl Service<'_> {
             DISPLAY_SIZE,
             RESOURCE_PROGRESS,
             DESKTOP_PORT,
+            PROFILE,
             ssmt4_linux::RESOURCE_ENV,
+            ssmt4_linux::RUNTIME_SELECTION_ENV,
+            ssmt4_linux::LEGACY_RUNTIME_SELECTION_ENV,
             ssmt4_linux::DESKTOP_DATABASE_UNAVAILABLE,
             ssmt4_linux::proton::SOCKET,
+            ssmt4_linux::proton::LEGACY_SOCKET,
         ] {
             command.env_remove(key);
         }
+        if let Some(selection) = self.access.runtime_selection {
+            command.env(ssmt4_linux::RUNTIME_SELECTION_ENV, selection);
+        }
         self.apply_access(&mut command);
-        if operation.runtime {
-            command.env(RUNTIME_NODE, self.runtime);
+        // 诊断目录取自本次原生握手，不能由窗口参数提供或沿用上一轮环境。
+        if request.arguments == ["ui-minidump"] {
+            command.env(PROFILE, self.access.profile);
         }
         apply_window_flags(&mut command, request);
         command

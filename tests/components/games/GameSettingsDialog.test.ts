@@ -2,11 +2,9 @@ import { expect, onTestFinished, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import GameSettingsDialog from '../../../src/components/games/profile/GameSettingsDialog.vue'
 import type { IpcFailure } from '../../../src/desktop/bridge'
-import type { MigotoCheckResult } from '@/features/mods/migoto'
-import { parseProfile, profileDefaults, profileKey } from '../../../src/features/games/profile'
+import { profileDefaults, profileKey } from '../../../src/features/games/profile'
 import { mountSurface } from '../support/mount'
-import { button, enter, field, installed, installStatus, notice, resource, t } from './fixtures'
-import { projectBunny, wwmi, wwmiDx12, zzmidx12 } from '../migoto/fixtures'
+import { button, enter, field, installed, installStatus, notice, resource, saveProfileDraft, t } from './fixtures'
 
 const game = { ...resource(), hasBackground: true }
 const picture = 'data:image/png;base64,YQ=='
@@ -46,7 +44,7 @@ test('编辑器肖像从草稿回退到登记资源，日志入口报告宿主�
 test('修改真实草稿；保存等待期间不可关闭，失败保留修改，成功同步', async () => {
   const target = resource()
   const read = vi.fn(async () => ({ value: profileDefaults(target.id, target.name) }))
-  const save = vi.fn<(id: string, payload: string) => Promise<IpcFailure | { value: null }>>()
+  const save = vi.fn(saveProfileDraft)
   const closed = vi.fn()
   // 宿主的错误回执自带诊断号，网页仅为真正保存成功的操作写日志。
   const write = vi.fn<NonNullable<Window['ssmt4Logging']>['write']>().mockResolvedValue(undefined)
@@ -63,7 +61,7 @@ test('修改真实草稿；保存等待期间不可关闭，失败保留修改�
   expect(save).not.toHaveBeenCalled()
   expect(root.querySelector('.editor-sync')?.textContent).toBe(t('game.settings.unsaved'))
   const pending = Promise.withResolvers<IpcFailure>()
-  save.mockReturnValueOnce(pending.promise).mockResolvedValueOnce({ value: null })
+  save.mockReturnValueOnce(pending.promise)
   button(root, 'game.settings.save').click()
   await vi.waitFor(() => expect(button(root, 'game.common.close').disabled).toBe(true))
   // 保存按钮自身和页头关闭键都应锁定，防止在单次写盘期间重复操作。
@@ -92,7 +90,7 @@ test('修改真实草稿；保存等待期间不可关闭，失败保留修改�
   expect(JSON.stringify(write.mock.calls)).not.toContain('Atlas Edited')
   const [id, payload] = save.mock.lastCall!
   expect(id).toBe(target.id)
-  expect(JSON.parse(payload)).toMatchObject({ info: { configName: target.id, displayName: 'Atlas Edited' } })
+  expect(JSON.parse(payload).draft).toMatchObject({ info: { configName: target.id, displayName: 'Atlas Edited' } })
   // 完成回执不是退出动作，显式关闭后才向调用方发出事件。
   expect(dialog.open).toBe(true)
   button(root, 'game.common.close').click()
@@ -105,7 +103,8 @@ test.each([
   ['CONFIG_PUBLISHED_UNSYNCED', 'configSave.unsynced'],
 ])('桌面游戏配置收到 %s 时显示已写入的警告而非保存成功', async (errorCode, warningKey) => {
   const operationId = 'aa2c81ec-c245-49cb-bd11-132a976c9704'
-  const read = vi.fn(async () => ({ value: profileDefaults(game.id, game.name) }))
+  const read = vi.fn().mockResolvedValueOnce({ value: profileDefaults(game.id, game.name) })
+    .mockResolvedValueOnce({ value: { info: { displayName: 'Atlas Edited' }, launch: { args: '--concurrent' } } })
   // 写入已生效但未确认持久化或保护，快照可同步而不能发普通成功提示。
   const save = vi.fn().mockResolvedValue({ errorCode, error: '宿主诊断', operationId })
   const { root } = await mountSurface(GameSettingsDialog, {
@@ -116,17 +115,19 @@ test.each([
   await enter(field(root, 'game.info.displayName'), 'Atlas Edited')
   button(root, 'game.settings.save').click()
   await notice(`${t(warningKey)} [诊断 ${operationId}]`)
+  expect(read).toHaveBeenCalledTimes(2)
+  expect(field(root, 'game.info.displayName').value).toBe('Atlas Edited')
   expect(root.querySelector('.editor-sync')?.textContent).toBe(t('game.settings.synchronized'))
   expect(root.querySelector('.el-message')).toBeNull()
   expect(save).toHaveBeenCalledOnce()
 })
 
-test('单游戏禁用失败保留草稿；部分清理只重读已保存设置', async () => {
+test('游戏表单不再分配加载器，宿主报告清理失败时保留其他未提交草稿', async () => {
   const profile = profileDefaults(game.id, game.name)
   profile.launch.migotoEnabled = true
   const read = vi.fn().mockResolvedValue({ value: profile })
-  const save = vi.fn<(id: string, payload: string) => Promise<IpcFailure | { value: null }>>()
-    .mockResolvedValueOnce({ value: null })
+  const save = vi.fn(saveProfileDraft)
+    .mockImplementationOnce(saveProfileDraft)
     .mockResolvedValueOnce({ error: '/private/receipt', errorCode: 'MIGOTO_DEPLOYMENT_KEPT', operationId: 'a-2-3' })
     .mockResolvedValueOnce({ error: '/private/receipt', errorCode: 'MIGOTO_CLEANUP_PARTIAL', operationId: 'b-2-3' })
   const { root } = await mountSurface(GameSettingsDialog, {
@@ -147,14 +148,13 @@ test('单游戏禁用失败保留草稿；部分清理只重读已保存设置',
     .find(tab => tab.textContent?.endsWith(t('game.settings.launchTab')))!
   launchTab.click()
   await nextTick()
-  const toggle = root.querySelector<HTMLInputElement>('input[aria-describedby][type="checkbox"]')!
-  expect(toggle.checked).toBe(true)
-  toggle.click()
+  expect(root.querySelector('input[aria-describedby][type="checkbox"]')).toBeNull()
+  // 未保存的草稿不提供直接离开编辑器的入口，以免更改丢失。
+  expect(root.querySelector('.loader-settings')).toBeNull()
   button(root, 'game.settings.save').click()
   // 原部署未动时不应复读覆盖草稿；随后另一次提交才模拟部分清理。
   expect((await notice('未改动部署文件')).textContent).toContain('[诊断 a-2-3]')
   expect(read).toHaveBeenCalledOnce()
-  expect(toggle.checked).toBe(false)
   expect(root.querySelector('.editor-sync')?.textContent).toBe(t('game.settings.unsaved'))
   await vi.waitFor(() => expect(root.querySelector('.el-message')).toBeNull())
 
@@ -173,7 +173,6 @@ test('单游戏禁用失败保留草稿；部分清理只重读已保存设置',
   expect(warning.textContent).not.toContain('/private/receipt')
   expect(root.querySelector('.editor-sync')?.textContent).toBe(t('game.settings.unsaved'))
   expect(root.querySelector('.portrait h2')?.textContent).toBe('Pending name')
-  expect(toggle.checked).toBe(false)
   expect(root.querySelector('.el-message')).toBeNull()
   expect(save).toHaveBeenCalledTimes(3)
   expect(read.mock.calls).toEqual([[game.id], [game.id], [game.id]])
@@ -224,103 +223,21 @@ test('未选择游戏时确认保存只写入网页预览配置', async () => {
   expect(persisted).toMatchObject({ info: { displayName: 'Browser Preview', configName: '' } })
 })
 
-test.each(['dx12', 'zzmidx12', 'wwmi-dx12'] as const)('游戏编辑器检测完整草稿；取消不改开关，确认后仍需保存（%s）', async mode => {
-  const original = mode === 'wwmi-dx12'
-  // 原版和适配器模式需要不同的资源声明，不能用通用模式的成功回执充当检测。
-  const target = original ? resource(wwmi.gameId, 'Wuthering Waves') : resource('zenless-zone-zero', 'Zenless Zone Zero')
-  const defaults = profileDefaults(target.id, target.name)
-  const read = vi.fn().mockResolvedValue({ value: { info: { displayName: 'Atlas from disk' } } })
-  const save = vi.fn<(id: string, payload: string) => Promise<{ value: null }>>().mockResolvedValue({ value: null })
-  // DX11 已就绪不能提前确认后来选择的 DX12 导入器。
-  const selectedReady = Promise.withResolvers<{ value: MigotoCheckResult }>()
-  const migotoCheck = vi.fn<(id: string, payload: string) => Promise<{ value: MigotoCheckResult }>>()
-    .mockImplementation(async (_, payload) => parseProfile(payload, defaults).launch.migotoMode === mode
-      ? selectedReady.promise : { value: { ready: true, checks: [] } })
-  const migoto = { read: vi.fn().mockResolvedValue({ importers: [{
-    gameId: target.id, taskId: installed.jobId, ...(original ? { name: wwmi.name, dx12Status: wwmi.dx12Status, wwmiDx12 }
-      : { name: 'ZZMI', dx12: mode === 'zzmidx12' ? { ...projectBunny, adapter: zzmidx12 } : projectBunny }),
-  }] }) }
+test.each(['dx12', 'zzmidx12', 'wwmi-dx12'] as const)('启动表单仅显示已分配的加载器并链接到游戏设置（%s）', async mode => {
+  const profile = profileDefaults(game.id, game.name)
+  Object.assign(profile.launch, { migotoMode: mode, migotoEnabled: true })
+  const read = vi.fn().mockResolvedValue({ value: profile })
+  const save = vi.fn(saveProfileDraft)
+  const loaderCheck = vi.fn()
   const { root } = await mountSurface(GameSettingsDialog, {
-    props: { game: target, status: installStatus({ gameId: target.id, installed }), initialSection: 'info', readError: '', reading: false, refresh: vi.fn() },
-    globals: { ssmt4Desktop: { migoto, gameProfiles: { read, save, migotoCheck,
-      paths: vi.fn().mockResolvedValue({ value: { executable: '', cwd: '' } }),
+    props: { game, status: installStatus({ installed }), initialSection: 'launch', readError: '', reading: false, refresh: vi.fn() },
+    globals: { ssmt4Desktop: { gameProfiles: {
+      read, save, loaderCheck, paths: vi.fn().mockResolvedValue({ value: { executable: '', cwd: '' } }),
       preview: vi.fn().mockResolvedValue({ value: { command: '' } }),
     } } },
   })
-
-  const name = await vi.waitFor(() => field(root, 'game.info.displayName'))
-  // 刻意让显示名与磁盘不同，以证明宿主收到的是编辑中的快照。
-  await enter(name, 'Atlas draft')
-  const launchTab = [...root.querySelectorAll<HTMLButtonElement>('.editor-rail nav button')]
-    .find(tab => tab.textContent?.endsWith(t('game.settings.launchTab')))!
-  launchTab.click()
-  const toggle = await vi.waitFor(() => {
-    const el = root.querySelector<HTMLInputElement>('input[aria-describedby][type="checkbox"]')!
-    expect(el.disabled).toBe(false)
-    return el
-  })
-  // 检测的是编辑中的完整草稿，不是磁盘上只有旧名称的配置。
-  toggle.click()
-  await nextTick()
-  const first = root.querySelectorAll('dialog')[1]!
-  expect(first.open).toBe(true)
-  expect(toggle.checked).toBe(false)
-  const [id, payload] = migotoCheck.mock.calls[0]!
-  expect(id).toBe(target.id)
-  expect(parseProfile(payload, defaults)).toMatchObject({
-    info: { displayName: 'Atlas draft' }, launch: { migotoEnabled: true, migotoMode: 'dx11' }, runtime: { mode: 'proton' },
-  })
-  // 取消内层选择后保留外层编辑器，既不更改开关也不写盘。
-  first.dispatchEvent(new Event('cancel', { cancelable: true }))
-  await nextTick()
-  expect(root.querySelector('dialog')?.open).toBe(true)
-  expect(first.open).toBe(false)
-  expect(toggle.checked).toBe(false)
+  await vi.waitFor(() => expect(root.querySelector('.loader-settings')?.getAttribute('href')).toBe('/settings?section=mod-management&game=' + game.id))
+  expect(root.querySelector('.mode-picker, input[aria-describedby][type="checkbox"]')).toBeNull()
+  expect(loaderCheck).not.toHaveBeenCalled()
   expect(save).not.toHaveBeenCalled()
-
-  toggle.click()
-  await nextTick()
-  const dialog = root.querySelectorAll('dialog')[1]!
-  expect(dialog.textContent).toContain(original ? 'WWMI · DX11' : 'ZZMI · DX11')
-  expect(dialog.textContent).toContain(original ? 'WWMI-DX12 · DX12' : 'ProjectBunny · DX12')
-  const adapterChoice = dialog.querySelector<HTMLInputElement>('input[value="zzmidx12"]')
-  if (mode === 'zzmidx12') expect(adapterChoice?.labels?.[0]?.textContent).toContain('ZZMIDX12 · DX12')
-  else expect(adapterChoice).toBeNull()
-  // 原版可启动并不改变旧 DX12 选项指向的 RT 登记，也不引入 ProjectBunny。
-  if (original) {
-    expect(dialog.querySelector<HTMLInputElement>('input[value="dx12"]')?.disabled).toBe(true)
-    expect(dialog.textContent).not.toContain('ProjectBunny')
-  }
-  dialog.querySelector<HTMLInputElement>(`input[value="${mode}"]`)!.click()
-  const confirm = button(dialog, 'migoto.mode.enable')
-  await vi.waitFor(() => expect(dialog.textContent).toContain(t('migoto.check.pending')))
-  expect(confirm.disabled).toBe(true)
-  expect(parseProfile(migotoCheck.mock.lastCall![1], defaults).launch.migotoMode).toBe(mode)
-  const check = original ? { id: 'wwmiDx12', detail: `/data/3DMigoto/packages/wwmi-dx12/${wwmiDx12.version}/files` }
-    : { id: 'projectbunny', detail: '/mods/d3d12.dll' }
-  selectedReady.resolve({ value: { ready: true, checks: [{ ...check, status: 'verified' }] } })
-  await vi.waitFor(() => expect(dialog.textContent).toContain(check.detail))
-  expect(confirm.disabled).toBe(false)
-  confirm.click()
-  // 确认导入器只改变草稿，仍由外层保存按钮提交。
-  await vi.waitFor(() => expect(toggle.checked).toBe(true))
-  expect(save).not.toHaveBeenCalled()
-  button(root, 'game.settings.save').click()
-  await vi.waitFor(() => expect(save).toHaveBeenCalledOnce())
-  expect(parseProfile(save.mock.lastCall![1], defaults)).toMatchObject({
-    info: { displayName: 'Atlas draft' }, launch: { migotoEnabled: true, migotoMode: mode },
-  })
-
-  const checked = migotoCheck.mock.calls.length
-  toggle.click()
-  await nextTick()
-  expect(toggle.checked).toBe(false)
-  toggle.click()
-  await vi.waitFor(() => expect(migotoCheck).toHaveBeenCalledTimes(checked + 1))
-  const reopened = root.querySelectorAll('dialog')[1]!
-  expect(reopened.querySelector<HTMLInputElement>(`input[value="${mode}"]`)?.checked).toBe(true)
-  expect(parseProfile(migotoCheck.mock.lastCall![1], defaults).launch).toMatchObject({ migotoEnabled: true, migotoMode: mode })
-  button(reopened, 'game.common.cancel').click()
-  expect(toggle.checked).toBe(false)
-  expect(save).toHaveBeenCalledOnce()
 })

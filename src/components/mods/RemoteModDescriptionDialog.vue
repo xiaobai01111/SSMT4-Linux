@@ -6,14 +6,14 @@ import 'daisyui/components/modal.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { handledFailure } from '@/diagnostics/operations'
 import { showNotification } from '@/features/feedback/notifications'
-import type { RemoteModImage, RemoteModItem, RemoteModProvider } from '@/features/mods/model'
-import { webAddress } from '@/shared/web-address'
+import type { RemoteModImage, RemoteModItem, RemoteModSite } from '@/features/mods/model'
+import { webAddress } from '@/shared/webAddress'
 
 // 每次打开独立保存失败来源，目录缩略图和下一次查看不受影响。
 interface Description {
   session: number
   item: RemoteModItem
-  provider: RemoteModProvider
+  sourceName: string
   unavailable: Set<string>
   images?: RemoteModImage[]
   text?: string
@@ -100,7 +100,7 @@ function descriptionText(markup: string) {
     }
   }
   collect(template.content)
-  // shortcut: 只处理 Nexus 常用 BBCode，发现上游使用新标记时再扩充。
+  // shortcut: 只处理 常见 BBCode，发现上游使用新标记时再扩充。
   return parts.join('')
     .replace(/\[(img|video|youtube|vimeo|media|embed|audio|soundcloud)(?:=[^\]\r\n]*)?\][\s\S]*?\[\/\1\]/gi, '')
     .replace(/\[\/?(?:img|video|youtube|vimeo|media|embed|audio|soundcloud)(?:=[^\]\r\n]*)?\]/gi, '')
@@ -112,12 +112,12 @@ function descriptionText(markup: string) {
     .trim()
 }
 
-async function show(game: string, provider: RemoteModProvider, item: RemoteModItem) {
-  // 公共介绍不要求安装任务或 Nexus 密钥，与附件流程保持独立。
+async function show(game: string, source: RemoteModSite, item: RemoteModItem) {
+  // 公共介绍不要求安装任务或账号密钥，与附件流程保持独立。
   const modal = dialog.value
   const bridge = window.ssmt4Desktop?.remoteMods
   if (!modal || !bridge) return
-  const request = { session: ++session, item, provider, unavailable: reactive(new Set<string>()) }
+  const request = { session: ++session, item, sourceName: source.name, unavailable: reactive(new Set<string>()) }
   index.value = 0
   description.value = request
   // 先渲染标题与关闭按钮，再让原生对话框移动焦点并朗读名称。
@@ -125,7 +125,7 @@ async function show(game: string, provider: RemoteModProvider, item: RemoteModIt
   if (description.value !== request) return
   if (!modal.open) modal.showModal()
   try {
-    const reply = await bridge.description(game, provider, item.id)
+    const reply = await bridge.description(game, source.id, item.id)
     // 同时检验请求和原生开关状态：Esc 已关闭时，close 事件可能尚未派发。
     if (description.value !== request || !modal.open) return
     if ('error' in reply) throw reply
@@ -170,7 +170,7 @@ defineExpose({ show, close })
             <span v-if="description.item.category" class="badge badge-sm badge-ghost" :title="description.item.category">
               {{ description.item.category }}
             </span>
-            <span class="remote-description__provider">{{ t(`mods.remote.sources.${description.provider}`) }}</span>
+            <span class="remote-description__provider">{{ description.sourceName }}</span>
           </div>
         </div>
         <!-- 由原生表单处理键盘提交，Esc 也走同一清理逻辑。 -->

@@ -1,17 +1,22 @@
+import type { VersionKind } from '../shared/downloads.ts'
+import { versionLibraryForStorage, type VersionLibrary } from '../features/runtime/versionLibraries.ts'
+import type { ResourceCheck, RuntimeUpdate, RuntimeUpdateAction } from './resourceUpdates'
+export type { ResourceCheck } from './resourceUpdates'
+import type { DownloadLimits } from '../shared/settings'
 import type { CacheBridge } from '../features/storage/cache'
-import type { GameDirectoryUpdatePage, GameInstallStatus, GameMaintenance } from '../features/games/install-status'
-import type { GameCaptureWarning } from '../shared/diagnostics/game-capture-warning'
-import type { MigotoBridge, MigotoCheckResult } from '../features/mods/migoto'
+import type { GameDirectoryUpdatePage, GameInstallStatus, GameMaintenance } from '../features/games/installStatus'
+import type { GameCaptureWarning } from '../shared/diagnostics/gameCaptureWarning'
+import type { MigotoBridge, MigotoCheckResult, ModWorkspace } from '../features/mods/migoto'
 import type { RemoteModBridge, RemoteModProvider } from '../features/mods/model'
 import type { MetadataBridge } from './metadata'
 
-export type { GameDirectoryImport, GameDirectoryUpdate, GameDirectoryUpdatePage, GameInstallStatus, GameMaintenance, GameReleaseChoice } from '../features/games/install-status'
+export type { GameDirectoryImport, GameDirectoryUpdate, GameDirectoryUpdatePage, GameInstallStatus, GameMaintenance, GameReleaseChoice } from '../features/games/installStatus'
 export type { MetadataAction, MetadataHistoryPage, MetadataHistoryRow, MetadataItem, MetadataRebuildSelection, MetadataSelection, MetadataStatus } from './metadata'
 
 export type StorageKind = 'data' | 'config'
 export type StorageCommand = ['read' | 'cancel' | 'restart'] | ['choose' | 'reset', StorageKind]
 // 稳定代码用于选择本地化提示，error 仍保留宿主原文和诊断上下文。
-interface IpcFailureDetails {
+export interface IpcFailureDetails {
   operationId?: string
   errorCode?: string
   errorParams?: Record<string, string | number>
@@ -25,6 +30,8 @@ export type GamePathReply = { status: 'selected', path: string } | { status: 'ca
   | { status: 'unavailable', error?: string, operationId?: string }
 export type GamePrefixAction = 'open-prefix' | 'backup-prefix' | 'rebuild-prefix'
 type GameProfileReply<T> = { value: T } | IpcFailure
+// 保存和快捷修改都回送事务中确认的档案，冲突也可能对应另一窗口已删除的空记录。
+type GameProfileWrite = (id: string, json: string) => Promise<GameProfileReply<{ profile: unknown, conflict: boolean }>>
 export type GameSession = { phase: 'idle' } | { phase: 'starting' | 'running' | 'stopping' | 'finishing', token: string }
 type GameLaunchReply = { value: { completed: true, captureWarnings?: GameCaptureWarning[] } }
   | (IpcFailure & { captureWarnings?: GameCaptureWarning[] })
@@ -32,9 +39,12 @@ type GameLaunchReply = { value: { completed: true, captureWarnings?: GameCapture
 // 预览解析草稿，启动与前缀操作仅使用存储快照，不接受临时启动命令。
 interface GameProfilesBridge {
   read: (id: string) => Promise<GameProfileReply<unknown>>
-  save: (id: string, json: string) => Promise<GameProfileReply<unknown>>
+  runtimeTokens?: (id: string) => Promise<GameProfileReply<string[]>>
+  importDraft: (id: string, source: string) => Promise<GameProfileReply<import('../features/games/profile').GameProfile>>
+  save: GameProfileWrite
+  patch: GameProfileWrite
   preview: (id: string, json: string) => Promise<GameProfileReply<{ command: string }>>
-  migotoCheck: (id: string, json: string) => Promise<GameProfileReply<MigotoCheckResult>>
+  loaderCheck: (id: string, json: string) => Promise<GameProfileReply<MigotoCheckResult>>
   paths: (id: string, json: string) => Promise<GameProfileReply<{ executable: string, cwd: string }>>
   launch: (id: string) => Promise<GameLaunchReply>
   launchPublisher: (id: string, jobId: string) => Promise<GameLaunchReply>
@@ -53,7 +63,7 @@ export interface GameResource { id: string, name: string, revision: string, icon
 type ProgramRelease =
   | { status: 'update' | 'current' | 'local_newer' | 'unknown' | 'prerelease_only', tag: string, prerelease?: true, error?: never }
   | { status: 'unavailable' | 'preview_unsupported', tag?: never, prerelease?: never, error?: never }
-  | { status?: never, tag?: never, prerelease?: never, error: string }
+  | { status?: never, tag?: never, prerelease?: never, error: string, operationId?: string }
 
 export interface ProgramVersions {
   local: string
@@ -61,34 +71,29 @@ export interface ProgramVersions {
   configuration: string
   worktree?: true
   includePrereleases?: true
+  // 由宿主选择，未检测或来源为空时没有推荐项。
+  recommendedIndex?: number
   sources: { name: string, release?: ProgramRelease }[]
-}
-export interface ResourceCheck extends IpcFailureDetails {
-  sources: { id: string, name: string }[]
-  configuration: string
-  missing?: boolean
-  directory?: string
-  selected?: string
-  // 跨 IPC 保留旧整数和点分版本的文本，避免大整数丢失精度。
-  local?: Record<string, string>
-  preview: { commit: string, remote: Record<string, string>, available: boolean, games?: Record<string, boolean> } | null
-  localGames?: Record<string, string>
-  changed?: boolean
-  error?: string
 }
 
 export interface ProtonRelease { id: string, version: string, source: string, familyId?: string, published: string, prerelease?: boolean, arch: string, size: number }
-export interface ProtonFamily { id: string, name: string, versions: ProtonRelease[], installable: boolean, error: string | null, fetchedAt?: number | null }
+export interface ProtonFamily {
+  id: string, name: string, versions: ProtonRelease[], installable: boolean, error: string | null, operationId?: string, fetchedAt?: number | null
+  // 旧版回执缺少附件操作时仍可浏览，不显示可提交状态。
+  releaseActions?: Record<string, 'install' | 'blocked'>
+}
 export interface LocalProton {
   id: string, version: string, path: string, source: string, family: string
   // 来源与附件架构来自登记；外部安装及无证据的旧收据不推测这些值。
   familyId: string | null, arch: string | null, packageType: 'binary' | 'source' | 'unknown'
-  managed: boolean, imported?: boolean, missing?: boolean
+  managed: boolean, imported?: boolean, missing?: boolean, canRemove?: boolean
 }
 export interface ProtonImport { path: string, added: boolean }
-export interface ProtonLibrary { directory: string, versions: LocalProton[], warnings: string[] }
-// 全局字节速率是 u64；跨 IPC 保留十进制文本，不把已保存的大整数转成浮点数。
-export interface DownloadLimits { activeTasks: number, connections: number, perFile: number, globalBytesPerSecond: string, networkTimeoutSeconds: number }
+export interface ProtonLibrary {
+  directory: string, versions: LocalProton[], warnings: string[]
+  releaseActions?: Record<string, 'installed' | 'blocked'>
+}
+export type { DownloadLimits }
 export interface GameInstallProgress {
   stage: 'assembling' | 'checkingMedia' | 'verifyingMedia' | 'syncing' | 'extracting' | 'hashing' | 'indexing'
   entries: number
@@ -104,6 +109,8 @@ interface JobProgress {
   jobId: string
   // 已从展示历史移除的结算回执仍用于通知与幂等入队，不表示任务被删除。
   historyCleared?: true
+  // 操作由宿主按最新阶段计算，旧回执缺省时仅展示进度。
+  actions?: readonly (DownloadControl | 'reviewInstaller')[]
   name: string
   phase: 'queued' | 'downloading' | 'pausing' | 'paused' | 'cancelling' | 'verifying'
     | 'resolving' | 'extracting' | 'awaiting_installer' | 'running_installer' | 'publishing' | 'complete' | 'failed' | 'cancelled'
@@ -122,13 +129,20 @@ interface JobProgress {
   installProgress?: GameInstallProgress
   error: string | null
 }
-export type GameDownloadJob = JobProgress & { kind: 'game', gameId: string }
-export type LauncherInstallerDownloadJob = JobProgress & { kind: 'launcherInstaller', releaseId: string, destinationPath: string }
-export type DownloadJob = GameDownloadJob | LauncherInstallerDownloadJob | (JobProgress & { kind: VersionKind | 'migoto' | 'remoteMod', releaseId: string })
+export type GameDownloadJob = JobProgress & { kind: 'game', gameId: string, releaseId?: never, destinationPath?: never, remoteMod?: never }
+export type LauncherInstallerDownloadJob = JobProgress & { kind: 'launcherInstaller', releaseId: string, destinationPath: string, gameId?: never, remoteMod?: never }
+export interface RemoteModTarget {
+  game: string, task: string, workspace: ModWorkspace, provider: RemoteModProvider, item: number, file: number
+}
+// 部分旧历史未登记工作区，无法定向刷新；releaseId 仍供旧客户端显示。
+export type DownloadJob = GameDownloadJob | LauncherInstallerDownloadJob
+  | (JobProgress & { kind: VersionKind | 'migoto', releaseId: string, gameId?: never, destinationPath?: never, remoteMod?: never })
+  | (JobProgress & { kind: 'remoteMod', releaseId: string, remoteMod?: RemoteModTarget, gameId?: never, destinationPath?: never })
 
 export interface GameRulesPreview {
   phase: 'ready' | 'applied' | 'applying' | 'restoring', revision: string
   bytes: string, blocked: boolean, paths: string[], launcher: string | null, steamDeck?: boolean
+  launchEnvironment?: { key: string, value: string }[], launchEnvironmentError?: string
   rules: { action: 'disable' | 'install' | 'launcher' | 'middleware' | 'set_field' | 'replace_text' | 'steam_deck',
     path?: string, key_path?: (string | number)[], from?: unknown, to?: unknown }[]
 }
@@ -149,8 +163,8 @@ export type DownloadControl = 'pause' | 'resume' | 'cancel'
 // 分页与控制只接收宿主分配的标识，页面不能传 URL、磁盘路径或套接字。
 interface DownloadsBridge extends Record<DownloadControl | 'get', (jobId: string) => Promise<ProtonReply<DownloadJob>>> {
   enqueue: (kind: VersionKind, releaseId: string) => Promise<ProtonReply<DownloadJob>>
-  enqueueMigoto: (source: string, version: string) => Promise<ProtonReply<DownloadJob>>
-  enqueueRemoteMod: (game: string, task: string, provider: RemoteModProvider, item: number, file: number, name: string, grant?: string) => Promise<ProtonReply<DownloadJob>>
+  enqueueLoaderRelease: (source: string, version: string) => Promise<ProtonReply<DownloadJob>>
+  enqueueRemoteMod: (game: string, task: string, workspace: ModWorkspace, provider: RemoteModProvider, item: number, file: number, name: string, grant?: string) => Promise<ProtonReply<DownloadJob>>
   gameStatus: (gameId: string) => Promise<ProtonReply<GameInstallStatus>>
   // 空入口由宿主按明确的渠道解析；手填入口必须相对于选定根目录。
   bindGameDirectory: (gameId: string, root: string, channel: string, entry: string) => Promise<ProtonReply<{ ok: true }>>
@@ -192,22 +206,30 @@ export function errorText(error: unknown, unavailable: string) {
   return error instanceof Error ? error.message : unavailable
 }
 
-export type VersionKind = 'proton' | 'dxvk' | 'vkd3d'
-
-// 保留 Proton 的品牌大小写，两个图形库使用大写缩写。
-export function versionKindLabel(kind: VersionKind) {
-  return kind === 'proton' ? 'Proton' : kind.toUpperCase()
-}
+export type { VersionKind }
 
 export function downloadKindLabel(kind: DownloadJob['kind'], t: (key: string) => string) {
-  return kind === 'proton' || kind === 'dxvk' || kind === 'vkd3d' ? versionKindLabel(kind) : t(`download.kind.${kind}`)
+  return versionLibraryForStorage(kind)?.label ?? t(`download.kind.${kind}`)
 }
 
-// 各资源的 IPC 回执使用同一结构，导入操作只属于 Proton。
-interface VersionsBridge {
-  remote: (force?: boolean) => Promise<ProtonReply<ProtonFamily[]>>
-  local: () => Promise<ProtonReply<ProtonLibrary>>
-  remove: (id: string) => Promise<ProtonReply<null>>
+interface VersionLibrariesBridge {
+  catalog: () => Promise<ProtonReply<VersionLibrary[]>>
+  remote: (kind: VersionKind, force?: boolean) => Promise<ProtonReply<ProtonFamily[]>>
+  local: (kind: VersionKind) => Promise<ProtonReply<ProtonLibrary>>
+  remove: (kind: VersionKind, id: string) => Promise<ProtonReply<null>>
+  importInstalled: (kind: VersionKind) => Promise<ProtonReply<ProtonImport | null>>
+  forget: (kind: VersionKind, path: string) => Promise<ProtonReply<null>>
+}
+
+export function versionLibrary(desktop: Window['ssmt4Desktop'], kind: VersionKind) {
+  const api = desktop?.versions
+  if (api) return {
+    remote: (force?: boolean) => api.remote(kind, force),
+    local: () => api.local(kind),
+    remove: (id: string) => api.remove(kind, id),
+    importInstalled: () => api.importInstalled(kind),
+    forget: (path: string) => api.forget(kind, path),
+  }
 }
 
 // active 用于实际打开文件，next 和 overrides 描述下次启动以及各项的继承关系。
@@ -255,6 +277,7 @@ declare global {
       readonly recovery: boolean
       readonly databaseReady: boolean
       readonly startupIssue: boolean
+      readonly runtimeUnavailable?: boolean
       onboarding?: () => Promise<OnboardingSnapshot | IpcFailure | null>
       completeOnboarding?: () => Promise<OnboardingSnapshot | IpcFailure | null>
       declineOnboarding?: () => void
@@ -265,7 +288,7 @@ declare global {
       systemDependencies: () => Promise<SystemDependencies | null>
       chooseGamePath: (kind: GamePathKind) => Promise<GamePathReply>
       gameProfiles: GameProfilesBridge
-      migoto: MigotoBridge
+      modManagement: MigotoBridge
       remoteMods?: RemoteModBridge
       homeGames: (...args: [] | ['add' | 'select' | 'remove', string]) => Promise<HomeGames | IpcFailure | null>
       gameResources: {
@@ -279,6 +302,7 @@ declare global {
       autostart: (enabled?: boolean) => Promise<boolean | IpcFailure | null>
       storage: (...command: StorageCommand) => Promise<{ state: StorageSnapshot } | IpcFailure | null>
       resourceCheck: (action: ResourceAction, id?: string) => Promise<ResourceCheck | null>
+      runtimeUpdates: (action: RuntimeUpdateAction) => Promise<RuntimeUpdate | IpcFailure | null>
       onResourceProgress: (callback: (progress: ResourceProgress) => void) => () => void
       versionCheck: (action: VersionAction, index?: number) => Promise<(IpcFailureDetails & { report?: ProgramVersions, opened?: boolean, error?: string }) | null>
       downloadConfig: {
@@ -291,12 +315,7 @@ declare global {
       }
       downloads: DownloadsBridge
       cache?: CacheBridge
-      dxvk: VersionsBridge
-      vkd3d: VersionsBridge
-      proton: VersionsBridge & {
-        importInstalled: () => Promise<ProtonReply<ProtonImport | null>>
-        forget: (path: string) => Promise<ProtonReply<null>>
-      }
+      versions: VersionLibrariesBridge
     }
   }
 }

@@ -4,9 +4,14 @@ import AppIcon from '@/components/icons/AppIcon.vue'
 import AppearanceSettings from '@/components/settings/appearance/AppearanceSettings.vue'
 import GeneralSettings from '@/components/settings/general/GeneralSettings.vue'
 import SettingsPageSkeleton from '@/components/settings/shared/SettingsPageSkeleton.vue'
+import { modManagement, modManagers } from '@/features/mods/managers'
+import { versionLibraries } from '@/features/runtime/versionLibraries'
 import { usePreferencesStore } from '@/stores/preferences'
 
 const recoveryPage = { id: 'data-recovery', label: 'settings.navigation.dataRecovery' } as const
+const componentPages = versionLibraries.map(library => ({
+  id: `component:${library.storage}`, label: library.navigation, component: library.id, storage: library.storage,
+}))
 
 // 子项标识用于设置页的深链接，调整显示名称或分组时仍可沿用原地址。
 const groups = [
@@ -21,12 +26,11 @@ const groups = [
   },
   {
     id: 'resources', label: 'settings.navigation.resources', icon: 'layers',
-    children: [
-      { id: 'proton', label: 'settings.navigation.proton' },
-      { id: 'dxvk', label: 'settings.navigation.dxvk' },
-      { id: 'vkd3d', label: 'settings.navigation.vkd3d' },
-      { id: '3dmigoto', label: 'settings.navigation.migoto' },
-    ],
+    children: componentPages,
+  },
+  {
+    id: 'experimental', label: 'settings.navigation.experimental', icon: 'cpu',
+    children: [modManagement],
   },
   {
     id: 'maintenance', label: 'settings.navigation.maintenance', icon: 'monitor',
@@ -45,18 +49,19 @@ const groups = [
 ] as const
 
 type PageId = (typeof groups)[number]['children'][number]['id']
-type ComponentKey = Exclude<PageId, 'dxvk' | 'vkd3d'>
+type Page = (typeof groups)[number]['children'][number]
+type SyncKey = 'appearance' | 'general'
 
-const syncComponents: Partial<Record<ComponentKey, Component>> = {
+const syncComponents: Record<SyncKey, Component> = {
   appearance: AppearanceSettings,
   general: GeneralSettings,
 }
 
-const asyncLoaders: Record<Exclude<ComponentKey, 'appearance' | 'general'>, () => Promise<{ default: Component }>> = {
+const asyncLoaders = {
   'download-config': () => import('@/components/downloads/DownloadConfigSettings.vue'),
   'dependency-check': () => import('@/components/settings/general/DependencyCheckSettings.vue'),
-  proton: () => import('@/components/settings/proton/ProtonSettings.vue'),
-  '3dmigoto': () => import('@/components/settings/migoto/MigotoSettings.vue'),
+  'version-library': () => import('@/components/settings/proton/ProtonSettings.vue'),
+  'mod-management': () => import('@/components/settings/migoto/MigotoSettings.vue'),
   'resource-check': () => import('@/components/settings/maintenance/ResourceCheckSettings.vue'),
   'cache-management': () => import('@/components/settings/maintenance/cache/CacheManagementSettings.vue'),
   'version-check': () => import('@/components/settings/maintenance/VersionCheckSettings.vue'),
@@ -64,11 +69,13 @@ const asyncLoaders: Record<Exclude<ComponentKey, 'appearance' | 'general'>, () =
   'data-recovery': () => import('@/components/settings/maintenance/DataRecoverySettings.vue'),
   'system-info': () => import('@/components/settings/system/SystemInfoSettings.vue'),
 }
+type ComponentKey = SyncKey | keyof typeof asyncLoaders
 
 const SKELETON_FALLBACK_DELAY_MS = 180
 
 function componentKeyFor(pageId: PageId): ComponentKey {
-  return pageId === 'dxvk' || pageId === 'vkd3d' ? 'proton' : pageId
+  if (Object.hasOwn(syncComponents, pageId) || Object.hasOwn(asyncLoaders, pageId)) return pageId as ComponentKey
+  return 'version-library'
 }
 
 const route = useRoute()
@@ -80,8 +87,16 @@ const resolvedPages = useState<Map<ComponentKey, Component>>('ssmt4-settings-pag
 
 const content = useTemplateRef<HTMLElement>('content')
 const defaultPage = groups[0].children[0]
+// 管理器的旧地址和 Mod 工作区快捷方式仍可直达同一游戏下的对应面板。
+const requestedManager = computed(() => modManagers.find(item => item.id === route.query.section))
 const current = computed(() => {
-  const section = route.query.section === 'theme-language' ? 'general' : route.query.section
+  const requested = route.query.section
+  // 新链接在独立的查询字段使用公开标识。旧链接仍可按持久类别打开对应库。
+  const component = route.query.component
+  const library = componentPages.find(page => component === undefined ? page.storage === requested : page.component === component)
+  if (library) return { group: groups[1], page: library }
+  const section = requestedManager.value || requested === '3dmigoto' ? 'mod-management'
+    : requested === 'theme-language' ? 'general' : requested
   for (const group of groups) {
     const page = group.children.find(child => child.id === section)
     if (page) return { group, page }
@@ -90,13 +105,24 @@ const current = computed(() => {
   return { group: groups[0], page: defaultPage }
 })
 
+function pageQuery(page: Page) {
+  if ('component' in page) return { component: page.component }
+  return page.id === defaultPage.id ? {} : { section: page.id }
+}
+
 const initialId = current.value.page.id
 const initialComponent = resolvedPages.value.get(componentKeyFor(initialId)) ?? null
 const displayedPageId = ref<PageId | null>(initialComponent ? initialId : null)
 const displayedComponent = shallowRef<Component | null>(initialComponent)
 const loadingFallback = ref(false)
-const pageProps = computed(() =>
-  displayedPageId.value === 'dxvk' || displayedPageId.value === 'vkd3d' ? { kind: displayedPageId.value } : {})
+// 组件缓存共用代码，参数跟随已经挂载的子页，异步加载期间不改变上一页的操作范围。
+const pageProps = computed(() => {
+  const page = displayedPageId.value
+  // 组件标识跟随已经挂载的子页，路由切换时不会短暂指向另一个库。
+  const library = componentPages.find(item => item.id === page)
+  if (library) return { kind: library.component }
+  return page === 'mod-management' ? { manager: requestedManager.value ?? 'auto' } : {}
+})
 
 let switchRevision = 0
 let fallbackTimer: ReturnType<typeof setTimeout> | undefined
@@ -188,11 +214,12 @@ useHead(() => ({ title: t('settings.pageTitle', { page: t(current.value.page.lab
           <ul v-show="expanded[group.id]" :id="`settings-menu-${group.id}`" class="settings__children">
             <li v-for="page in group.children" :key="page.id">
               <NuxtLink
-                :to="{ name: 'settings', query: page.id === defaultPage.id ? {} : { section: page.id } }"
+                :to="{ name: 'settings', query: pageQuery(page) }"
                 :aria-current-value="current.page.id === page.id ? 'page' : 'false'"
               >
                 {{ t(page.label) }}
               </NuxtLink>
+              <div v-if="page.id === 'mod-management'" id="settings-mod-games" />
             </li>
           </ul>
         </li>
@@ -217,7 +244,7 @@ useHead(() => ({ title: t('settings.pageTitle', { page: t(current.value.page.lab
 .settings {
   display: grid;
   flex: 1;
-  grid-template-columns: clamp(11.5rem, 21vw, 16rem) minmax(0, 1fr);
+  grid-template-columns: clamp(12.5rem, 21vw, 16rem) minmax(0, 1fr);
   block-size: calc(100dvh - var(--titlebar-height) - 2px);
   min-inline-size: 0;
 }
@@ -257,6 +284,7 @@ ul {
 .settings__children a {
   border-radius: 0.375rem;
   font-size: 0.875rem;
+  overflow-wrap: anywhere;
 }
 
 .settings__group {
@@ -296,6 +324,7 @@ ul {
   padding: 0.5rem 0.75rem;
   color: var(--muted);
   text-decoration: none;
+  word-break: keep-all;
 }
 
 .settings__group:hover, .settings__children a:hover {
@@ -324,13 +353,10 @@ ul {
   flex: 1 0 auto;
 }
 
-@media (max-width: 36rem) {
-  .settings {
-    grid-template-columns: 8rem minmax(0, 1fr);
-  }
-
+/* 中等窗口先收紧缩进，让较长的组件名称和「管理」尽量保持在同一行。 */
+@media (max-width: 68rem) {
   .settings__sidebar {
-    padding: 1rem 0.5rem;
+    padding-inline: 0.5rem;
   }
 
   .settings__group {
@@ -344,7 +370,21 @@ ul {
   }
 
   .settings__children a {
-    padding: 0.625rem 0.5rem;
+    padding-inline: 0.5rem;
+  }
+}
+
+@media (max-width: 36rem) {
+  .settings {
+    grid-template-columns: 8rem minmax(0, 1fr);
+  }
+
+  .settings__sidebar {
+    padding-block: 1rem;
+  }
+
+  .settings__children a {
+    padding-block: 0.625rem;
   }
 }
 </style>

@@ -1,10 +1,12 @@
 //! 桌面读写当前游戏的原生配置，前缀管理以已保存的设置及安装登记为准。
 
+mod arguments;
 mod capture;
 mod options;
 mod prefix;
 pub(super) mod profile;
 pub(super) mod runtime;
+pub use runtime::{runtime_query, runtime_worker};
 pub(super) mod session;
 
 use crate::server::{
@@ -18,9 +20,26 @@ use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::{
     ffi::OsString,
+    fs::File,
     io::{self, Read, Write},
     path::Path,
+    time::{Duration, Instant},
 };
+
+/// 编辑请求同时携带原始基线和规范化草稿。持久化仍使用单份配置限额。
+pub const PROFILE_EDIT_LIMIT: usize = 20 * 1024 * 1024;
+
+// 预先验证默认档案、表单协议和环境引用，不创建玩家档案。
+pub(super) fn validate_runtime() -> io::Result<()> {
+    options::template()?;
+    runtime::validate_environment_resources()?;
+    runtime::validate_log_resources()?;
+    let form: Value = crate::distribution::runtime("gameRuntimeForm")?;
+    if form["version"] != 1 || form["panels"].as_array().is_none_or(Vec::is_empty) {
+        return Err(io::Error::other("运行表单 gameRuntimeForm 的协议或分组无效"));
+    }
+    Ok(())
+}
 
 fn registered(db: &Connection, id: &str) -> io::Result<()> {
     // 已登记的启动路径不需要重新解析工作树索引，导入的启动策略随绑定冻结。
@@ -29,17 +48,7 @@ fn registered(db: &Connection, id: &str) -> io::Result<()> {
     if db.query_row(installed, [id], crate::server::database::first_column).map_err(io::Error::other)? {
         return Ok(());
     }
-    let present = match game::worktree_names()? {
-        Some(names) => names.contains_key(id),
-        None => {
-            let sql = "SELECT EXISTS(SELECT 1 FROM game_resources WHERE id=?1)";
-            db.query_row(sql, [id], crate::server::database::first_column).map_err(io::Error::other)?
-        }
-    };
-    if !present {
-        return Err(io::Error::other("找不到此游戏的登记。"));
-    }
-    Ok(())
+    game::require_resource(db, id)
 }
 
 fn prefix_request((db, id): (&Connection, &str), action: &str, input: impl Read) -> io::Result<Value> {
@@ -49,7 +58,7 @@ fn prefix_request((db, id): (&Connection, &str), action: &str, input: impl Read)
     }
     // 与运行或卸载争用同一游戏锁；打开文件管理器时只读取当前路径。
     let _lease = (action != "open-prefix").then(|| guard::game(id)).transpose()?;
-    let options = profile::load(db, id)?.as_ref().map(Options::new).transpose()?.unwrap_or_default();
+    let options = Options::new(&profile::load(db, id)?.unwrap_or_else(|| serde_json::json!({})))?;
     // 路径参数只作比较。文件系统目标始终由当前配置和安装登记解析。
     let mut expected = String::new();
     input.take(16 * 1024).read_to_string(&mut expected)?;
@@ -60,16 +69,15 @@ fn prefix_request((db, id): (&Connection, &str), action: &str, input: impl Read)
 // 草稿只用于只读查询；启动延迟读取保存的配置，先建立同会话采集上下文。
 fn operate((db, id): (&Connection, &str), action: &str, input: impl Read) -> io::Result<Value> {
     match action {
-        "preview" | "paths" => runtime::inspect((db, id), profile::input(input)?, action),
-        _ => saved_configuration((db, id), action, input),
-    }
-}
-
-// 配置和 Prefix 管理只读取已保存的资料，不参与会话调度。
-fn saved_configuration((db, id): (&Connection, &str), action: &str, input: impl Read) -> io::Result<Value> {
-    match action {
-        "read" => Ok(profile::load(db, id)?.unwrap_or(Value::Null)),
-        "save" => profile::save(db, id, profile::input(input)?),
+        "runtime-tokens" => Ok(json!(runtime::argument_tokens()?)),
+        "preview" | "paths" | "import-draft" => profile::query((db, id), action, input),
+        "edit" => profile::edit(db, id, input),
+        "save" | "patch" => {
+            // 两种写入共用输入限额与基本格式校验，局部修改另行校验允许写入的字段。
+            let payload = profile::input(input)?;
+            let submit = if action == "patch" { profile::patch } else { profile::save };
+            submit(db, id, payload)
+        }
         _ => prefix_request((db, id), action, input),
     }
 }
@@ -94,14 +102,14 @@ fn migoto_check(id: &str, input: impl Read) -> io::Result<Value> {
     let database = database::Database::open_read_only_in(&config).map_err(io::Error::other)?;
     let db = database.read_connection().map_err(io::Error::other)?;
     registered(db, id)?;
-    runtime::mod_bridge::check((db, id), profile)
+    runtime::for_game(id, |_| runtime::mod_bridge::check((db, id), profile))
 }
 
 /// 查询与保存共用入口，前缀路径从 stdin 读取。
 pub fn ui_game_profile(args: &[OsString], input: impl Read, out: impl Write) -> io::Result<()> {
     let (action, id, publisher_job) = arguments(args)?;
     match action {
-        "migoto-check" => serde_json::to_writer(out, &migoto_check(id, input)?).map_err(io::Error::from),
+        "loader-check" | "migoto-check" => serde_json::to_writer(out, &migoto_check(id, input)?).map_err(io::Error::from),
         "session" | "stop" => serde_json::to_writer(out, &session_request(action, id, input)?).map_err(io::Error::from),
         _ => registered_request((action, id, publisher_job), input, out),
     }
@@ -109,22 +117,50 @@ pub fn ui_game_profile(args: &[OsString], input: impl Read, out: impl Write) -> 
 
 fn registered_request((action, id, publisher_job): (&str, &str, Option<&str>), input: impl Read, out: impl Write) -> io::Result<()> {
     // 启动与 Prefix 写操作持有布局租约，防止执行期间切换数据根。
-    let _layout = if matches!(action, "launch" | "launch-publisher" | "backup-prefix" | "rebuild-prefix") {
-        let lease = crate::server::filesystem::locations::writer_session()?;
-        UserDirs::current()?.open_data_dir()?;
-        Some(lease)
-    } else {
-        None
+    let (_layout, environment) = match action {
+        "launch" | "launch-publisher" => {
+            let (lease, environment) = launch_resources(id)?;
+            (Some(lease), environment)
+        }
+        "backup-prefix" | "rebuild-prefix" => (Some(writable_layout()?.0), None),
+        _ => (None, None),
     };
     // 登记检查和随后的配置读取使用同一活动数据库，不在命令执行中途重新解析数据根。
     let db = database::for_user()?;
     let conn = db.read_connection().map_err(io::Error::other)?;
     registered(conn, id)?;
-    if matches!(action, "launch" | "launch-publisher") {
-        return runtime::operate((conn, id), publisher_job, out);
+    // 已保存档案按原值读取。首页读图可能独占资源根，但不影响这项配置查询。
+    if action == "read" {
+        return serde_json::to_writer(out, &profile::load(conn, id)?).map_err(io::Error::from);
     }
-    serde_json::to_writer(out, &operate((conn, id), action, input)?)?;
+    if matches!(action, "launch" | "launch-publisher") {
+        return runtime::operate((conn, id), (environment.as_deref(), publisher_job), out);
+    }
+    serde_json::to_writer(out, &runtime::for_game(id, |_| operate((conn, id), action, input))?)?;
     Ok(())
+}
+
+fn writable_layout() -> io::Result<(File, UserDirs)> {
+    let lease = crate::server::filesystem::locations::writer_session()?;
+    let dirs = UserDirs::current()?;
+    dirs.open_data_dir()?;
+    Ok((lease, dirs))
+}
+
+fn launch_resources(id: &str) -> io::Result<(File, Option<String>)> {
+    let deadline = Instant::now() + Duration::from_millis(750);
+    loop {
+        let (layout, dirs) = writable_layout()?;
+        let binding = game::runtime_environment(&dirs.data_dir(), id);
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || !binding.as_ref().is_err_and(|error| error.kind() == io::ErrorKind::WouldBlock) {
+            // 成功时把布局租约交给启动，其他错误或超时保留原始诊断。
+            return binding.map(|environment| (layout, environment));
+        }
+        // 先释放布局，且尚未打开业务库、游戏和 Prefix 租约。下一次重新核验当前根。
+        drop(layout);
+        std::thread::sleep(remaining.min(Duration::from_millis(20)));
+    }
 }
 
 // 检查平台字符串和游戏编号后才打开数据库，避免非法调用触发存储初始化。

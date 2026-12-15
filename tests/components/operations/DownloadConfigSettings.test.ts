@@ -2,8 +2,8 @@ import { ElMessage, ElNotification } from 'element-plus'
 import { createPinia, disposePinia } from 'pinia'
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from 'vitest'
 import { computed, createApp, nextTick, onMounted, ref, useId } from 'vue'
-import schema from '../../../electron/downloads/limits.json' with { type: 'json' }
-import { translate } from '../../../locales/translate.mjs'
+import schema from '../../../src/shared/limits.ts'
+import { translate } from '../../../src/shared/translate.ts'
 import DownloadConfigSettings from '@/components/downloads/DownloadConfigSettings.vue'
 import { useFeedbackNotice } from '@/composables/useFeedbackNotice'
 import { useUiText } from '@/composables/useUiText'
@@ -13,7 +13,7 @@ type DownloadConfig = NonNullable<Window['ssmt4Desktop']>['downloadConfig']
 const { activeTasks, connections, perFile, networkTimeoutSeconds: timeout } = schema.ranges
 const snapshot: DownloadLimits = {
   activeTasks: activeTasks.default, connections: connections.default, perFile: perFile.default, globalBytesPerSecond: '1048576',
-  networkTimeoutSeconds: timeout.default === timeout.max ? timeout.min : timeout.max,
+  proxy: 'system', networkTimeoutSeconds: timeout.default === timeout.max ? timeout.min : timeout.max,
 }
 const t = (key: string) => translate('zh-CN', key)
 
@@ -113,6 +113,31 @@ test('无效限速在表单提交入口被拒绝，不写入宿主', async () =>
   expect(save).not.toHaveBeenCalled()
 })
 
+test('并发冲突由宿主回执标出，修改连接数后可重试', async () => {
+  // 使用任意宿主文案，只有结构化原因才应标出并发输入项。
+  const save = vi.fn<DownloadConfig['save']>().mockResolvedValueOnce({
+    error: 'host refused', operationId: 'cafe-1-2', errorCode: 'DOWNLOAD_TASKS_EXCEED_CONNECTIONS',
+  }).mockImplementationOnce(async value => value)
+  const { form, input } = mountSettings({ read: async () => snapshot, save })
+  await vi.waitFor(() => expect(form()).not.toBeNull())
+  const submit = form()!.querySelector<HTMLButtonElement>('button[type="submit"]')!
+  const count = input('activeTasks')
+  const activeTasks = snapshot.connections + 1
+  await enter(count, String(activeTasks))
+  submit.click()
+  expect(save).toHaveBeenCalledExactlyOnceWith({ ...snapshot, activeTasks })
+  await vi.waitFor(() => expect(document.getElementById('download-error')?.textContent)
+    .toBe(t('download.config.validation.activeTasksExceedConnections') + ' [诊断 cafe-1-2]'))
+  expect(count.getAttribute('aria-invalid')).toBe('true')
+  expect(count.value).toBe(String(activeTasks))
+  expect(submit.disabled).toBe(true)
+  // 修改关联项撤销旧提示，不能用失败回执覆盖尚未保存的草稿。
+  await enter(input('connections'), String(activeTasks))
+  expect(submit.disabled).toBe(false)
+  submit.click()
+  await vi.waitFor(() => expect(save).toHaveBeenLastCalledWith({ ...snapshot, activeTasks, connections: activeTasks }))
+})
+
 test.each(['zh-CN', 'en'])('网络超时越界时显示完整的 %s 范围提示且不提交', async (locale) => {
   const localized = (key: string, params?: Record<string, string | number>) => translate(locale, key, params)
   vi.stubGlobal('useUiText', () => localized)
@@ -184,4 +209,39 @@ test('下载设置已写入但未能同步时重新读取，不显示保存成�
   expect(document.body.textContent).not.toContain(t('download.config.saved'))
   expect(read).toHaveBeenCalledTimes(2)
   expect(save).toHaveBeenCalledOnce()
+})
+
+test('系统代理默认隐藏地址，手动代理校验后才可保存，切回直连不保留地址', async () => {
+  const save = vi.fn<DownloadConfig['save']>().mockImplementation(async value => value)
+  const { root, form, input } = mountSettings({ read: async () => snapshot, save })
+  await vi.waitFor(() => expect(form()).not.toBeNull())
+  const mode = root.querySelector<HTMLSelectElement>('#download-proxy')!
+  const submit = root.querySelector<HTMLButtonElement>('button[type="submit"]')!
+  // 系统代理只从启动环境读取，界面不展示或推测它的地址。
+  expect(mode.value).toBe('system')
+  expect(input('proxyAddress')).toBeNull()
+  mode.value = 'custom'
+  mode.dispatchEvent(new Event('change'))
+  await nextTick()
+  // 刚切换到自定义时应等用户输入，不能在空地址上立即弹错误通知。
+  expect(submit.disabled).toBe(true)
+  expect(input('proxyAddress').getAttribute('aria-invalid')).toBe('false')
+  // 从粘贴内容中误带的凭据不能进入 IPC 和持久化配置。
+  await enter(input('proxyAddress'), 'http://user:password@localhost:8080')
+  expect(submit.disabled).toBe(true)
+  expect(input('proxyAddress').getAttribute('aria-invalid')).toBe('true')
+  expect(save).not.toHaveBeenCalled()
+  const proxy = 'http://127.0.0.1:8080'
+  await enter(input('proxyAddress'), proxy)
+  submit.click()
+  await vi.waitFor(() => expect(mode.disabled).toBe(false))
+  expect(save).toHaveBeenCalledWith({ ...snapshot, proxy })
+  expect(input('proxyAddress').value).toBe(proxy)
+  // 手填地址已经成功保存过，切回直连后回执不应再携带该地址。
+  mode.value = 'direct'
+  mode.dispatchEvent(new Event('change'))
+  await nextTick()
+  expect(input('proxyAddress')).toBeNull()
+  submit.click()
+  expect(save).toHaveBeenLastCalledWith({ ...snapshot, proxy: 'direct' })
 })

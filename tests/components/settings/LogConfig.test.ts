@@ -3,13 +3,20 @@ import { nextTick } from 'vue'
 import LogConfig from '@/components/settings/diagnostics/LogConfig.vue'
 import { mountSurface } from '../support/mount'
 import type { IpcFailure, StorageSnapshot } from '@/desktop/bridge'
-import type { LogStoragePolicy } from '@/shared/diagnostics/log-storage'
+import type { LogStoragePolicy } from '@/shared/diagnostics/logStorage'
 import { failure, notice, t } from './fixtures'
 
 const savedPolicy: LogStoragePolicy = {
   // 从合法的不轮转策略开始，打开压缩后才触发字段间约束。
   enabled: true, compress: false, rawGameCapture: false, maxFileMiB: 0, maxFileAgeSeconds: 90,
   maxSessionMiB: 0, maxTotalMiB: 2048, maxFiles: 12, maxDays: 1,
+}
+
+const formSnapshot = {
+  policy: savedPolicy,
+  // 故意让单文件上限和默认发布版本不同，验证表单只用宿主交付的限制。
+  limits: { maxFileMiB: 37, maxFileAgeSeconds: 3600, maxSessionMiB: 1024, maxFiles: 128, maxTotalMiB: 4096, maxDays: 30 },
+  minCompressedFileMiB: 1,
 }
 
 type StorageBridge = NonNullable<Window['ssmt4Desktop']>['storage']
@@ -22,7 +29,7 @@ const state: StorageSnapshot = {
 
 async function mountSettings(storage?: StorageBridge) {
   const pending = Promise.withResolvers<IpcFailure | null>()
-  const storagePolicy = vi.fn().mockResolvedValue(savedPolicy)
+  const storagePolicy = vi.fn().mockResolvedValue(formSnapshot)
   // 写者可以拒绝保存，也可以返回与发出的草稿不同的权威快照。
   const setStoragePolicy = vi.fn().mockReturnValueOnce(pending.promise)
     .mockResolvedValueOnce({ ...savedPolicy, compress: true, rawGameCapture: true, maxFileMiB: 32 })
@@ -37,7 +44,7 @@ async function mountSettings(storage?: StorageBridge) {
 
 test('压缩需要单文件上限；保存失败保留草稿，重试后显示写者快照', async () => {
   const storage = vi.fn<StorageBridge>().mockResolvedValue({ state })
-  const { root, pending, setStoragePolicy, write } = await mountSettings(storage)
+  const { root, pending, storagePolicy, setStoragePolicy, write } = await mountSettings(storage)
   const form = await vi.waitFor(() => {
     const form = root.querySelector('form')
     expect(form).not.toBeNull()
@@ -45,6 +52,7 @@ test('压缩需要单文件上限；保存失败保留草稿，重试后显示�
   })
   await vi.waitFor(() => expect(root.querySelector('.log-directory__path bdi')?.textContent).toBe(active.logs))
   expect(storage).toHaveBeenCalledExactlyOnceWith('read')
+  expect(storagePolicy).toHaveBeenCalledExactlyOnceWith('form')
   const compress = form.querySelector<HTMLInputElement>('[name="compress"]')!
   const raw = form.querySelector<HTMLInputElement>('[name="rawGameCapture"]')!
   const size = form.querySelector<HTMLInputElement>('[name="maxFileMiB"]')!
@@ -68,6 +76,12 @@ test('压缩需要单文件上限；保存失败保留草稿，重试后显示�
     message: '启用压缩前，请设置大于 0 的单文件轮转大小。',
   })))
 
+  expect(size.max).toBe('37')
+  size.value = '38'
+  size.dispatchEvent(new Event('input', { bubbles: true }))
+  await nextTick()
+  expect(size.getAttribute('aria-invalid')).toBe('true')
+  expect(save.disabled).toBe(true)
   size.value = '16'
   size.dispatchEvent(new Event('input', { bubbles: true }))
   await nextTick()
@@ -126,6 +140,26 @@ test.each([
   expect(setStoragePolicy).toHaveBeenCalledExactlyOnceWith({ ...savedPolicy, maxFileMiB: 16 })
   // 只读拒绝没有发布可复核；复读会丢失用户原本可在恢复可写后重试的草稿。
   expect(storagePolicy).toHaveBeenCalledTimes(reads)
+})
+
+test('旧版日志桥仅返回策略时仍可编辑，页面不猜测写者的配额', async () => {
+  const storagePolicy = vi.fn().mockResolvedValue(savedPolicy)
+  const setStoragePolicy = vi.fn().mockResolvedValue({ ...savedPolicy, maxFileMiB: 1 })
+  const { root } = await mountSurface(LogConfig, { globals: { ssmt4Diagnostics: { storagePolicy, setStoragePolicy } } })
+  const size = await vi.waitFor(() => {
+    const input = root.querySelector<HTMLInputElement>('[name="maxFileMiB"]')
+    expect(input).not.toBeNull()
+    return input!
+  })
+  // 范围提示不存在时，读屏器也不应引用未挂载的元素。
+  expect(size.max).toBe('')
+  expect(size.hasAttribute('aria-describedby')).toBe(false)
+  // 只有设置项自身可以回传，旧写者也不会收到它无法识别的元数据。
+  size.value = '1'
+  size.dispatchEvent(new Event('input', { bubbles: true }))
+  await nextTick()
+  root.querySelector<HTMLButtonElement>('#log-storage-save')!.click()
+  await vi.waitFor(() => expect(setStoragePolicy).toHaveBeenCalledExactlyOnceWith({ ...savedPolicy, maxFileMiB: 1 }))
 })
 
 test('浏览器预览不展示本机日志目录或桌面查看入口', async () => {

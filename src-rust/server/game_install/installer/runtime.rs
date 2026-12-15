@@ -2,7 +2,7 @@
 
 use super::hex;
 use crate::UiIssue;
-use crate::server::proton::installer_runtimes;
+use crate::server::{game_launch::runtime::installer_policy, proton::installer_runtimes};
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -31,12 +31,14 @@ fn executable(p: &Path) -> bool {
 pub(super) fn candidates() -> io::Result<Vec<Runtime>> {
     let mut seen = HashSet::new();
     let mut items = Vec::new();
-    for (p, name) in installer_runtimes()? {
+    let kind = installer_policy()?.component()?;
+    let entry = kind.executable().ok_or_else(|| io::Error::other("安装运行环境缺少可执行入口"))?;
+    for (p, name) in installer_runtimes(kind)? {
         // 热拔插的外部运行时不再可用；别名或非 UTF-8 的显示形式不影响选中身份。
         let Ok(actual) = p.canonicalize() else {
             continue;
         };
-        if !executable(&actual.join("proton")) || !seen.insert(actual.clone()) {
+        if !executable(&actual.join(entry)) || !seen.insert(actual.clone()) {
             continue;
         }
         // 路径的原始字节绑定选择键，避免有损展示拼写把两个路径折叠到一个身份。
@@ -77,13 +79,15 @@ pub(super) fn launcher() -> io::Result<PathBuf> {
     if !graphical() {
         return Err(unavailable("DOWNLOAD_NO_GRAPHICAL_SESSION", "无可连接的图形会话，无法显示安装向导"));
     }
-    let path = env::var_os("PATH").ok_or_else(|| unavailable("DOWNLOAD_MISSING_PATH", "PATH 未设置，找不到 umu-run"))?;
+    let policy = installer_policy()?;
+    let name = &policy.launcher;
+    let path = env::var_os("PATH").ok_or_else(|| unavailable("DOWNLOAD_MISSING_PATH", "PATH 未设置，无法解析安装环境工具"))?;
     // 相对 PATH 不能在切换到含第三方文件的介质目录后生效。
     env::split_paths(&path)
         .filter(|dir| dir.is_absolute())
-        .map(|dir| dir.join("umu-run"))
+        .map(|dir| dir.join(name))
         .find(|p| executable(p))
-        .ok_or_else(|| unavailable("DOWNLOAD_NO_UMU", "本机未找到可执行的 umu-run"))?
+        .ok_or_else(|| unavailable("DOWNLOAD_NO_UMU", "本机未找到资源声明的安装环境工具"))?
         .canonicalize()
 }
 

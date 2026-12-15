@@ -14,7 +14,11 @@ use std::{
 
 fn lock(directory: &File, kind: Kind) -> io::Result<()> {
     directory.try_lock().map_err(|error| match error {
-        TryLockError::WouldBlock => io::Error::new(io::ErrorKind::WouldBlock, format!("另一个 {} 操作正在进行", kind.label())),
+        TryLockError::WouldBlock => {
+            let issue = crate::UiIssue::new("VERSION_LIBRARY_BUSY", format!("另一个 {} 操作正在进行", kind.label()))
+                .param("kind", kind.label().into());
+            io::Error::new(io::ErrorKind::WouldBlock, issue)
+        }
         TryLockError::Error(error) => error,
     })
 }
@@ -37,9 +41,9 @@ pub(super) struct CacheLease {
 impl CacheLease {
     pub(super) fn acquire(cache: &Path, kind: Kind) -> io::Result<Self> {
         let data = cache.parent().ok_or_else(|| io::Error::other("缓存缺少数据根"))?;
-        let directory = layout::root_dir(&open_existing(data)?, kind.label())?;
+        let directory = layout::root_dir(&open_existing(data)?, kind.installed_directory())?;
         lock(&directory, kind)?;
-        let held = Self { path: data.join(kind.label()), directory };
+        let held = Self { path: data.join(kind.installed_directory()), directory };
         held.attached()?;
         Ok(held)
     }
@@ -60,22 +64,26 @@ pub(super) struct Legacy {
 impl Legacy {
     fn lock_existing(library: &Library, parent: File, mut path: PathBuf) -> io::Result<Option<Self>> {
         let kind = library.kind;
+        // 新类别可继续用持久标识作目录名，此时没有需要独立锁定的旧根。
+        if kind.id() == kind.installed_directory() {
+            return Ok(None);
+        }
         // 仅 ENOENT 代表全新布局；不可读目录、链接和大小写别名不能当作空旧根。
-        let directory = match layout::root_dir(&parent, kind.directory()) {
+        let directory = match layout::root_dir(&parent, kind.id()) {
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             found => found?,
         };
         // 若旧名称实际是发布根或新根的别名，不能再取第二把锁，更不能在释放时 rmdir。
         layout::distinct(&directory, &library.published_root)?;
         lock(&directory, kind)?;
-        path.push(kind.directory());
+        path.push(kind.id());
         Ok(Some(Self { path, directory, parent, kind }))
     }
 
     fn prune(&self) -> io::Result<()> {
         attached(&self.path, &self.directory)?;
         // rmdir 由内核原子检查是否为空；暂停正文、未识别的缓存和手工安装一律不动。
-        match unlinkat(&self.parent, self.kind.directory(), AtFlags::REMOVEDIR) {
+        match unlinkat(&self.parent, self.kind.id(), AtFlags::REMOVEDIR) {
             Ok(()) => self.parent.sync_all(),
             Err(Errno::NOTEMPTY | Errno::EXIST | Errno::BUSY) => Ok(()),
             Err(error) => Err(error.into()),
@@ -87,22 +95,28 @@ impl Drop for Legacy {
     fn drop(&mut self) {
         // 清理不是发布的提交点。同步失败不改变下载结果，下次取得锁时仍可再试。
         if let Err(error) = self.prune() {
-            crate::logging::business::recovery(self.kind.directory(), None, &format!("整理旧工作目录失败：{error}"));
+            crate::logging::business::recovery(self.kind.id(), None, &format!("整理旧工作目录失败：{error}"));
         }
     }
 }
 
 impl Library {
-    pub(super) fn lock(kind: Kind) -> io::Result<Self> {
+    pub(super) fn lock_published(kind: Kind) -> io::Result<(Self, File, PathBuf)> {
         let lease = crate::server::filesystem::locations::writer_session()?;
         let dirs = UserDirs::current()?;
         let data = dirs.open_data_dir()?;
         dirs.open_config_dir(&data)?;
-        let published_root = open_child(&data, Path::new(kind.label()))?;
+        let published_root = open_child(&data, Path::new(kind.installed_directory()))?;
         data.sync_all()?;
         lock(&published_root, kind)?;
         let root = dirs.data_dir();
-        let mut library = Self { published_path: root.join(kind.label()), published_root, kind, legacy: None, _layout: lease };
+        let library = Self { published_path: root.join(kind.installed_directory()), published_root, kind, legacy: None, _layout: lease };
+        library.roots_attached()?;
+        Ok((library, data, root))
+    }
+
+    pub(super) fn lock(kind: Kind) -> io::Result<Self> {
+        let (mut library, data, root) = Self::lock_published(kind)?;
         // 已存在的旧库也需持锁再迁移；下载缓存不参与类别间互斥。
         library.legacy = Legacy::lock_existing(&library, data, root)?;
         library.roots_attached()?;

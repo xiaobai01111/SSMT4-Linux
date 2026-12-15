@@ -28,6 +28,7 @@ function openPreview(root: ParentNode) {
 async function mountLaunch(draft: Partial<GameLaunch>, target: {
   gameId: string, installation?: GameInstallStatus['installed'], imported?: GameInstallStatus['imported'],
 } = { gameId: 'game' }) {
+  // 保留完整的初始启动配置，验证预览与下载不会顺带分配或启用加载器。
   const launch = ref({ ...launchDefaults(), ...draft })
   const runtime = runtimeDefaults()
   // 用共享桌面挂载清理进度通知，同时保留父级接收的真实草稿。
@@ -159,7 +160,7 @@ test('已上线的安装回执决定启动器指南、自动路径和手选程�
   const preview = vi.fn().mockResolvedValue({ value: { command: '' } })
   const chooseGamePath = vi.fn().mockResolvedValue({ status: 'selected', path: manualExecutable })
   const migoto = { read: vi.fn().mockResolvedValue({ importers: [{ gameId: guidedGame.gameId, taskId: guidedInstall.jobId }] }) }
-  vi.stubGlobal('ssmt4Desktop', { chooseGamePath, gameProfiles: { paths, preview }, migoto })
+  vi.stubGlobal('ssmt4Desktop', { chooseGamePath, gameProfiles: { paths, preview }, modManagement: migoto })
   const { root, launch } = await mountLaunch({}, guidedGame)
   const guide = requiredElement(root, '.launcher-guide')
   expect(guide.querySelector('h3')?.textContent).toBe(`官方启动器 · ${prefixLauncher.name}`)
@@ -172,8 +173,8 @@ test('已上线的安装回执决定启动器指南、自动路径和手选程�
   const cwdInput = field<HTMLInputElement>(root, 'game.launch.cwd')
   expect(programInput.placeholder).toBe(t('game.launch.prefixLauncher.autoExecutable'))
   expect(programInput.value).toBe('')
-  await vi.waitFor(() => expect(requiredElement<HTMLInputElement>(root, 'input[aria-describedby][type="checkbox"]').disabled).toBe(false))
-  expect(root.textContent).toContain(t('game.launch.prefixLauncher.migoto'))
+  await vi.waitFor(() => expect(root.textContent).toContain(t('game.launch.prefixLauncher.migoto')))
+  expect(requiredElement(root, '.loader-settings').getAttribute('href')).toBe('/settings?section=mod-management&game=' + guidedGame.gameId)
 
   // 先等待已登记目录的缺省值，不能把自动路径当作用户选中的程序保存。
   await vi.advanceTimersByTimeAsync(200)
@@ -236,17 +237,16 @@ test.each([
   { name: '权限被拒绝', imported: { state: 'accessDenied' }, hint: 'game.import.accessDeniedHint' },
   { name: '状态未知', imported: { state: 'unknown' }, hint: 'game.import.unknownHint' },
   { name: '启动器离线', imported: {}, online: false, hint: 'game.launch.migotoUnavailable' },
-  { name: '同任务可用入口', imported: {}, enabled: true, hint: 'game.launch.prefixLauncher.migoto' },
-] as const)('C: 仅在启动器及同任务游戏入口可用时可启用 3DMigoto（$name）', async (row) => {
+  { name: '同任务可用入口', imported: {}, hint: 'game.launch.prefixLauncher.migoto' },
+] as const)('C: 启动表单沿用启动器和关联状态提示，只能前往设置管理加载器（$name）', async (row) => {
   const installation = { ...guidedInstall, entryInPrefix: true as const, online: 'online' in row ? row.online : true }
   const imported = row.imported && { ...importedDirectory, jobId: installation.jobId, associated: true, ...row.imported }
   const migoto = { read: vi.fn().mockResolvedValue({ importers: [{ gameId: guidedGame.gameId, taskId: installation.jobId }] }) }
-  vi.stubGlobal('ssmt4Desktop', { migoto })
+  vi.stubGlobal('ssmt4Desktop', { modManagement: migoto })
   const { root } = await mountLaunch({}, { gameId: guidedGame.gameId, installation, imported })
-  // 提示和开关状态同时变化；光清除旧的不支持提示仍不够。
-  const toggle = requiredElement<HTMLInputElement>(root, 'input[aria-describedby][type="checkbox"]')
   await vi.waitFor(() => expect(root.textContent).toContain(t(row.hint)))
-  expect(toggle.disabled).toBe(!('enabled' in row))
+  expect(root.querySelector('input[aria-describedby][type="checkbox"]')).toBeNull()
+  expect(requiredElement(root, '.loader-settings').getAttribute('href')).toBe('/settings?section=mod-management&game=' + guidedGame.gameId)
 })
 
 test('外部源离线时不显示自动入口，仍可打开独立的私有 Prefix', async () => {

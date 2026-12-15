@@ -33,8 +33,8 @@ function makeDesktop() {
     // 主机信息失败不会把可核验的单项依赖变成缺失。
     systemInfo: async () => null, systemDependencies: vi.fn().mockReturnValueOnce(dependencies.promise).mockResolvedValue({ umu: 'unavailable' }),
     resourceCheck: vi.fn().mockResolvedValue({ directory: resource, sources: [{ id: 'worktree', name: '本地资源工作树' }], preview: null }),
-    proton: { local: async () => ({ value: { versions: [], directory: `${data}/Proton`, warnings: [] } }), remote: vi.fn() },
-    versionCheck: vi.fn().mockResolvedValue({ report: { worktree: true, sources: [{ release: { status: 'current' } }] } }),
+    versions: { local: async () => ({ value: { versions: [], directory: `${data}/Proton`, warnings: [] } }), remote: vi.fn() },
+    versionCheck: vi.fn().mockResolvedValue({ report: { worktree: true, recommendedIndex: 0, sources: [{ release: { status: 'current' } }] } }),
     downloads: { list: vi.fn().mockResolvedValue({ value: { items: [], nextCursor: null, historyRevision: '1' } }) },
   }
   return { desktop, dependencies, startupReport }
@@ -122,7 +122,7 @@ test('完成前保留真实检测和延期结果，保存失败不放行；收�
   expect(root.querySelector('.report')?.textContent).toContain('稍后配置')
   expect(root.querySelector('.report + aside')?.textContent).toContain(target)
   expect(setStoragePolicy).toHaveBeenCalledWith({ ...logPolicy, enabled: false })
-  expect(desktop.proton.remote).not.toHaveBeenCalled()
+  expect(desktop.versions.remote).not.toHaveBeenCalled()
   expect(desktop.versionCheck).not.toHaveBeenCalled()
 
   // 第一次完成请求收到了 started 回执，证明不能仅凭请求成功解锁。

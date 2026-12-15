@@ -9,23 +9,24 @@ import 'daisyui/components/toggle.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import GameEditorSection from '@/components/games/profile/GameEditorSection.vue'
 import GamePathInput from '@/components/games/GamePathInput.vue'
+import GameEntryConflict from '@/components/games/GameEntryConflict.vue'
 import GamePrefixSettings from '@/components/games/profile/GamePrefixSettings.vue'
-import MigotoEnableDialog from '@/components/games/MigotoEnableDialog.vue'
-import { steamDeckEnvironment, useGameRulesPreview } from '@/composables/games/useGameRulesPreview'
+import { useGameRulesPreview } from '@/composables/games/useGameRulesPreview'
 import type { GameInstallStatus } from '@/desktop/bridge'
 import { gameImportIssue } from '@/features/games/error'
-import type { GameLaunch, MigotoMode } from '@/features/games/launch'
+import type { GameLaunch } from '@/features/games/launch'
 import { migotoImporterLabel, migotoTargetIssue } from '@/features/games/migoto'
 import type { GameProfile } from '@/features/games/profile'
 import type { MigotoSnapshot } from '@/features/mods/migoto'
-import type { GameRuntime } from '@/features/games/runtime'
+import { runtimeProtocol, type GameRuntime } from '@/features/games/runtime'
+import { defaultArgumentTokens } from '@/shared/runtimeDeclarations'
 import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
 
 const props = defineProps<{
   gameId?: string, installation?: GameInstallStatus['installed'], imported?: GameInstallStatus['imported'], runtime: GameRuntime, synchronized: boolean,
   info: GameProfile['info']
 }>()
-const emit = defineEmits<{ receipt: [text: string] }>()
+const emit = defineEmits<{ receipt: [text: string], restoreEntry: [] }>()
 const model = defineModel<GameLaunch>({ required: true })
 const t = useUiText()
 const standalone = computed(() => props.imported?.associated === false ? props.imported : undefined)
@@ -47,7 +48,8 @@ async function downloadLauncherInstaller() {
   downloadingInstaller.value = true
   try {
     const job = await jobs.enqueueLauncherInstaller(gameId, installation.jobId)
-    if (job?.kind === 'launcherInstaller') installerDestination.value = { installationJobId: installation.jobId, path: job.destinationPath }
+    if (job?.kind === 'launcherInstaller' && 'destinationPath' in job && typeof job.destinationPath === 'string')
+      installerDestination.value = { installationJobId: installation.jobId, path: job.destinationPath }
   } finally {
     downloadingInstaller.value = false
   }
@@ -55,9 +57,8 @@ async function downloadLauncherInstaller() {
 
 const migotoGames = shallowRef<MigotoSnapshot['importers']>([])
 const importer = computed(() => migotoGames.value.find(entry => entry.gameId === props.gameId))
-const migotoIssue = computed(() => props.runtime.mode !== 'proton' ? 'game.launch.migotoUnavailable'
+const migotoIssue = computed(() => runtimeProtocol(props.runtime) !== 'windows' ? 'game.launch.migotoUnavailable'
   : migotoTargetIssue(props.installation, props.imported, importer.value?.taskId))
-const migotoAvailable = computed(() => !migotoIssue.value && Boolean(importer.value))
 const migotoHint = computed(() => {
   if (migotoIssue.value) return t(migotoIssue.value)
   if (!importer.value) return t('game.launch.migotoUnsupported')
@@ -66,33 +67,30 @@ const migotoHint = computed(() => {
 })
 onMounted(async () => {
   // 支持关系从当前资源登记读取，不根据游戏名称或可执行文件名推断。
-  const snapshot = await window.ssmt4Desktop?.migoto?.read().catch(() => undefined)
+  const snapshot = await window.ssmt4Desktop?.modManagement?.read().catch(() => undefined)
   if (snapshot && !('error' in snapshot)) migotoGames.value = snapshot.importers
 })
-const migotoHelpId = useId()
-const enabling = ref(false)
-watch([() => props.gameId, () => importer.value?.taskId, migotoAvailable], () => { enabling.value = false })
-const checkProfile = computed(() => ({ info: props.info, launch: model.value, runtime: props.runtime }))
 
-function toggleMigoto(event: Event) {
-  const input = event.currentTarget as HTMLInputElement
-  if (!input.checked) model.value.migotoEnabled = false
-  else {
-    input.checked = model.value.migotoEnabled
-    if (migotoAvailable.value) enabling.value = true
-  }
-}
-
-function enableMigoto(mode: MigotoMode) {
-  if (migotoAvailable.value) model.value = { ...model.value, migotoMode: mode, migotoEnabled: true }
-}
-
-const paths = useGameLaunchPaths(() => ({
+const { paths, conflict } = useGameLaunchPaths(() => ({
   gameId: props.gameId, installation: props.installation, imported: standalone.value,
   executable: entryInPrefix.value ? '' : model.value.executable, mode: props.runtime.mode,
   prefix: prefixLauncher.value || standalone.value ? model.value.prefix : undefined,
 }))
-const placeholders = ['%command%', '${GAME_DIR}', '${PREFIX}', '${PROTON_DIR}', '${DXVK_DIR}', '${VKD3D_DIR}']
+const placeholders = shallowRef<string[]>(defaultArgumentTokens)
+const tokenFailure = ref(false)
+watch(() => props.gameId, async (id, _, onCleanup) => {
+  let current = true
+  onCleanup(() => { current = false })
+  placeholders.value = defaultArgumentTokens
+  tokenFailure.value = false
+  const read = import.meta.client ? window.ssmt4Desktop?.gameProfiles?.runtimeTokens : undefined
+  if (!id || !read) return
+  placeholders.value = []
+  const reply = await read(id).catch(() => undefined)
+  if (!current) return
+  if (reply && 'value' in reply) placeholders.value = reply.value
+  else if (window.ssmt4Desktop?.gameProfiles?.runtimeTokens) tokenFailure.value = true
+}, { immediate: true })
 // 独立安装的 C: 启动器不需要访问关联正文即可预览。
 const previewIssue = computed(() => entryInPrefix.value ? undefined : gameImportIssue(props.imported?.state))
 const { command, error, pending } = useGameCommandPreview(() => ({
@@ -136,6 +134,7 @@ function rowId(row: GameLaunch['env'][number]) {
 
 <template>
   <div class="launch-page">
+    <GameEntryConflict v-if="conflict" :conflict="conflict" @restore="emit('restoreEntry')" />
     <section v-if="prefixLauncher" class="card card-border launch-panel launcher-guide" :aria-labelledby="launcherGuideId">
       <h3 :id="launcherGuideId">{{ launcherTitle }}</h3>
       <dl class="editor-help">
@@ -158,8 +157,6 @@ function rowId(row: GameLaunch['env'][number]) {
         </li>
         <li>
           {{ t('game.launch.prefixLauncher.install') }}
-          <p>{{ t('game.launch.prefixLauncher.umuExample') }}</p>
-          <code class="technical" dir="ltr">WINEPREFIX='/path/to/prefix' PROTONPATH='/path/to/proton-directory' umu-run '/path/to/installer.exe'</code>
         </li>
         <li>
           {{ t('game.launch.prefixLauncher.executable') }}
@@ -182,6 +179,9 @@ function rowId(row: GameLaunch['env'][number]) {
             <GamePathInput v-model="model.cwd" :label="t('game.launch.cwd')" kind="directory" :show-picker="model.systemPicker"
               :default-path="paths?.cwd" :default-label="t('game.launch.autoPath')" />
           </div>
+          <p v-if="!entryInPrefix && !prefixLauncher && !imported?.prefixLauncher && (installation || imported)" class="editor-help">
+            {{ t('game.launch.relativeEntryHint') }}
+          </p>
           <p class="editor-help">{{ t('game.launch.gameDirHint') }}</p>
           <p v-if="appliedRules?.launcher" class="editor-help">
             <span class="badge badge-ghost badge-sm">{{ t('game.rules.launcher') }}</span>
@@ -198,20 +198,20 @@ function rowId(row: GameLaunch['env'][number]) {
         <div class="card card-border launch-panel">
           <label class="editor-field">{{ t('game.launch.args') }}
             <input ref="argsInput" v-model="model.args" type="text" class="input input-sm technical" dir="ltr"
-              :placeholder="prefixLauncher ? 'mangohud %command%' : 'mangohud %command% -windowed'" @focus="usedArgsInput = true" />
+              placeholder="%command%" @focus="usedArgsInput = true" />
           </label>
         </div>
 
         <div class="card card-border launch-panel">
-          <label class="panel-toggle">
-            <span>{{ t('game.launch.migotoEnabled') }}</span>
+          <div class="panel-toggle">
+            <span>{{ t('settings.navigation.modManagement') }}</span>
             <span v-if="model.migotoEnabled">{{ migotoImporterLabel(model.migotoMode, importer) }}</span>
-            <input :checked="model.migotoEnabled" class="toggle toggle-sm" type="checkbox"
-              :disabled="!migotoAvailable && !model.migotoEnabled" :aria-describedby="migotoHelpId" @change="toggleMigoto" />
-          </label>
-          <p :id="migotoHelpId" class="editor-help">{{ migotoHint }}</p>
-          <MigotoEnableDialog v-if="enabling && gameId && migotoAvailable && importer" :game-id="gameId" :profile="checkProfile"
-            :importer="importer" @confirm="enableMigoto" @closed="enabling = false" />
+            <NuxtLink v-if="gameId && synchronized" class="btn btn-sm loader-settings"
+              :to="{ name: 'settings', query: { section: 'mod-management', game: gameId } }">
+              {{ t('mods.settings.openMigotoManager') }}
+            </NuxtLink>
+          </div>
+          <p class="editor-help">{{ migotoHint }}</p>
         </div>
 
         <div class="card card-border launch-list">
@@ -220,7 +220,8 @@ function rowId(row: GameLaunch['env'][number]) {
               <span class="collapse-label">{{ t('game.launch.insertToken') }}</span>
             </summary>
             <div class="collapse-content">
-              <div class="token-tray" role="group" :aria-label="t('game.launch.insertToken')">
+              <p v-if="tokenFailure" class="editor-help" role="alert">{{ t('game.profile.readFailed') }}</p>
+              <div v-else-if="placeholders.length" class="token-tray" role="group" :aria-label="t('game.launch.insertToken')">
                 <div class="token-list">
                   <button v-for="token in placeholders" :key="token" type="button" class="btn btn-xs token-btn technical" @click="insertToken(token)">{{ token }}</button>
                 </div>
@@ -265,10 +266,11 @@ function rowId(row: GameLaunch['env'][number]) {
             <AppIcon name="plus" />{{ t('game.launch.addVariable') }}
           </button>
         </div>
-        <div v-if="appliedRules?.steamDeck" class="env-list">
+        <p v-if="appliedRules?.launchEnvironmentError" class="editor-help" role="alert">{{ t(appliedRules.launchEnvironmentError) }}</p>
+        <div v-if="appliedRules?.launchEnvironment?.length" class="env-list">
           <p class="editor-help">{{ t('game.rules.injectedEnvironment') }}</p>
           <ul class="env-list">
-            <li v-for="(value, key) in steamDeckEnvironment" :key="key" class="variable-row">
+            <li v-for="{ key, value } in appliedRules.launchEnvironment" :key="key" class="variable-row">
               <bdi class="technical">{{ key }}={{ value }}</bdi>
               <span v-if="model.env.some(row => row.key === key)" class="badge badge-ghost badge-sm">{{ t('game.rules.overriddenByCustom') }}</span>
             </li>

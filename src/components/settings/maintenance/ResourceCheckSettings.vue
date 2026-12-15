@@ -9,14 +9,49 @@ import 'daisyui/components/progress.css'
 import 'daisyui/components/table.css'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
+import type { RuntimeUpdate, RuntimeUpdateAction } from '@/desktop/resourceUpdates'
 import { showNotification } from '@/features/feedback/notifications'
 import { resourceRows, rowSummary, statusKey, statusTone } from './resourceRows'
 
 const t = useUiText()
 const bridge = import.meta.client ? window.ssmt4Desktop?.resourceCheck : undefined
+const runtimeUpdates = import.meta.client ? window.ssmt4Desktop?.runtimeUpdates : undefined
+const runtime = shallowRef<RuntimeUpdate>()
+const runtimeBusy = ref(false)
+const runtimeError = ref('')
+const runtimeVersionLabel = computed(() => {
+  if (runtime.value?.status.verified === false) return 'resource.runtime.bundledVersion'
+  return runtime.value?.status.restart ? 'resource.runtime.selectedVersion' : 'resource.localVersion'
+})
+
+async function updateRuntime(action: RuntimeUpdateAction) {
+  if (!runtimeUpdates || runtimeBusy.value) return
+  runtimeBusy.value = true
+  runtimeError.value = ''
+  // 主进程在检测或写入开始时撤下旧票据。页面继续展示本机状态和离线回滚资格。
+  if (action !== 'status' && runtime.value?.preview) runtime.value = { status: runtime.value.status }
+  try {
+    const reply = await runtimeUpdates(action)
+    if (reply && 'status' in reply) {
+      runtime.value = reply
+      // 手动切换使普通更新的旧比较失效，同版变更也必须重新核对本机选择。
+      if (bridge && (action === 'apply' || action === 'rollback')) await run('read')
+    } else runtimeError.value = reply?.error || t('resource.runtime.failed')
+  } catch {
+    runtimeError.value = t('resource.runtime.failed')
+  } finally {
+    runtimeBusy.value = false
+  }
+}
+
 const store = useResourceCheckStore()
 const { state, active, readFailure, comparison, finished, total, current } = storeToRefs(store)
 const { run } = store
+
+// 普通更新同样可能切换运行声明，重新获取可回滚状态并撤下任何独立预览。
+watch(state, (report) => {
+  if (report?.restartRequired) void updateRuntime('status')
+})
 
 const preview = computed(() => state.value?.preview ?? comparison.value)
 const summary = computed(() => {
@@ -44,8 +79,9 @@ const count = computed(() => {
 })
 useInitialPageLoad(() => active.value === 'read')
 onMounted(() => {
+  if (runtimeUpdates) void updateRuntime('status')
   if (bridge) void run('read')
-  else showNotification('info', t('resource.title'), t('resource.desktopOnly'))
+  else if (!runtimeUpdates) showNotification('info', t('resource.title'), t('resource.desktopOnly'))
 })
 </script>
 
@@ -53,20 +89,45 @@ onMounted(() => {
   <SettingsForm class="maintenance-settings resource-check" :title="t('resource.title')" :subtitle="subtitle">
     <template v-if="bridge" #action>
       <div class="header-actions">
-        <button type="button" class="btn btn-sm" :disabled="!!active" @click="run(state?.missing ? 'read' : 'check')">
+        <button type="button" class="btn btn-sm" :disabled="!!active || runtimeBusy" @click="run(state?.missing ? 'read' : 'check')">
           <AppIcon name="refresh" />{{ t(active === 'read' ? 'resource.loading' : active === 'check' ? 'resource.checking' :
             state?.missing ? 'resource.recheckDirectory' : 'resource.check') }}
         </button>
         <button v-if="!state?.missing" type="button" class="btn btn-sm btn-primary"
-          :disabled="!!active || !state?.preview?.available" @click="run('apply')">
+          :disabled="!!active || runtimeBusy || !state?.preview?.available" @click="run('apply')">
           <AppIcon name="download" />{{ t(active === 'apply' ? applying : 'resource.apply') }}
         </button>
         <!-- 目录丢失时只保留找回与全量拉取两条路径。 -->
-        <button v-if="state?.missing" type="button" class="btn btn-sm btn-primary" :disabled="!!active || !state.sources.length" @click="run('restore')">
+        <button v-if="state?.missing" type="button" class="btn btn-sm btn-primary" :disabled="!!active || runtimeBusy || !state.sources.length" @click="run('restore')">
           <AppIcon name="download" />{{ t(active === 'restore' ? 'resource.restoring' : 'resource.restore') }}
         </button>
       </div>
     </template>
+    <section v-if="runtimeUpdates" class="index-entry" aria-labelledby="runtime-update-heading" :aria-busy="runtimeBusy">
+      <h3 id="runtime-update-heading"><AppIcon name="layers" />{{ t('resource.runtime.title') }}</h3>
+      <dl v-if="runtime?.status.version">
+        <div><dt>{{ t(runtimeVersionLabel) }}</dt><dd>{{ runtime.status.version }}</dd></div>
+        <div v-if="runtime.preview"><dt>{{ t('resource.remoteVersion') }}</dt><dd>{{ runtime.preview.version }}</dd></div>
+      </dl>
+      <div v-if="runtime && (runtime.status.configured || runtime.status.rollback)" class="header-actions">
+        <template v-if="runtime.status.configured">
+          <button type="button" class="btn btn-sm" :disabled="runtimeBusy || !!active" @click="updateRuntime('check')">{{ t('resource.check') }}</button>
+          <button type="button" class="btn btn-sm btn-primary" :disabled="runtimeBusy || !!active || !runtime.preview?.available"
+            @click="updateRuntime('apply')">{{ t(runtime.status.held && runtime.preview?.available ? 'resource.runtime.reapply' : 'resource.apply') }}</button>
+        </template>
+        <button v-if="runtime.status.rollback" type="button" class="btn btn-sm" :disabled="runtimeBusy || !!active"
+          @click="updateRuntime('rollback')">{{ t('resource.runtime.rollback') }}</button>
+      </div>
+      <template v-if="runtime?.preview?.available">
+        <p v-if="runtime.status.held" role="status">{{ t('resource.runtime.held') }}</p>
+        <p v-else-if="runtime.status.version === runtime.preview.version" role="status">{{ t('resource.runtime.revised') }}</p>
+      </template>
+      <p v-if="runtime?.status.sourceError" role="status">{{ runtime.status.sourceError }}</p>
+      <p v-else-if="runtime && !runtime.status.configured" role="status">{{ t(runtime.status.worktree ? 'resource.runtime.worktree' : 'resource.runtime.noSource') }}</p>
+      <p v-if="runtime?.status.verified === false" role="alert">{{ t('resource.runtime.unavailable') }} {{ runtime.status.error }}</p>
+      <p v-if="runtime?.status.restart" role="status">{{ t('resource.runtime.restart') }}</p>
+      <p v-if="runtimeError" role="alert">{{ runtimeError }}</p>
+    </section>
     <p v-if="bridge && state?.missing && state.directory" class="resource-directory">
       {{ t('resource.missing.directory') }} <code><bdi>{{ state.directory }}</bdi></code>
     </p>

@@ -1,4 +1,4 @@
-import { hasMessage } from '../../locales/translate.mjs'
+import { hasMessage } from '../shared/translate.ts'
 
 /** 路由表允许附加标量字段，任何字段中的嵌套对象或数组都会使记录无效。 */
 function isFlatRecord(value: unknown): value is Record<string, unknown> {
@@ -23,13 +23,13 @@ function readRouteFields(value: unknown, entry: string) {
 /** views 中的路径相对于 src/views，与运行时加载组件使用的路径一致。 */
 export function validateRoutes(routes: unknown, views: ReadonlySet<string>) {
   if (!Array.isArray(routes)) {
-    throw new Error('router.json 的顶层必须是路由数组')
+    throw new Error('router.toml 需要 routes 路由数组')
   }
 
   const names = new Set<string>()
   const paths = new Set<string>()
   for (const [index, value] of routes.entries()) {
-    const entry = `router.json 第 ${index + 1} 条路由`
+    const entry = `router.toml 第 ${index + 1} 条路由`
     const { name, path, component, navKey } = readRouteFields(value, entry)
     // name 用于按名跳转，path 用于匹配 URL，任一重复都会让路由指向产生歧义。
     if (names.has(name) || paths.has(path)) {

@@ -7,7 +7,7 @@ type Input = { gameId: string, profile: GameProfile, importer: MigotoSnapshot['i
 
 export function useMigotoCheck(input: () => Input | undefined, automatic = false) {
   const bridge = window.ssmt4Desktop?.gameProfiles
-  const available = Boolean(bridge?.migotoCheck)
+  const available = Boolean(bridge?.loaderCheck)
   const result = shallowRef<MigotoCheckResult>()
   const failure = ref(''), pending = ref(false)
   const needsRecheck = ref(false)
@@ -16,7 +16,7 @@ export function useMigotoCheck(input: () => Input | undefined, automatic = false
 
   async function check() {
     const target = request.value
-    if (!target || !bridge?.migotoCheck) return
+    if (!target || !bridge?.loaderCheck) return
     // 手动重试也要废弃上次回执，即便启动草稿和导入器都没有改变。
     const ticket = ++revision
     pending.value = true
@@ -24,7 +24,7 @@ export function useMigotoCheck(input: () => Input | undefined, automatic = false
     failure.value = ''
     needsRecheck.value = false
     try {
-      const reply = await bridge.migotoCheck(target.gameId, JSON.stringify(target.profile))
+      const reply = await bridge.loaderCheck(target.gameId, JSON.stringify(target.profile))
       if (ticket !== revision) return
       // 宿主的错误回执不是依赖检查未通过；前者需要保留诊断编号。
       if ('error' in reply) throw reply

@@ -1,9 +1,15 @@
 import { expect, vi } from 'vitest'
 import { nextTick } from 'vue'
-import { translate } from '../../../locales/translate.mjs'
+import { translate } from '../../../src/shared/translate.ts'
 import type { GameInstallStatus, GameResource } from '../../../src/desktop/bridge'
 
 export const t = (key: string, params?: Record<string, string | number>) => translate('zh-CN', key, params)
+
+// 默认模拟无并发写入，遇到冲突或其他窗口提交时由用例单独指定宿主回执。
+export const saveProfileDraft: NonNullable<Window['ssmt4Desktop']>['gameProfiles']['save'] = async (_id, payload) => {
+  const { draft } = JSON.parse(payload)
+  return { value: { profile: draft, conflict: false } }
+}
 
 // 本地化标签也是实际控件契约；不要让用例依赖字段的排列顺序。
 export function button(scope: ParentNode, key: string) {

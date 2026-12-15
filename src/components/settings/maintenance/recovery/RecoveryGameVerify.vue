@@ -1,21 +1,16 @@
 <script setup lang="ts">
 import 'daisyui/components/button.css'
-import { errorText, replyValue, type MetadataItem } from '@/desktop/bridge'
+import { replyValue, type MetadataItem } from '@/desktop/bridge'
 import { gameResultError } from '@/features/games/maintenance'
 import GameManagedRepair from '@/components/games/install/GameManagedRepair.vue'
 
 const props = defineProps<{ item: MetadataItem, disabled: boolean }>()
 const t = useUiText()
 const prefix = 'dataRecovery.gameVerify.'
-const eligibleStates = new Set(['unavailable', 'corrupted', 'missing', 'changed'])
 const maxId = '9223372036854775807'
 const validId = (id: string) => /^[1-9][0-9]{0,18}$/.test(id) && (id.length < 19 || id <= maxId)
-const target = computed(() => {
-  const { kind, key, state, source } = props.item
-  if (kind !== 'installed-game' || !eligibleStates.has(state) || (source && source !== 'trusted') || props.item.repairableGameEvidence) return undefined
-  const [game, job, extra] = key.split('/')
-  if (game && /^[a-z0-9_-]{1,96}$/.test(game) && job && validId(job) && extra === undefined) return { key, game, job }
-})
+// 目标由报告给出。任务号保持十进制文本，不能从展示键重新解析。
+const target = computed(() => props.item.verifyGame)
 
 const tools = ref(false)
 const canReadInstall = import.meta.client && typeof window.ssmt4Desktop?.downloads?.gameStatus === 'function'
@@ -40,8 +35,10 @@ function reset() {
   result.value = undefined
   detail.value = ''
 }
-watch(() => target.value?.key, reset, { flush: 'sync' })
-watch(() => target.value?.key, () => { tools.value = false }, { flush: 'sync' })
+watch([() => target.value?.game, () => target.value?.job], () => {
+  reset()
+  tools.value = false
+}, { flush: 'sync' })
 onBeforeUnmount(reset)
 
 async function verify() {
@@ -71,7 +68,7 @@ async function verify() {
     } catch (cause) {
       if (id !== attempt) return
       result.value = 'unavailable'
-      detail.value = errorText(cause, '')
+      detail.value = gameResultError(cause, t)
     }
   }
 
@@ -94,7 +91,7 @@ async function verify() {
     <button v-if="canReadInstall && !tools" type="button" class="btn btn-xs issue-game-repair" :disabled="disabled || result === 'running'"
       @click="tools = true">{{ t(prefix + 'openTools') }}</button>
     <template v-if="tools">
-      <GameManagedRepair v-if="exactStatus" :key="target.key" :status="exactStatus" :disabled="disabled || busy || result === 'running'"
+      <GameManagedRepair v-if="exactStatus" :key="item.key" :status="exactStatus" :disabled="disabled || busy || result === 'running'"
         :refresh="refresh" :start-launcher="publisherAvailable ? startPublisher : undefined" :launcher-busy="phase !== 'idle'" show-launcher />
       <p v-else-if="reading" role="status">{{ t('game.install.reading') }}</p>
       <p v-else role="status">{{ t(readError || prefix + 'registrationUnavailable') }}</p>

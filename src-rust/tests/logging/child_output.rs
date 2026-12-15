@@ -18,7 +18,6 @@ fn run(mode: &str) -> Result<String, Box<dyn std::error::Error>> {
         .args(["dev", "cargo", "run"])
         .env("SSMT4_TEST_PROCESS_OUTPUT", mode)
         .env("SSMT4_TEST_STORAGE_MODE", "development")
-        .env("SSMT4_TEST_NO_VIEW", "1")
         .env("HOME", home.path())
         .current_dir(project.path())
         .output()?;

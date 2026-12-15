@@ -81,11 +81,15 @@ impl Request<'_> {
         check_attached(&targets)?;
         let bodies = self.capture_bodies()?;
         let fixed_metadata = old.logs.with_file_name(METADATA);
+        let fixed_browser = metadata::browser_profile_root()?;
+        let copy_legacy_profile = old.data != new.data && !metadata::has_fixed_browser_profile()?;
         let mut copier = copy::Context {
             paths: old,
             source: (&self.source.0, &self.source.1),
             fixed_metadata: &fixed_metadata,
             fixed_locations: &fixed_locations,
+            fixed_browser: &fixed_browser,
+            copy_legacy_profile,
             bodies,
         };
         let stages =
@@ -95,10 +99,11 @@ impl Request<'_> {
         let stage_roots = (&stage_data, &stage_config);
         let roots = self.measure_targets(&targets, stage_roots)?;
         let bindings = self.prepare_bodies(stage_roots, copier.bodies)?;
+        // 复制和重绑定期间目标可能被换走，提交待办前重新核对挂载。
         check_attached(&targets)?;
         // 中断后只允许重试改名前登记过的目标 inode。
         checkpoint(stages.iter().map(|stage| stage.target.checkpoint(&stage.directory)).collect::<io::Result<_>>()?)?;
-        self.publish(stages, &roots)?;
+        self.publish(stages, &roots, copy_legacy_profile)?;
         Ok(Migration { lease, bindings, roots })
     }
 
@@ -168,7 +173,7 @@ impl Request<'_> {
         .map(Some)
     }
 
-    fn publish(&self, stages: Vec<Stage<'_>>, roots: &Roots) -> io::Result<()> {
+    fn publish(&self, stages: Vec<Stage<'_>>, roots: &Roots, copy_legacy_profile: bool) -> io::Result<()> {
         for stage in stages {
             self.verify_source()?;
             stage.publish(&self.plan.id)?;
@@ -176,9 +181,11 @@ impl Request<'_> {
         self.verify_source()?;
         let published_data = roots.data.open_verified(&self.new.data, "data")?;
         roots.config.open_verified(&self.new.config, "config")?;
-        // 只有本轮已完整发布的迁移目标才能继承原 Chromium 档案的目录绑定。
-        if self.old.data != self.new.data {
+        if copy_legacy_profile {
+            // 仅首次迁入固定位置前，待办才可能仍携带一份旧档案。
             metadata::relocate_browser_profile((&self.old.data, &self.source.0), (&self.new.data, &published_data))?;
+        }
+        if self.old.data != self.new.data {
             super::super::storage_volume::reset_destination(self.locations, &self.new.data)?;
         }
         Ok(())
@@ -206,10 +213,14 @@ impl Published<'_> {
         let source_data = source_roots.data.open_verified(&old.data, "data")?;
         let source_config = source_roots.config.open_verified(&old.config, "config")?;
         self.clear_published_markers((&target_data, &target_config), id)?;
+        let fixed_browser = metadata::browser_profile_root()?;
         let mut archived = None::<&Path>;
         for (source, _) in moves(old, new) {
             let fixed = Some(source) == new.logs.parent();
-            if self.still_used(source, fixed) || archived.is_some_and(|parent| source.starts_with(parent)) {
+            if self.still_used(source, fixed)
+                || fixed_browser.starts_with(source)
+                || archived.is_some_and(|parent| source.starts_with(parent))
+            {
                 continue;
             }
             let directory = if source == old.data { &source_data } else { &source_config };

@@ -5,19 +5,22 @@ mod child_process;
 mod distribution;
 mod project_version;
 mod server;
-pub use child_process::{profile_view, stop_with_parent};
+pub use child_process::stop_with_parent;
 pub use server::development::{RESOURCE_ENV, development_resources, select_desktop_resources};
 pub use server::metadata;
+pub use server::{
+    LEGACY_RUNTIME_SELECTION_ENV, RUNTIME_SELECTION_ENV, RuntimeSession, export_runtime, runtime_legacy_warning, validate_runtime,
+};
 
 use logging::{Event, Level, Logger, Policy};
 #[cfg(ssmt4_database_dev)]
 pub use server::ui_onboarding;
 #[doc(hidden)]
-pub use server::{DATABASE_USAGE, RESOURCE_UPDATE_USAGE, system_electron};
+pub use server::{DATABASE_USAGE, MEDIA_REQUEST_LIMIT, PROFILE_EDIT_LIMIT, RESOURCE_UPDATE_USAGE, system_electron, ui_game_media};
 pub use server::{
-    database_command, desktop_bootstrap, download, logging, program_version, proton, resource_command, storage_bootstrap, storage_session,
-    ui_game_profile, ui_migoto, ui_preferences, ui_storage, ui_system_dependencies, ui_system_info, update_resources_from_git,
-    with_download_service, writer_session,
+    database_command, desktop_bootstrap, download, logging, program_version, proton, resource_command, runtime_query, runtime_worker,
+    storage_bootstrap, storage_session, ui_autostart, ui_game_profile, ui_host_info, ui_migoto, ui_minidump, ui_preferences, ui_storage,
+    ui_system_dependencies, ui_system_info, update_resources_from_git, with_download_service, writer_session,
 };
 use std::{process::ExitCode, time::Instant};
 

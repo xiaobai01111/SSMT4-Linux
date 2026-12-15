@@ -56,7 +56,7 @@ impl Job {
     }
 
     fn matches_release(&self) -> bool {
-        matches!(self.kind.as_str(), "proton" | "dxvk" | "vkd3d") && !self.release_id.is_empty() && self.release.id == self.release_id
+        crate::server::proton::Kind::resolve(&self.kind).is_ok() && !self.release_id.is_empty() && self.release.id == self.release_id
     }
 
     // 仅允许冻结的唯一来源；同一 URL 在另一任务中不代表同一归档。

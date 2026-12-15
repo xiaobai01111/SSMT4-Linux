@@ -2,6 +2,7 @@ import type { ComputedRef } from 'vue'
 import { configPublicationNotice, configReadOnlyNotice, handledFailure, storageVolumeNotice } from '@/diagnostics/operations'
 import type { IpcFailure } from '@/desktop/bridge'
 import { showNotification } from '@/features/feedback/notifications'
+import type { ModWorkspace } from '@/features/mods/migoto'
 import type { GameModSummary, RemoteModBridge, RemoteModDetails, RemoteModItem, RemoteModPage, RemoteModProvider, RemoteModSites } from '@/features/mods/model'
 import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
 
@@ -13,7 +14,9 @@ function unwrap<T>(reply: T | IpcFailure): T {
 }
 
 // 附件选择只负责提交，任务离开页面后仍由下载中心跟踪。
-export function useRemoteMods(selected: ComputedRef<GameModSummary | undefined>) {
+export function useRemoteMods(
+  selected: ComputedRef<GameModSummary | undefined>, workspace: ComputedRef<ModWorkspace | undefined>, verifyTarget: () => Promise<boolean>,
+) {
   const bridge = import.meta.client ? window.ssmt4Desktop?.remoteMods : undefined
   const t = useUiText()
   const jobs = useVersionJobsStore()
@@ -64,7 +67,9 @@ export function useRemoteMods(selected: ComputedRef<GameModSummary | undefined>)
     const sites = unwrap<RemoteModSites>(await api.sources(game))
     if (request !== revision) return
     remoteSites.value = sites
-    const source = sites.providers.find(candidate => candidate === provider) ?? sites.providers[0]
+    const source = (sites.providers.find(candidate => candidate.id === provider) ?? sites.providers[0])?.id
+    // 同步可能移除原来源。同一数字附件在不同来源不能共用原选择。
+    if (remoteProvider.value !== source) remoteDetails.value = undefined
     remoteProvider.value = source
     // 原站入口不依赖目录 API，因此没有目录来源时仍保留网站链接。
     if (!source) return
@@ -76,12 +81,13 @@ export function useRemoteMods(selected: ComputedRef<GameModSummary | undefined>)
   async function inspectRemoteMod(item: RemoteModItem) {
     const game = selected.value?.game.id
     const provider = remoteProvider.value
-    if (!bridge || !game || !provider || remoteActionBusy.value) return
+    if (!bridge || !game || !provider || !workspace.value || remoteActionBusy.value) return
     const request = revision
+    const selection = attachmentRevision
     remoteActionBusy.value = true
     try {
       const details = unwrap<RemoteModDetails>(await bridge.details(game, provider, item.id))
-      if (request === revision) remoteDetails.value = { item, details }
+      if (request === revision && selection === attachmentRevision) remoteDetails.value = { item, details }
     } catch (cause) {
       if (request === revision) report(cause, game, { fallback: 'mods.remote.fetchFailed' })
     } finally {
@@ -95,45 +101,58 @@ export function useRemoteMods(selected: ComputedRef<GameModSummary | undefined>)
     const task = target?.taskId
     const selection = remoteDetails.value
     const provider = remoteProvider.value
-    if (!bridge || !task || !selection || !provider || remoteActionBusy.value) return
+    if (!bridge || !task || !workspace.value || !selection || !provider || remoteActionBusy.value) return
     const game = target.gameId
     remoteActionBusy.value = true
     try {
+      if (!await verifyTarget() || remoteDetails.value !== selection) return
       // 许可只转交给下载中心，不留在工作区；提交失败由下载中心统一通知。
-      const job = await jobs.enqueueRemoteMod(game, task, provider, selection.item.id, file, selection.item.name, grant)
+      const job = await jobs.enqueueRemoteMod(game, task, workspace.value, provider, selection.item.id, file, selection.item.name, grant)
       if (job && remoteDetails.value === selection) remoteDetails.value = undefined
     } finally {
       remoteActionBusy.value = false
     }
   }
 
-  // 账号密钥全局通用，更新状态时不要重置搜索、页码或站点。
-  function showNexusConfigured(configured: boolean | null) {
+  // 只更新已选来源的账号状态，避免保存密钥时重置当前目录。
+  function showCredentialConfigured(game: string, provider: RemoteModProvider, configured: boolean | null) {
     const sites = remoteSites.value
-    if (sites?.nexus) remoteSites.value = { ...sites, nexus: { ...sites.nexus, configured } }
+    if (!sites || game !== selected.value?.game.id) return
+    const providers = sites.providers.map(source =>
+      source.id === provider && source.account ? { ...source, account: { ...source.account, configured } } : source)
+    remoteSites.value = { ...sites, providers }
   }
 
-  async function updateNexusToken(token: string | null) {
+  async function updateCredential(provider: RemoteModProvider, token: string | null) {
     const game = selected.value?.game.id
-    if (!bridge || !game || remoteActionBusy.value || remoteSites.value?.nexus?.configured === null) return
+    const source = remoteSites.value?.providers.find(candidate => candidate.id === provider)
+    if (!bridge || !game || remoteActionBusy.value || !source?.account || source.account.configured === null) return
     remoteActionBusy.value = true
     try {
-      const configured = unwrap<boolean>(await bridge.nexusToken(game, token))
-      showNexusConfigured(configured)
+      const configured = unwrap<boolean>(await bridge.credential(game, provider, token))
+      showCredentialConfigured(game, provider, configured)
     } catch (cause) {
       const published = configPublicationNotice(cause)
       if (published) {
         const actual = await bridge.sources(game).catch(() => null)
-        showNexusConfigured(actual && !('error' in actual) ? actual.nexus?.configured ?? null : null)
+        const current = actual && !('error' in actual) ? actual.providers.find(site => site.id === provider) : undefined
+        showCredentialConfigured(game, provider, current?.account?.configured ?? null)
       }
       const refused = configReadOnlyNotice(cause)
       if (published || refused || game === selected.value?.game.id)
-        report(cause, game, { fallback: 'mods.remote.nexusTokenFailed', notice: published ?? refused, published: Boolean(published) })
+        report(cause, game, { fallback: 'mods.remote.credentialFailed', notice: published ?? refused, published: Boolean(published) })
       if (refused) return 'read-only' as const
     } finally {
       remoteActionBusy.value = false
     }
   }
+
+  // 同一款游戏改派加载器或重装后仍可浏览目录，但旧附件及迟到的详情不能交给新目标。
+  let attachmentRevision = 0
+  watch([workspace, () => selected.value?.importer?.taskId], () => {
+    attachmentRevision++
+    remoteDetails.value = undefined
+  }, { flush: 'sync' })
 
   // 同步清空状态，先于子组件发起新游戏的目录查询。
   watch(() => selected.value?.game.id, () => {
@@ -145,7 +164,7 @@ export function useRemoteMods(selected: ComputedRef<GameModSummary | undefined>)
   }, { flush: 'sync' })
   return {
     hasRemoteBridge, remoteSites, remoteProvider, remoteCatalog, remoteDetails, remoteLoading, remoteActionBusy,
-    refreshRemoteMods, inspectRemoteMod, downloadRemoteMod, updateNexusToken,
+    refreshRemoteMods, inspectRemoteMod, downloadRemoteMod, updateCredential,
     closeRemoteDetails() { remoteDetails.value = undefined },
   }
 }

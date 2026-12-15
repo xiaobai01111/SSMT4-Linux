@@ -1,6 +1,6 @@
 //! 导入记录只保存现有目录的路径，删除登记无需也不应操作该目录中的文件。
 
-use super::database;
+use super::{Kind, database, library::Library};
 use crate::server::{
     database::first_column,
     metadata::personal::{self, RowChange},
@@ -39,7 +39,12 @@ pub(super) fn record(path: &Path) -> io::Result<bool> {
     Ok(write_path(path, statement)? == 1)
 }
 
-pub(super) fn forget(path: &Path) -> io::Result<()> {
+pub(super) fn forget_in_library(kind: Kind, path: &Path) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "只能从登记中忘记绝对路径"));
+    }
+    // 只借用发布根锁。忘记离线工具不需要重放安装或读取工具目录。
+    let (_library, _data, _root) = Library::lock_published(kind)?;
     // 路径可能已卸载或被重新挂载；这里只按登记键删除数据库记录。
     write_path(path, "DELETE FROM proton_imports WHERE path=?1")?;
     Ok(())

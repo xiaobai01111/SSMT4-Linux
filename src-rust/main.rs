@@ -77,23 +77,23 @@ fn write_help(mut out: impl Write) -> io::Result<()> {
 
 fn launch_with_policy(args: impl Iterator<Item = OsString>) -> ExitCode {
     let parsed = Policy::parse(args);
-    match parsed {
-        Ok((policy, args)) => launch(policy, args),
-        Err(error) => {
+    parsed.map_or_else(
+        |error| {
             // 启动参数失败也保留独立文件，以默认 ERROR 记录合法语法。
             let logger = Logger::for_user(Policy::default());
             failed(&logger, ("arguments", "LOG_ARGUMENTS"), error)
-        }
-    }
+        },
+        |(policy, args)| launch(policy, args),
+    )
 }
 
 fn launch(policy: Policy, args: Vec<OsString>) -> ExitCode {
     let mut args = args.into_iter();
     let name = args.next();
     let command = name.as_deref().and_then(OsStr::to_str);
-    // 只读助手不打开活动数据库，也不产生独立日志会话。
-    if let Some(result) = local_query(command, args.as_slice()) {
-        return storage_reply(result);
+    // 先处理查询，再选择桌面或带存储租约的业务入口。
+    if let Some(result) = helper_command(command, args.as_slice()) {
+        return result;
     }
     if matches!(command, Some("desktop" | "dev")) {
         return launch_desktop(policy, command == Some("dev"), args);
@@ -109,7 +109,20 @@ fn launch(policy: Policy, args: Vec<OsString>) -> ExitCode {
     if command.is_none() {
         return ssmt4_linux::native_exit(&Logger::for_user(policy).share());
     }
-    launch_with_storage(policy, (command, args.as_slice()))
+    launch_with_storage(policy, command, args.as_slice())
+}
+
+// 独立执行器和查询可在活动数据库不可用时运行。
+fn helper_command(command: Option<&str>, args: &[OsString]) -> Option<ExitCode> {
+    match command? {
+        "game-runtime-worker" => Some(ssmt4_linux::runtime_worker(args)),
+        "game-runtime-query" => Some(storage_reply(ssmt4_linux::runtime_query(args, io::stdin().lock(), io::stdout().lock()))),
+        // 中央 Runtime 诊断与回滚持有自己的锁，活动数据卷不可用时仍可使用。
+        "resource-update" if args == ["runtime-status"] || args == ["runtime-rollback"] => {
+            Some(storage_reply(ssmt4_linux::resource_command(args, io::stdout().lock())))
+        }
+        _ => local_query(command, args).map(storage_reply),
+    }
 }
 
 fn launch_desktop(policy: Policy, develop: bool, args: std::vec::IntoIter<OsString>) -> ExitCode {
@@ -125,14 +138,31 @@ fn launch_desktop(policy: Policy, develop: bool, args: std::vec::IntoIter<OsStri
     supervise(policy, develop)
 }
 
+// 系统助手都有固定的入口和参数规范，候选快照仅从标准输入接收。
+type SystemQuery = fn(&[OsString], io::StdoutLock<'static>) -> io::Result<()>;
+const SYSTEM_QUERIES: &[(&str, SystemQuery)] = &[
+    ("runtime-declarations", ssmt4_linux::export_runtime),
+    ("runtime-snapshot", ssmt4_linux::export_runtime),
+    ("runtime-validate", ssmt4_linux::validate_runtime),
+    ("ui-autostart", ssmt4_linux::ui_autostart),
+    ("ui-host-info", ssmt4_linux::ui_host_info),
+    ("ui-minidump", ssmt4_linux::ui_minidump),
+    ("ui-system-dependencies", ssmt4_linux::ui_system_dependencies),
+    ("ui-system-info", ssmt4_linux::ui_system_info),
+    ("ui-storage", ssmt4_linux::ui_storage),
+];
+
 fn local_query(command: Option<&str>, args: &[OsString]) -> Option<io::Result<()>> {
+    let name = command?;
     let out = io::stdout().lock();
-    let reply = match command? {
+    if let Some((_, query)) = SYSTEM_QUERIES.iter().find(|(key, _)| *key == name) {
+        return Some(query(args, out));
+    }
+    // 需要会话或媒体流的查询使用标准输入和对应的传输上限。
+    let reply = match name {
         "ui-metadata" => ssmt4_linux::metadata::ui_metadata(args, io::stdin().lock(), out),
         "metadata-session" => desktop::metadata::helper(args, io::stdin().lock(), out),
-        "ui-system-dependencies" => ssmt4_linux::ui_system_dependencies(args, out),
-        "ui-system-info" => ssmt4_linux::ui_system_info(args, out),
-        "ui-storage" => ssmt4_linux::ui_storage(args, out),
+        "ui-game-media" => ssmt4_linux::ui_game_media(args, io::stdin().lock(), out),
         _ => return None,
     };
     Some(reply)
@@ -171,24 +201,44 @@ fn supervise(policy: Policy, develop: bool) -> ExitCode {
     }
 }
 
-// 只有已知写助手能加入活动布局；引导独占切换布局，其他命令均不取得租约。
-fn lease_for(command: Option<&str>) -> Option<io::Result<std::fs::File>> {
-    match command {
-        Some("storage-bootstrap") => Some(ssmt4_linux::storage_session(true)),
-        Some(
-            "ui-preferences"
-            | "ui-download-config"
-            | "ui-game-profile"
-            | "ui-migoto"
-            | "ui-proton"
-            | "ui-dxvk"
-            | "ui-vkd3d"
-            | "resource-update"
-            | "ui-version"
-            | "download-center-host",
-        ) => Some(ssmt4_linux::writer_session()),
-        _ => None,
-    }
+// 只让已知助手加入活动布局。旧的组件命令在所有固定助手之后解析。
+#[derive(Clone, Copy)]
+enum StorageCommand<'a> {
+    Bootstrap,
+    Arguments(SystemQuery),
+    Input(InputQuery),
+    DownloadHost,
+    LegacyComponent(&'a str),
+}
+
+type InputQuery = fn(&[OsString], io::StdinLock<'static>, io::StdoutLock<'static>) -> io::Result<()>;
+
+// 每个命令在进入租约前绑定唯一的处理器。只有载荷型请求读取 stdin。
+const STORAGE_HELPERS: &[(&str, StorageCommand<'static>)] = &[
+    ("storage-bootstrap", StorageCommand::Bootstrap),
+    ("download-center-host", StorageCommand::DownloadHost),
+    ("resource-update", StorageCommand::Arguments(ssmt4_linux::resource_command)),
+    ("ui-download-config", StorageCommand::Arguments(ssmt4_linux::download::ui_download_config)),
+    ("ui-preferences", StorageCommand::Arguments(ssmt4_linux::ui_preferences)),
+    ("ui-version", StorageCommand::Arguments(ssmt4_linux::program_version)),
+    ("ui-versions", StorageCommand::Arguments(ssmt4_linux::proton::ui_versions)),
+    ("ui-game-profile", StorageCommand::Input(ssmt4_linux::ui_game_profile)),
+    ("ui-migoto", StorageCommand::Input(ssmt4_linux::ui_migoto)),
+    ("ui-mod-management", StorageCommand::Input(ssmt4_linux::ui_migoto)),
+];
+
+// 旧别名只能填补未被命名助手占用的入口。
+fn storage_command(command: Option<&str>) -> io::Result<Option<StorageCommand<'_>>> {
+    let Some(command) = command else { return Ok(None) };
+    let builtin = STORAGE_HELPERS.iter().find_map(|(name, route)| (*name == command).then_some(*route));
+    builtin.map_or_else(|| legacy_component(command), |route| Ok(Some(route)))
+}
+
+fn legacy_component(command: &str) -> io::Result<Option<StorageCommand<'_>>> {
+    let Some(storage) = command.strip_prefix("ui-") else { return Ok(None) };
+    // 旧别名只匹配持久化键。公开 IPC 仍使用单独的 ui-versions 白名单。
+    let declared = ssmt4_linux::proton::declared_component_storage(storage)?;
+    Ok(declared.then_some(StorageCommand::LegacyComponent(storage)))
 }
 
 fn without_lease(policy: Policy, command: Option<&str>) -> ExitCode {
@@ -199,9 +249,20 @@ fn without_lease(policy: Policy, command: Option<&str>) -> ExitCode {
     ssmt4_linux::native_exit(&Logger::for_user(policy).share())
 }
 
-fn launch_with_storage(policy: Policy, invocation: (Option<&str>, &[OsString])) -> ExitCode {
-    // 保持租约到日志、下载和窗口全部关闭。已运行会话发起的助手只加入当前布局。
-    let Some(session) = lease_for(invocation.0) else { return without_lease(policy, invocation.0) };
+fn launch_with_storage(policy: Policy, name: Option<&str>, args: &[OsString]) -> ExitCode {
+    match storage_command(name) {
+        Ok(Some(route)) => acquire_storage(policy, route, args),
+        Ok(None) => without_lease(policy, name),
+        Err(error) => storage_reply(Err(error)),
+    }
+}
+
+// 保持租约到日志、下载和窗口全部关闭。已运行会话发起的助手只加入当前布局。
+fn acquire_storage(policy: Policy, route: StorageCommand<'_>, args: &[OsString]) -> ExitCode {
+    let session = match route {
+        StorageCommand::Bootstrap => ssmt4_linux::storage_session(true),
+        _ => ssmt4_linux::writer_session(),
+    };
     // 原生管道调用需要结构化错误供窗口显示；命令行则保留终端错误码。
     let _lease = match session {
         Ok(file) => file,
@@ -212,44 +273,20 @@ fn launch_with_storage(policy: Policy, invocation: (Option<&str>, &[OsString])) 
             return failed(&Logger::terminal(policy), ("Initialization", "STORAGE_LAYOUT"), error);
         }
     };
-    dispatch_with_lease(invocation)
+    dispatch_with_lease(route, args)
 }
 
-fn dispatch_with_lease((command, args): (Option<&str>, &[OsString])) -> ExitCode {
-    match command {
+fn dispatch_with_lease(command: StorageCommand<'_>, args: &[OsString]) -> ExitCode {
+    let out = io::stdout().lock();
+    storage_reply(match command {
         // 引导回执供 Chromium 在打开用户档案前同步读取。
-        Some("storage-bootstrap") => storage_reply(ssmt4_linux::storage_bootstrap(io::stdout().lock())),
-        Some(kind @ ("ui-preferences" | "ui-download-config" | "ui-game-profile" | "ui-migoto")) => settings_reply(kind, args),
-        Some("ui-version") => storage_reply(ssmt4_linux::program_version(args, io::stdout().lock())),
-        Some(kind @ ("ui-proton" | "ui-dxvk" | "ui-vkd3d" | "resource-update" | "download-center-host")) => resource_reply(kind, args),
-        _ => ExitCode::FAILURE,
-    }
-}
-
-// 设置助手共用回执；外观和下载配置不读取 stdin，游戏与导入器配置从中取载荷。
-fn settings_reply(command: &str, args: &[OsString]) -> ExitCode {
-    let out = io::stdout().lock();
-    storage_reply(match command {
-        "ui-download-config" => ssmt4_linux::download::ui_download_config(args, out),
-        "ui-preferences" => ssmt4_linux::ui_preferences(args, out),
-        "ui-game-profile" => ssmt4_linux::ui_game_profile(args, io::stdin().lock(), out),
-        "ui-migoto" => ssmt4_linux::ui_migoto(args, io::stdin().lock(), out),
-        _ => return ExitCode::FAILURE,
-    })
-}
-
-// 资源助手统一使用 JSON 标准输出与存储错误回执。
-fn resource_reply(command: &str, args: &[OsString]) -> ExitCode {
-    let out = io::stdout().lock();
-    storage_reply(match command {
-        // 显式 Git 仓库仅用于来源清单，软件包安装仍由各自的资源助手负责。
-        // 独立 Electron 的宿主加入已经激活的存储租约；stdin 关闭后才释放。
-        "download-center-host" if args.is_empty() => ssmt4_linux::proton::download_center_host(),
-        "resource-update" => ssmt4_linux::resource_command(args, out),
-        "ui-proton" => ssmt4_linux::proton::ui_proton(args, out),
-        "ui-dxvk" => ssmt4_linux::proton::ui_dxvk(args, out),
-        "ui-vkd3d" => ssmt4_linux::proton::ui_vkd3d(args, out),
-        _ => return ExitCode::FAILURE,
+        StorageCommand::Bootstrap => ssmt4_linux::storage_bootstrap(out),
+        StorageCommand::Arguments(query) => query(args, out),
+        StorageCommand::Input(query) => query(args, io::stdin().lock(), out),
+        // 独立 Electron 下载宿主的存储租约保留到 stdin 关闭。
+        StorageCommand::DownloadHost if args.is_empty() => ssmt4_linux::proton::download_center_host(),
+        StorageCommand::DownloadHost => return ExitCode::FAILURE,
+        StorageCommand::LegacyComponent(storage) => ssmt4_linux::proton::ui_legacy_component(storage, args, out),
     })
 }
 
@@ -283,7 +320,7 @@ fn desktop_round(policy: &Policy, mode: &mut DesktopMode, (stop, attempt): (&des
     let logger = Logger::for_user(policy.clone()).share();
     let _debug = logger.rust(Event::new(Level::Debug, ("logging", "session_start"), "已启用 Rust 调试日志"));
     let start = Instant::now();
-    let result = round.prepare_window().and_then(|()| desktop::run(mode.develop, (stop, &logger), &round));
+    let result = desktop::run(mode.develop, (stop, &logger), &mut round);
     let closed = round.finish_window(result.is_ok(), stop.requested()).and_then(|outcome| attempt.finish(outcome));
     logged_result(&logger, (start, stop.closed_message()), result.and(closed))
 }

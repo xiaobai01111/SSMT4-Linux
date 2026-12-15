@@ -1,4 +1,4 @@
-import { uiText } from '@/shared/ui-text'
+import { uiText } from '@/shared/uiText'
 import { usePreferencesStore } from '@/stores/preferences'
 
 export type UiTranslator = (key: string, params?: Record<string, string | number>) => string

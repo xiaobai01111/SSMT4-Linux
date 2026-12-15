@@ -1,5 +1,5 @@
 import { shallowReactive, shallowRef } from 'vue'
-import { diagnosticSuffix, handledFailure, pollRecovered } from '@/diagnostics/operations'
+import { diagnosticText, handledFailure, pollRecovered } from '@/diagnostics/operations'
 import { errorText, replyValue, type GameDirectoryUpdate, type GameInstallStatus, type GameMaintenance, type ProtonReply } from '@/desktop/bridge'
 import { showNotification } from '@/features/feedback/notifications'
 import { gameErrorKey } from './error.ts'
@@ -45,9 +45,9 @@ function verifiedCount({ action, verifiedFiles }: GameMaintenance, t: Translate)
 }
 
 // 本地化稳定错误码时替换宿主文案，但仍保留可检索原故障的诊断号。
-export function gameResultError(report: { error?: string | null, errorCode?: string | null }, t: Translate) {
-  const key = gameErrorKey(report), error = report.error ?? ''
-  return key ? t(key) + (diagnosticSuffix.exec(error)?.[0] ?? '') : error
+export function gameResultError(report: unknown, t: Translate) {
+  const key = gameErrorKey(report)
+  return diagnosticText(report, t, key ? t(key) : undefined)
 }
 
 // 后台通知附上详情入口，从详情页主动打开的通知无需再指向当前页。

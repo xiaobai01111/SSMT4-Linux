@@ -3,7 +3,7 @@
 #[cfg(bundled_vulkan_probe)]
 use std::{
     fs::File,
-    io::{self, Read, Seek, Write},
+    io::{self, Write},
     os::fd::AsRawFd,
     process::Command,
     time::Duration,
@@ -19,25 +19,6 @@ fn matches_elf(bytes: &[u8], (class, machine): (u8, u16)) -> bool {
     header[..7] == [0x7f, b'E', b'L', b'F', class, 1, 1]
         && matches!(u16::from_le_bytes([header[16], header[17]]), 2 | 3)
         && u16::from_le_bytes([header[18], header[19]]) == machine
-}
-
-/// 使用匿名临时文件而非管道；驱动日志再多也不阻塞子进程回收，读取量有固定上限。
-#[cfg(bundled_vulkan_probe)]
-fn completed_output(command: &mut Command) -> io::Result<String> {
-    const LIMIT: u64 = 64 * 1024;
-    let mut output = tempfile::tempfile()?;
-    crate::stop_with_parent(command);
-    // 缺少该位数的 ELF 解释器时，spawn 就会失败，不能按「没有设备」处理。
-    let stdout = output.try_clone()?.into();
-    let status = super::super::dependencies::run_command(command, stdout, Duration::from_secs(2))?;
-    let size = output.metadata()?.len();
-    if !status.success() || size > LIMIT {
-        return Ok(String::new());
-    }
-    output.rewind()?;
-    let mut text = String::with_capacity(size as usize);
-    output.take(size).read_to_string(&mut text)?;
-    Ok(text)
 }
 
 #[cfg(bundled_vulkan_probe)]
@@ -58,7 +39,9 @@ fn bundled(abi: (u8, u16)) -> io::Result<&'static str> {
     let mut file = File::from(fd);
     file.write_all(bytes)?;
     let mut command = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
-    Ok(probe_state(&completed_output(&mut command)?))
+    // 独立 ABI 助手沿用更小的回执与时间预算。
+    let text = super::super::window::completed_output(&mut command, Duration::from_secs(2), 64 * 1024)?;
+    Ok(probe_state(&text))
 }
 
 /// 构造函数提前以 0 退出、动态加载器失败、被信号终止等均没有提供枚举结果。

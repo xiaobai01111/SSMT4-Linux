@@ -15,7 +15,7 @@ test('路径选择确认前不改草稿；取消与宿主故障保留原路径',
     .mockResolvedValueOnce({ status: 'unavailable', ...failure })
     .mockResolvedValueOnce({ status: 'selected', path: '/fixtures/new-bridge.exe' })
     .mockResolvedValueOnce({ status: 'selected', path: '/fixtures/importer' })
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, chooseGamePath } } })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto, chooseGamePath } } })
   onTestFinished(async () => {
     // 通知挂在 document.body，不随设置组件一同卸载。
     ElNotification.closeAll()

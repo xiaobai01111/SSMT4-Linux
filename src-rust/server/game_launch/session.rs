@@ -1,5 +1,7 @@
 //! 会话登记把游戏锁、Prefix 锁与唯一的 systemd scope 关联。
 
+pub(super) mod scope;
+
 use rustix::fs::{FlockOperation, flock};
 use serde_json::{Value, json};
 use std::{

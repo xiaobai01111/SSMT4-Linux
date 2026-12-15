@@ -9,7 +9,7 @@ import { downloadsHost, job } from './downloads'
 const parentId = '9223372036854775781'
 
 test('暂停、继续和取消都等待宿主回执，取消确认不会跨阶段保留', async () => {
-  const queued = job(parentId, 'Pending runtime', 'queued')
+  const queued: DownloadJob = { ...job(parentId, 'Pending runtime', 'queued'), actions: ['pause', 'cancel'] }
   const active: DownloadJob[] = [queued]
   const { bridge, history } = downloadsHost(active)
   // 将三个写操作的回执分离，验证每种在途状态，而不是假设点击即成功。
@@ -31,7 +31,7 @@ test('暂停、继续和取消都等待宿主回执，取消确认不会跨阶�
   const dialog = row.querySelector('dialog')!
   expect(dialog.open).toBe(true)
   // 窗口恢复焦点重新查询宿主，不通过测试直接替换账本状态。
-  active[0] = { ...queued, phase: 'paused' }
+  active[0] = { ...queued, phase: 'paused', actions: ['resume', 'cancel'] }
   window.dispatchEvent(new Event('focus'))
   await vi.waitFor(() => expect(dialog.open).toBe(false))
   // 关闭旧对话框不等于发送取消，任务仍在暂停队列里。
@@ -75,10 +75,13 @@ test('暂停、继续和取消都等待宿主回执，取消确认不会跨阶�
   cancel.resolve({ value: cancelled })
   await vi.waitFor(() => expect(root.querySelector(`.history ${selector}`)?.textContent).toContain('已取消'))
   expect(root.querySelector(`.queue ${selector}`)).toBeNull()
+  // 即使旧终态回执意外保留活动操作，历史行也不提供按钮。
+  expect(root.querySelector(`.history ${selector} button`)).toBeNull()
 })
 
 test('安装器审批属于父任务，用户稍后处理后轮询不会再打开', async () => {
-  const waiting: GameDownloadJob = { ...job(parentId, 'Fixture game', 'awaiting_installer'), kind: 'game', gameId: 'game-fixture' }
+  const waiting: GameDownloadJob = { ...job(parentId, 'Fixture game', 'awaiting_installer'), kind: 'game', gameId: 'game-fixture',
+    actions: ['reviewInstaller', 'cancel'] }
   const details: InstallerDetails = { jobId: parentId, gameId: waiting.gameId, source: 'Fixture publisher',
     setup: '/media/setup.exe', sha256: 'ca'.repeat(32), gameDir: '/games/fixture', prefix: '/prefix/fixture',
     windowsDir: 'Z:\\games\\fixture', runtimes: [], unavailable: null }
@@ -107,4 +110,22 @@ test('安装器审批属于父任务，用户稍后处理后轮询不会再打�
   await vi.waitFor(() => expect(bridge.list.mock.calls.length).toBeGreaterThan(reads))
   expect(root.querySelector('#installer-title')).toBeNull()
   expect(button(root, '查看安装器').disabled).toBe(false)
+})
+
+test('同阶段只展示宿主实际下发的操作，缺省的旧快照保持只读', async () => {
+  const legacy = job('1', 'Legacy transfer', 'queued')
+  const active: DownloadJob[] = [legacy, { ...legacy, jobId: '2', actions: ['cancel'] }]
+  const { bridge } = downloadsHost(active)
+  const { root } = await mountSurface(App, { path: '/downloads', globals: { ssmt4Desktop: { databaseReady: true, downloads: bridge } } })
+  await vi.waitFor(() => expect(root.querySelector('#download-2 .actions button')?.textContent).toBe('取消'))
+  expect(root.querySelector('#download-1')).not.toBeNull()
+  expect(root.querySelector('#download-1 button')).toBeNull()
+
+  // 确认前收回取消操作，既不能发出命令，也不应继续保留模态框。
+  button(root.querySelector('#download-2')!, '取消').click()
+  active[1] = { ...legacy, jobId: '2', actions: ['pause'] }
+  window.dispatchEvent(new Event('focus'))
+  await vi.waitFor(() => expect(root.querySelector('#download-2 .actions button')?.textContent).toBe('暂停'))
+  expect(root.querySelector('#download-2 dialog')).toBeNull()
+  expect(bridge.cancel).not.toHaveBeenCalled()
 })

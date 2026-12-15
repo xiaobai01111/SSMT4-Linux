@@ -5,7 +5,7 @@ import { useGameInstallStatus } from '../../../src/composables/games/useGameInst
 import type { GameDirectoryImport, GameDirectoryUpdate, GameDirectoryUpdatePage } from '../../../src/desktop/bridge'
 import { defaults } from '../../../src/desktop/preferences'
 import { usePreferencesStore } from '../../../src/stores/preferences'
-import { translate } from '../../../locales/translate.mjs'
+import { translate } from '../../../src/shared/translate.ts'
 import { mountSurface } from '../support/mount'
 import { button, enter, field, importedDirectory, installStatus, notice, t } from './fixtures'
 

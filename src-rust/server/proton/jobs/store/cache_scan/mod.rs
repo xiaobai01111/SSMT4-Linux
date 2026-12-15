@@ -157,7 +157,7 @@ impl Component {
         // 稳定键不携带上游下载链接。
         let claim = Claim {
             owner: Owner { source: Source::Proton, task: Some(self.job.id), label: self.job.kind.label().into() },
-            key: format!("{}/{}/{}/{role}/{}", self.job.kind.directory(), self.job.id, self.job.release_id, relative.display()),
+            key: format!("{}/{}/{}/{role}/{}", self.job.kind.id(), self.job.id, self.job.release_id, relative.display()),
             usage,
             reason: reason(usage),
         };

@@ -3,6 +3,7 @@
 //! 资源时效、外部文件可用性与任务归属互不替代。管理路径按活动根计算；
 //! 只记录外部源的规范路径和身份，不承诺外盘一直在线。
 
+mod entry;
 pub(crate) mod recovery;
 mod source;
 mod store;
@@ -14,6 +15,7 @@ mod tests;
 
 use super::{layout, manifest, prefix_launcher::PrefixLauncher, registry};
 use crate::server::filesystem::UserDirs;
+use crate::server::game_launch::profile::RuntimeMode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -32,6 +34,8 @@ pub(crate) struct Spec<'a> {
     pub(crate) root: &'a Path,
     pub(crate) channel: &'a str,
     pub(crate) entry: &'a str,
+    // 显式重提相同路径也代表用户确认，不能靠比较新旧登记来推断。
+    pub(crate) explicit_entry: bool,
     pub(crate) launcher: Option<&'a PrefixLauncher>,
     pub(crate) associated: Option<i64>,
 }
@@ -67,29 +71,42 @@ pub(crate) enum ImportState {
     Changed,
     MissingEntry,
     AccessDenied,
+    RuntimeMismatch,
     Unknown,
 }
 
-impl ImportState {
-    const PROBLEMS: [Self; 5] = [Self::Offline, Self::Changed, Self::MissingEntry, Self::AccessDenied, Self::Unknown];
+// 状态、错误码、宿主提示和恢复文案共享一份关联表，双向转换不会漏掉新增的状态。
+type Problem = (&'static str, &'static str, &'static str);
 
-    fn details(self) -> (&'static str, &'static str, &'static str) {
-        match self {
-            Self::Ready => unreachable!("已验证的导入没有错误"),
-            Self::Offline => ("GAME_IMPORT_OFFLINE", "导入的游戏源目录离线", "dataRecovery.reason.importOffline"),
-            Self::Changed => ("GAME_IMPORT_CHANGED", "导入的源目录或工作区已变化", "dataRecovery.reason.importChanged"),
-            Self::MissingEntry => {
-                ("GAME_IMPORT_MISSING_ENTRY", "导入的游戏入口已丢失，请更正游戏入口", "dataRecovery.reason.importMissingEntry")
-            }
-            Self::AccessDenied => {
-                ("GAME_IMPORT_ACCESS_DENIED", "无法访问导入的游戏目录、入口或工作区，请检查权限", "dataRecovery.reason.importAccessDenied")
-            }
-            Self::Unknown => ("GAME_IMPORT_STATUS_UNKNOWN", "无法核验导入的游戏目录、入口或工作区", "dataRecovery.reason.importUnknown"),
-        }
+impl ImportState {
+    const PROBLEMS: [(Self, Problem); 6] = [
+        (Self::Offline, ("GAME_IMPORT_OFFLINE", "导入的游戏源目录离线", "dataRecovery.reason.importOffline")),
+        (Self::Changed, ("GAME_IMPORT_CHANGED", "导入的源目录或工作区已变化", "dataRecovery.reason.importChanged")),
+        (
+            Self::MissingEntry,
+            ("GAME_IMPORT_MISSING_ENTRY", "导入的游戏入口已丢失，请更正游戏入口", "dataRecovery.reason.importMissingEntry"),
+        ),
+        (
+            Self::AccessDenied,
+            ("GAME_IMPORT_ACCESS_DENIED", "无法访问导入的游戏目录、入口或工作区，请检查权限", "dataRecovery.reason.importAccessDenied"),
+        ),
+        (
+            Self::RuntimeMismatch,
+            (
+                "GAME_IMPORT_RUNTIME_MISMATCH",
+                "入口与运行模式不符。Proton 及官方启动器需要 .exe，Linux 原生入口需要执行权限。请保存运行模式或更正入口。",
+                "dataRecovery.reason.importUnknown",
+            ),
+        ),
+        (Self::Unknown, ("GAME_IMPORT_STATUS_UNKNOWN", "无法核验导入的游戏目录、入口或工作区", "dataRecovery.reason.importUnknown")),
+    ];
+
+    fn details(self) -> Problem {
+        Self::PROBLEMS.into_iter().find_map(|(state, info)| (state == self).then_some(info)).expect("已验证的导入没有错误")
     }
 
     fn from_code(code: &str) -> Option<Self> {
-        Self::PROBLEMS.into_iter().find(|state| state.details().0 == code)
+        Self::PROBLEMS.into_iter().find_map(|(state, info)| (info.0 == code).then_some(state))
     }
 
     fn error(self) -> io::Error {
@@ -132,6 +149,11 @@ pub(crate) struct ImportStatus {
 }
 
 impl Binding {
+    pub(super) fn saved_mode(&self, db: &rusqlite::Connection, game: &str) -> io::Result<RuntimeMode> {
+        // 仅关联的正文不承担直接启动职责，始终遵守原受管启动器的 Windows 约束。
+        if self.associated() { Ok(RuntimeMode::Proton) } else { RuntimeMode::saved(db, game) }
+    }
+
     pub(crate) fn associated(&self) -> bool {
         self.workspace_token.is_none()
     }
@@ -150,7 +172,7 @@ impl Binding {
         let data = UserDirs::current()?.data_dir();
         let root = self.open_root(&data, &self.root).map_err(ImportState::error)?;
         self.mapping(&data, &self.root).map_err(ImportState::error)?;
-        source::entry_state(&root, &self.entry).allow_missing_entry()?;
+        entry::stored(&root, &self.entry).allow_missing_entry()?;
         Ok(root)
     }
 
@@ -162,11 +184,11 @@ impl Binding {
     }
 
     /// 状态查询只确认位置及入口可用，不散列外部文件，也不创建工作区。
-    pub(crate) fn status(&self) -> io::Result<ImportStatus> {
+    pub(super) fn status(&self, mode: RuntimeMode) -> io::Result<ImportStatus> {
         let paths = layout::paths(self.job_id, &self.folder)?;
         let data = UserDirs::current()?.data_dir();
         let root = self.root_at(&data);
-        let (state, windows_path) = self.inspect(&data, &root);
+        let (state, windows_path) = self.inspect(&data, &root, Some(mode));
         Ok(ImportStatus {
             job_id: self.job_id.to_string(),
             root: root.into_owned(),
@@ -186,12 +208,10 @@ impl Binding {
         if self.job_id != job || !self.associated() {
             return Err(invalid("请先为当前受管启动器关联游戏正文。"));
         }
-        if !self.entry.is_empty() {
-            manifest::validate_import_entry(&self.entry)?;
-        }
         let data = UserDirs::current()?.data_dir();
         let root = self.root_at(&data);
-        self.inspect(&data, &root).0.require_ready()?;
+        // 用同一入口检查执行 Windows 路径和读取权限校验，不能借原生配置绕过 .exe 规则。
+        self.inspect(&data, &root, Some(RuntimeMode::Proton)).0.require_ready()?;
         if self.entry.is_empty() {
             return Err(invalid("请在已关联的游戏目录中选择游戏正文的 .exe 入口。"));
         }
@@ -201,27 +221,27 @@ impl Binding {
         Ok(entry)
     }
 
-    pub(crate) fn launch_target(&self) -> io::Result<Value> {
-        self.check_independent()?;
+    pub(in crate::server) fn launch_target(&self, mode: RuntimeMode) -> io::Result<Value> {
+        self.check_independent(mode)?;
         let paths = layout::paths(self.job_id, &self.folder)?;
         Ok(json!({"taskId": self.job_id.to_string(), "gameDir": paths.game,
-            "entry": self.entry, "prefix": paths.prefix, "imported": true, "prefixLauncher": self.launcher, "version": null}))
+            "entry": self.entry, "prefix": paths.prefix, "imported": true, "importRoot": self.root, "prefixLauncher": self.launcher, "version": null}))
     }
 
     // 部署也要验证原盘与私有工作区，但不需要序列化启动参数。
-    pub(crate) fn check_independent(&self) -> io::Result<()> {
+    pub(in crate::server) fn check_independent(&self, mode: RuntimeMode) -> io::Result<()> {
         // 关联由现有受管路径启动，绝不把外部正文作为备用启动入口。
         if self.associated() {
             return Err(invalid("关联正文不能代替受管启动器"));
         }
-        self.inspect(&UserDirs::current()?.data_dir(), &self.root).0.require_ready()
+        self.inspect(&UserDirs::current()?.data_dir(), &self.root, Some(mode)).0.require_ready()
     }
 
     // 文件证据不足不丢弃登记；读取登记或活动布局失败仍由调用者报告。
-    fn inspect(&self, data: &Path, root: &Path) -> (ImportState, Option<String>) {
+    fn inspect(&self, data: &Path, root: &Path, mode: Option<RuntimeMode>) -> (ImportState, Option<String>) {
         let checked = self.open_root(data, root).and_then(|dir| self.mapping(data, root).map(|hint| (dir, hint)));
         match checked {
-            Ok((dir, hint)) => (source::entry_state(&dir, &self.entry), hint),
+            Ok((dir, hint)) => (self.entry_state(&dir, mode), hint),
             Err(state) => (state, None),
         }
     }

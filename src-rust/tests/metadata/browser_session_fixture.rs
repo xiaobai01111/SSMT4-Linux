@@ -1,4 +1,6 @@
 //! 真实会话与离线探查共享同一隔离档案，读写顺序由进程回执而非时钟确定。
+#[path = "../fixtures/runtime.rs"]
+mod runtime_fixture;
 use super::{Home, KIND, Result, write_fixture};
 use anyhow::Context;
 use serde_json::{Value, json};
@@ -33,7 +35,7 @@ pub(super) fn browser_home() -> Result<Home> {
     let mut home = Home::new()?;
     // 每个 HOME 独立的安装外壳可在并行测试中提供各自的维护进程。
     let bundle = home.0.path().join("bundle");
-    for dir in ["bin", "runtime", "electron/desktop"] {
+    for dir in ["bin", "runtime", "electron/entry"] {
         fs::create_dir_all(bundle.join(dir))?;
     }
     // 从临时安装布局解析真正的助手入口；不用工作树静态生成物或系统 Electron。
@@ -46,8 +48,10 @@ pub(super) fn browser_home() -> Result<Home> {
         }
     }
     home.1 = binary;
+    // 恢复草稿、工具与目录同样需要此安装包自己的声明，禁止回退工作树。
+    runtime_fixture::install(&bundle.join("resource"))?;
     // 保留维护入口哨兵，只有 Chromium 档案的读写由小型进程夹具提供。
-    let script = "electron/desktop/browser-maintenance.mjs";
+    let script = "electron/entry/browser-maintenance.mjs";
     fs::copy(Path::new(env!("CARGO_MANIFEST_DIR")).join(script), bundle.join(script))?;
     // 执行权限与真实安装一致，避免依赖宿主环境如何调用 shell。
     let worker = bundle.join("runtime/electron-wrapper");
@@ -87,9 +91,9 @@ impl<'a> Session<'a> {
         let session = Self::start(home, origin)?;
         assert_eq!(session.hello["mode"], "normal", "{}", session.hello);
         // 不能把临时恢复档案误认成允许上传可信读数的活动档案。
-        assert_eq!(session.hello["profile"], json!(home.root().join("electron")));
+        assert_eq!(session.hello["profile"], json!(home.profile()));
         // 真实 Chromium 首次打开时会建立存储目录；通常启动测试保留这个现场。
-        fs::create_dir_all(home.root().join("electron/IndexedDB"))?;
+        fs::create_dir_all(home.profile().join("IndexedDB"))?;
         Ok(session)
     }
 

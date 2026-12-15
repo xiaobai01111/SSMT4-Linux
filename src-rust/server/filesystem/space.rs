@@ -28,6 +28,11 @@ fn capacity(blocks: u64, available: u64, unit: u64) -> io::Result<Space> {
 /// 查询具体目标所在挂载点。路径无法访问时不回退到上级挂载点。
 pub(super) fn query_space(root: &Root, target: &Path) -> io::Result<Space> {
     let entry = root.open_relative(root.relative(target)?, OFlags::PATH)?;
+    directory_space(&entry)
+}
+
+/// 已持有目录时直接在该句柄上核实空间，避免重复按路径打开。
+pub(crate) fn directory_space(entry: &File) -> io::Result<Space> {
     let stat = fstatvfs(entry)?;
     // f_bfree 包含保留块；规划普通用户的写入只能使用 f_bavail。
     capacity(stat.f_blocks, stat.f_bavail, stat.f_frsize)

@@ -7,7 +7,7 @@ use std::{
     path::Path,
 };
 
-const SOURCE: &str = "electron/downloads/limits.json";
+const SOURCE: &str = "src/shared/limits.toml";
 
 // 四个整数字段必须齐全；拼错名字不能用零补齐，否则旧配置会读出错误默认值。
 #[derive(Deserialize)]
@@ -43,11 +43,11 @@ struct Bandwidth<'a> {
 }
 
 pub(super) fn emit(out: &Path) -> io::Result<()> {
-    // JSON 不在 Rust 源码目录；单独修改它也必须让 Cargo 更新二进制中的限制。
+    // TOML 不在 Rust 源码目录，单独修改它也必须让 Cargo 更新二进制中的限制。
     println!("cargo:rerun-if-changed={SOURCE}");
-    let json = fs::read_to_string(SOURCE)?;
-    let Rules { ranges, global_bytes_per_second } = serde_json::from_str(&json)?;
-    // 只输出解析后的整数，不把 JSON 字符串当成 Rust 源码。
+    let source = fs::read_to_string(SOURCE)?;
+    let Rules { ranges, global_bytes_per_second } = toml::from_str(&source).map_err(io::Error::other)?;
+    // 只输出解析后的整数，不把 TOML 字符串当成 Rust 源码。
     let max: u64 = global_bytes_per_second.max.parse().map_err(io::Error::other)?;
     let default: u64 = global_bytes_per_second.default.parse().map_err(io::Error::other)?;
     let mut output = File::create(out.join("download_limits.rs"))?;

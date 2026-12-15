@@ -1,5 +1,5 @@
 //! 工作树与用户资源故意使用不同版本；断网即可区分检测来源和业务读者。
-use super::{App, PROTON, fixture_bytes, game_resources, receipt, save, success};
+use super::{App, PROTON, fixture_bytes, game_resources, receipt, runtime_fixture, save, success};
 use serde_json::{Value, json};
 use std::{fs, io, path::Path, process::Command};
 use tempfile::{TempDir, tempdir, tempdir_in};
@@ -18,6 +18,34 @@ fn helper(app: &App) -> Command {
     cmd
 }
 
+// 版本断言取自同一被测程序。并行编辑可能使其指纹与集成测试库不同。
+fn build_id(app: &App) -> io::Result<String> {
+    let output = success(app.command().arg("--version").output()?)?;
+    Ok(String::from_utf8(output).map_err(io::Error::other)?.trim().to_owned())
+}
+
+// 使用临时资源目录声明一个新的同协议加载器。被测宿主与其余测试使用完全相同的二进制。
+fn install_declarations(resources: &Path) -> io::Result<()> {
+    let mut paths = runtime_fixture::install(resources)?;
+    let path = paths.remove("loaders").ok_or_else(|| io::Error::other("缺少加载器模块"))?;
+    let mut loaders: Value = toml::from_slice(&fixture_bytes(&path)?).map_err(io::Error::other)?;
+    loaders["test-loader"] = loaders["dx11"].clone();
+    loaders["test-loader"]["sequence"] = json!(100);
+    loaders["test-loader"]["importers"] = json!(["demo"]);
+    save(&path, toml::to_string(&loaders).map_err(io::Error::other)?)
+}
+
+// 未升级的目录不能从开发机上的另一份索引补齐。
+fn check_legacy_layout(app: &App) -> io::Result<()> {
+    fs::create_dir(app.repo.path().join("Runtime"))?;
+    save(&app.repo.path().join("Runtime/loaders.toml"), "old = true")?;
+    let failed = helper(app).args(["ui-migoto", "read"]).output()?;
+    assert!(!failed.status.success());
+    let message = String::from_utf8_lossy(&failed.stderr);
+    assert!(message.contains("Runtime/sources.toml") && message.contains("恢复资源"));
+    Ok(())
+}
+
 // 夹具只把映射放在开发目录；普通登记表中没有对应游戏名称。
 fn check_importer(app: &App) -> io::Result<()> {
     let directory = app.repo.path().join("3DMigoto");
@@ -26,9 +54,12 @@ fn check_importer(app: &App) -> io::Result<()> {
         &directory.join("sources.toml"),
         "version=2\n[[sources]]\nid='demo'\nname='Worktree'\ngame_id='example-game'\nrepo='example/demo'\n",
     )?;
+    check_legacy_layout(app)?;
+    install_declarations(app.repo.path())?;
     // 导入器设置直接读文件，不经过资源检测的版本回执。
     let status = receipt(helper(app).args(["ui-migoto", "read"]).output())?;
     assert_eq!(status["importers"][0]["name"], "Worktree");
+    assert_eq!(status["importers"][0]["capabilities"][1]["mode"], "test-loader");
     assert_eq!(status["importers"][0]["gameName"], "示例游戏");
     Ok(())
 }
@@ -48,6 +79,12 @@ fn worktree_checks_and_game_readers_leave_both_resource_trees_untouched() -> io:
     assert_eq!(checked["remote"]["Proton"], 42);
     assert_eq!(checked["remote"]["Game/Example Game"], 7);
     assert_eq!(checked["available"], false);
+    // 桌面转发只交付版本映射，私有票据保留完整原生预览。
+    let window = receipt(helper(&app).args(["resource-update", "desktop-check"]).output())?;
+    assert_eq!(window["value"]["local"], checked["package"]["resources"]);
+    assert_eq!(window["value"]["selected"], status["sources"][0]["id"]);
+    assert_eq!(window["value"]["preview"], checked);
+    assert_eq!(serde_json::from_str::<Value>(window["ticket"].as_str().unwrap())?, checked);
     let games = receipt(helper(&app).args(["resource-update", "games"]).output())?;
     assert_eq!(games[0]["id"], "example-game");
     let icon = success(helper(&app).args(["resource-update", "game-art", "example-game", "icon"]).output()?)?;
@@ -93,7 +130,7 @@ fn worktree_version_is_local_and_missing_files_do_not_fall_back() -> io::Result<
     let check = || receipt(helper(&app).args(["ui-version", "check"]).output());
     let dev = check()?;
     assert_eq!(dev["local"], env!("SSMT4_VERSION"));
-    assert_eq!(dev["build"], ssmt4_linux::BUILD_ID);
+    assert_eq!(dev["build"], build_id(&app)?);
     assert_eq!(dev["sources"][0]["release"], json!({"tag":"7.1.0","status":"update"}));
     assert_eq!(dev["configuration"], json!(version_file));
     assert_eq!(receipt(helper(&app).args(["ui-version", "edit"]).output())?, json!(version_file));
@@ -162,7 +199,7 @@ page_url = "https://mirror.invalid/releases"
     assert_eq!(
         preview,
         json!({
-            "local": "7.1.0-rc.3", "build": ssmt4_linux::BUILD_ID, "configuration": version_file,
+            "local": "7.1.0-rc.3", "build": build_id(&app)?, "configuration": version_file,
             "worktree": true, "includePrereleases": true,
             "sources": [{"name": "Worktree mirror", "release": {"status": "preview_unsupported"}}]
         })

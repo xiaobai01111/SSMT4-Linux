@@ -9,14 +9,16 @@ use crate::server::{
     proton::jobs::{Control, RemoteMod, store::Progress},
     task_progress::Frame,
 };
+use serde_json::{json, to_value};
 use std::{fs, io, path::Path};
 
 fn fixture(item: i64) -> RemoteMod {
     RemoteMod {
+        workspace: crate::server::migoto::local_mods::ModWorkspace::Dx11,
         game: "fixture-game".into(),
         // 高于 JS 安全整数上限的安装代次仍保持原编号。
         task: 9_007_199_254_740_993,
-        provider: Provider::Nexus,
+        provider: Provider::try_from("nexus".to_owned()).unwrap(),
         item,
         file: 21,
         name: "远程 Mod.zip".into(),
@@ -31,11 +33,17 @@ store_test!(remote_mod_active_progress_cancel_and_history, {
     let id = queued.job_id;
     // 去重不抢占排队顺序；活动游标也不会返回已经跳过的父号。
     assert_eq!(duplicate.job_id, id);
-    assert_eq!(store.next_remote(true)?.unwrap().id, id);
+    assert_eq!(store.next_remote()?.unwrap().id, id);
     assert_eq!(store.remote_page(Some(id))?[0].job_id, pending.job_id);
     let view = serde_json::to_value(queued)?;
     assert_eq!(view["kind"], "remoteMod");
-    assert_eq!(view["releaseId"], "fixture-game:9007199254740993:nexus:40:21");
+    assert_eq!(view["releaseId"], "fixture-game:9007199254740993:dx11:nexus:40:21");
+    // 原始任务号不得截断，且附件中不会出现名称或许可。
+    assert_eq!(view["actions"], json!(["cancel"]));
+    assert_eq!(
+        view["remoteMod"],
+        json!({"game":"fixture-game","task":"9007199254740993","workspace":"dx11","provider":"nexus","item":40,"file":21})
+    );
     assert_eq!(view["name"], "远程 Mod.zip");
     let secret = view.get("grant");
     assert!(secret.is_none());
@@ -63,6 +71,10 @@ store_test!(remote_mod_active_progress_cancel_and_history, {
     let (history, _) = store.history_page(None)?;
     assert_eq!((history[1].job_id, history[1].phase.as_str(), history[1].received), (id, "cancelled", 8));
     assert_eq!(history[1].total, Some(12));
+    // 结算后从公共历史读出的附件与入队时相同，取消能力同时消失。
+    let cancelled = to_value(&history[1])?;
+    assert_eq!(cancelled["remoteMod"], view["remoteMod"]);
+    assert_eq!(cancelled["actions"], json!([]));
     // 授权不能出现在主库，也不能写进尚未并入主库的事务日志。
     assert_grant_not_persisted(&UserDirs::current()?.config_dir())
 });
@@ -101,7 +113,10 @@ store_test!(remote_mod_restart_settles_interrupted_work_and_keeps_published_hist
     // 清空可见历史不破坏回执，也不会使任务再次变成可领取状态。
     resumed.clear_history()?;
     assert!(resumed.history_page(None)?.0.is_empty());
-    assert!(resumed.public(done)?.history_cleared);
+    let hidden = resumed.public(done)?;
+    assert!(hidden.history_cleared);
+    // 已清除的终态仍可用于对账，不因可见性变化丢失目标。
+    assert_eq!(to_value(hidden)?["remoteMod"], to_value(&history[0])?["remoteMod"]);
     Ok(())
 });
 
@@ -114,3 +129,53 @@ fn assert_control_error(store: &mut super::Store, (id, command): (i64, Control),
 fn observed(phase: &str, received: u64) -> Frame<'_> {
     Frame { phase, received: Some(received), total: Some(12), ..Frame::default() }
 }
+
+store_test!(remote_mod_duplicate_is_scoped_to_workspace, {
+    let (mut store, _session) = protected_store()?;
+    let first = store.enqueue_remote(fixture(40), None)?;
+    let mut other = fixture(40);
+    other.workspace = crate::server::migoto::local_mods::ModWorkspace::Dx12;
+    let workspace = other.workspace;
+    let second = store.enqueue_remote(other, None)?;
+    assert_ne!(first.job_id, second.job_id);
+    assert_eq!(store.remote_job(second.job_id)?.unwrap().request.workspace, workspace);
+    store.settle_remote(second.job_id, ("complete", None))?;
+    let (history, _) = store.history_page(None)?;
+    let published = to_value(&history[0])?;
+    assert_eq!(published["releaseId"], "fixture-game:9007199254740993:dx12:nexus:40:21");
+    assert_eq!(published["remoteMod"]["workspace"], "dx12");
+    assert_eq!(published["actions"], json!([]));
+    Ok(())
+});
+
+store_test!(removed_workspace_never_claims_another_directory_or_blocks_following_jobs, {
+    let (mut store, _session) = protected_store()?;
+    let publishing = store.enqueue_remote(fixture(60), None)?.job_id;
+    let cancelling = store.enqueue_remote(fixture(61), None)?.job_id;
+    let registered = store.enqueue_remote(fixture(62), None)?.job_id;
+    store.remote_phase(publishing, observed("publishing", 12))?;
+    store.remote_phase(cancelling, observed("cancelling", 6))?;
+    // 模拟新版声明不再提供的合法旧键。当前声明中的工作区及目录保持不变。
+    store
+        .db
+        .write_transaction(|tx| {
+            let changed = tx.execute("UPDATE remote_mod_jobs SET workspace='retired' WHERE job_id IN (?1,?2)", [publishing, cancelling])?;
+            assert_eq!(changed, 2);
+            Ok(())
+        })
+        .map_err(io::Error::other)?;
+    drop(store);
+
+    let mut resumed = super::Store::for_user()?;
+    resumed.recover_remote_mods("测试中断")?;
+    assert!(resumed.remote_page(None)?.is_empty());
+    let (history, _) = resumed.history_page(None)?;
+    // 未知工作区不能生成当前可点击的目标，也不能抹去原键、已有字节和用户取消意图。
+    assert_eq!((history[0].job_id, history[0].error.as_deref()), (registered, Some("测试中断")));
+    assert_eq!((history[1].job_id, history[1].phase.as_str(), history[1].received), (cancelling, "cancelled", 6));
+    assert_eq!((history[2].job_id, history[2].phase.as_str(), history[2].received), (publishing, "failed", 12));
+    let lost = to_value(&history[2])?;
+    assert_eq!(lost["releaseId"], "fixture-game:9007199254740993:retired:nexus:60:21");
+    assert!(lost["remoteMod"].is_null());
+    Ok(())
+});

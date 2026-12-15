@@ -1,10 +1,12 @@
 //! 从已登记的发行接口获取元数据；只采用清单匹配的附件名，不跟随响应给出的下载链接。
 
-use super::{LIBRARY, MANIFEST, MANIFEST_LIMIT, PackagePlan, PackageRow, Version, ZIP_LIMIT, invalid, plan::Attachment, valid_tag};
+#[cfg(test)]
+use super::LIBRARY;
+use super::{MANIFEST, MANIFEST_LIMIT, PackagePlan, PackageRow, Version, ZIP_LIMIT, invalid, plan::Attachment, valid_tag};
 use crate::server::{
     game_install::{manifest::hex, transfer::decode},
     http,
-    migoto::sources::PackageSource,
+    migoto::sources::{PackageSource, asset_name},
 };
 use serde::Deserialize;
 use std::io;
@@ -39,6 +41,7 @@ struct Package {
     row: PackageRow,
     zip: Asset,
     manifest: Option<Asset>,
+    asset_pattern: Option<String>,
 }
 
 impl Asset {
@@ -66,8 +69,8 @@ impl Release {
         }
         let published_at = self.published_at?;
         let mut assets = self.assets;
-        let zip = take_zip(&mut assets, &source.patterns, &self.tag_name)?;
-        let needs_manifest = source.id == LIBRARY;
+        let (zip, asset_pattern) = take_zip(&mut assets, &source.patterns, &self.tag_name)?;
+        let needs_manifest = super::sources::Archive::for_id(&source.id) == super::sources::Archive::Library;
         let manifest = if needs_manifest { assets.into_iter().find(|a| a.name == MANIFEST && a.state == "uploaded") } else { None };
         // 旧核心库只有 ZIP，缺少独立的 DLL 签名清单；仍显示版本但不可安装。
         // 可下载只表示元数据满足条件；附件内容和核心库签名仍须在安装时验证。
@@ -80,21 +83,21 @@ impl Release {
             },
             zip,
             manifest,
+            asset_pattern,
         })
     }
 }
 
-fn take_zip(assets: &mut Vec<Asset>, patterns: &[String], tag: &str) -> Option<Asset> {
+fn take_zip(assets: &mut Vec<Asset>, patterns: &[String], tag: &str) -> Option<(Asset, Option<String>)> {
     // 不用 release 自动生成的源码 ZIP，也不把其他手动安装附件当作发行包。
     // 清单的附件模式顺序决定同一发行中多个候选的优先级。
-    let index = patterns.iter().find_map(|pattern| {
-        let (prefix, suffix) = pattern.split_once("{tag}")?;
-        assets.iter().position(|asset| {
-            // GitHub 尚未完成上传的附件不能抢占可用候选。
-            asset.state == "uploaded" && asset.name.strip_prefix(prefix).and_then(|name| name.strip_suffix(suffix)) == Some(tag)
-        })
-    })?;
-    Some(assets.swap_remove(index))
+    patterns.iter().find_map(|pattern| {
+        let expected = asset_name(pattern, tag)?;
+        // GitHub 尚未完成上传的附件不能抢占可用候选。
+        let index = assets.iter().position(|asset| asset.state == "uploaded" && asset.name == expected)?;
+        let frozen = pattern.contains("{version}").then(|| pattern.clone());
+        Some((assets.swap_remove(index), frozen))
+    })
 }
 
 fn next_page(headers: &HeaderMap) -> bool {
@@ -123,7 +126,7 @@ pub(super) fn releases(source: &PackageSource) -> io::Result<Vec<PackageRow>> {
     let client = http::agent();
     let mut packages = Vec::new();
     for page in 1.. {
-        let url = source.urls.releases(&source.repo, page)?;
+        let url = source.github()?.releases(&source.repo, page)?;
         let mut response = request_full_body(&client, url.as_str())?;
         let releases: Vec<Release> = serde_json::from_slice(&http::read_body(response.body_mut(), PAGE_LIMIT)?)?;
         packages.extend(releases.into_iter().filter_map(|release| release.package(source)).map(|package| package.row));
@@ -141,7 +144,7 @@ pub(super) fn releases(source: &PackageSource) -> io::Result<Vec<PackageRow>> {
 /// 把指定标签的可安装附件冻结，后续传输不再查询发行列表。
 pub(super) fn release(source: PackageSource, tag: &str) -> io::Result<PackagePlan> {
     // 只查询选定标签，不重扫全部发行，也不取最新版本替代。
-    let url = source.urls.release(&source.repo, tag)?;
+    let url = source.github()?.release(&source.repo, tag)?;
     let mut response = request_full_body(&http::agent(), url.as_str())?;
     // API 与缓存共用精确标签，不能因重定向解析到另一个版本。
     let release: Release = serde_json::from_slice(&http::read_body(response.body_mut(), PAGE_LIMIT)?)?;
@@ -156,18 +159,26 @@ fn freeze(source: PackageSource, tag: &str, release: Release) -> io::Result<Pack
         .package(&source)
         .filter(|p| p.row.downloadable == Some(true))
         .ok_or_else(|| invalid(format!("{} {tag} 没有可安装的发行附件。", source.id)))?;
+    let download_url = Some(source.github()?.download_url.clone());
     let plan = PackagePlan {
         source: source.id,
         repo: source.repo,
         version: package.row.version.version,
-        download_url: Some(source.urls.download_url),
+        download_url,
         runtime_sha256: None,
+        asset_pattern: package.asset_pattern,
         published_at: package.row.version.published_at,
         zip: package.zip.into_attachment()?,
         manifest: package.manifest.map(Asset::into_attachment).transpose()?,
     };
     plan.validate(&plan.source, tag)?;
     Ok(plan)
+}
+
+// 用本地发行 JSON 覆盖解析、匹配与计划冻结，不向公共仓库发起测试请求。
+#[cfg(test)]
+pub(super) fn freeze_fixture(source: PackageSource, tag: &str, release: serde_json::Value) -> io::Result<PackagePlan> {
+    freeze(source, tag, serde_json::from_value(release)?)
 }
 
 #[cfg(test)]
@@ -182,7 +193,7 @@ mod tests {
             repo: "Example/Library".into(),
             patterns: vec!["LIB-{tag}.zip".into(), "ALT-{tag}.zip".into()],
             pinned: None,
-            urls: crate::server::migoto::sources::legacy().unwrap().clone(),
+            urls: Some(crate::server::migoto::sources::legacy().unwrap().clone()),
         };
         let json = r#"{
             "tag_name":"v1.0-beta+2", "draft":false, "prerelease":true,
@@ -208,7 +219,7 @@ mod tests {
             repo: "StarBobis/ZZMIDX12-Package".into(),
             patterns: vec!["ZZMIDX12-Package-{tag}.zip".into()],
             pinned: None,
-            urls: crate::server::migoto::sources::legacy().unwrap().clone(),
+            urls: Some(crate::server::migoto::sources::legacy().unwrap().clone()),
         };
         let metadata = r#"{
             "tag_name":"V0.1.0", "draft":false, "published_at":"2026-01-01T00:00:00Z", "assets":[
@@ -239,8 +250,8 @@ provider = "github_releases"
 x86_64 = ["Core-{tag}.zip"]"#;
         write_manifest(&path, config)?;
         let (_, selected) = super::super::requested_install(root.path(), LIBRARY, "v1")?;
-        assert_eq!(selected.urls.releases(&selected.repo, 2)?.as_str(), "https://index.example/list/Studio/Mods?per_page=100&page=2");
-        assert_eq!(selected.urls.release(&selected.repo, "v1")?.as_str(), "https://index.example/detail/v1/Studio/Mods");
+        assert_eq!(selected.github()?.releases(&selected.repo, 2)?.as_str(), "https://index.example/list/Studio/Mods?per_page=100&page=2");
+        assert_eq!(selected.github()?.release(&selected.repo, "v1")?.as_str(), "https://index.example/detail/v1/Studio/Mods");
         // 活动清单和上游响应都不能事后为同一任务更换附件站点。
         write_manifest(&path, config.replace("cdn.example", "next.example"))?;
         let release = serde_json::from_value(serde_json::json!({

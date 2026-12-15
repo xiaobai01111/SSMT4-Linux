@@ -3,13 +3,14 @@ import { h, nextTick, ref } from 'vue'
 import GameRulesSettings from '../../../src/components/games/install/GameRulesSettings.vue'
 import GameSettingsDialog from '../../../src/components/games/profile/GameSettingsDialog.vue'
 import type { GameMaintenance, GameRulesPreview, ProtonReply } from '../../../src/desktop/bridge'
-import { parseProfile, profileDefaults } from '../../../src/features/games/profile'
+import { profileDefaults } from '../../../src/features/games/profile'
 import { mountSurface } from '../support/mount'
-import { button, enter, field, installed, installStatus, notice, resource, t } from './fixtures'
+import { button, enter, field, installed, installStatus, notice, resource, saveProfileDraft, t } from './fixtures'
 
 // 同时保留文件改名和结构化值变更，避免预览退化为笼统的规则数。
 const ready: GameRulesPreview = {
   phase: 'ready', revision: 'signed-r7', blocked: false, bytes: '320', launcher: 'atlas.exe', paths: [],
+  launchEnvironment: [{ key: 'DEVICE_MODE', value: 'portable' }, { key: 'DEVICE_THEME', value: 'compact' }],
   rules: [{ action: 'disable', path: 'old.dll' },
     { action: 'set_field', path: 'config.json', key_path: ['video', 'quality'], from: 'high', to: 'medium' },
     { action: 'set_field', path: 'KRSDKConfig.json', key_path: ['KR_ChannelId'], to: '205' },
@@ -50,7 +51,7 @@ test('预览、应用和还原跟随同一安装的真实终态', async () => {
   await vi.waitFor(() => expect(root.textContent).toContain('old.dll.disable'))
   expect(root.textContent).toContain('video.quality "high" → "medium"')
   expect(root.textContent).toContain('KR_ChannelId → "205"')
-  expect(root.textContent).toContain('STEAMDECK=1 · SteamOS=1')
+  expect(root.textContent).toContain('DEVICE_MODE=portable · DEVICE_THEME=compact')
   expect(root.textContent).toContain('atlas.exe')
   expect(root.textContent).toContain('320')
 
@@ -78,11 +79,14 @@ test('预览、应用和还原跟随同一安装的真实终态', async () => {
 
 test('重开设置显示旧回执的已应用路径，不推断没有记录的动作', async () => {
   const previewRules = vi.fn().mockResolvedValue({
-    value: { ...ready, phase: 'applied', rules: [], paths: ['mods/config.ini'], launcher: null },
+    value: { ...ready, phase: 'applied', rules: [], paths: ['mods/config.ini'], launcher: null, launchEnvironment: undefined, launchEnvironmentError: '缺少环境声明' },
   })
   const { root } = await mountRules({ previewRules })
   await vi.waitFor(() => expect(root.textContent).toContain(t('game.rules.applied')))
   expect(root.textContent).toContain('mods/config.ini')
+  // 声明问题与历史收据分开显示，旧预览的变量不能进入这次回执。
+  expect(root.textContent).toContain('缺少环境声明')
+  expect(root.textContent).not.toContain('DEVICE_MODE')
   expect(root.querySelector('.rules-list')).toBeNull()
   expect(button(root, 'game.maintenance.restore').disabled).toBe(false)
 })
@@ -118,9 +122,9 @@ test('规则读取可重试，空预览不给出应用入口，受理失败清�
 test('规则的启动前置和环境变量只读显示，同名自定义值不被改写', async () => {
   const target = resource()
   const profile = profileDefaults(target.id, target.name)
-  profile.launch.env = [{ key: 'SteamOS', value: '0' }]
+  profile.launch.env = [{ key: 'DEVICE_THEME', value: '0' }]
   const read = vi.fn(async () => ({ value: profile }))
-  const save = vi.fn<(id: string, payload: string) => Promise<{ value: null }>>().mockResolvedValue({ value: null })
+  const save = vi.fn(saveProfileDraft)
   // 规则来自安装回执，与从数据库读取的配置草稿不是同一份数据。
   const previewRules = async () => ({ value: { ...ready, phase: 'applied', launcher: 'tools/wrapper.exe', steamDeck: true, rules: [] } })
   const { root } = await mountSurface(GameSettingsDialog, {
@@ -135,8 +139,8 @@ test('规则的启动前置和环境变量只读显示，同名自定义值不�
   launchTab.click()
   await vi.waitFor(() => expect(root.textContent).toContain(t('game.rules.injectedEnvironment')))
   expect(root.textContent).toContain('tools/wrapper.exe')
-  expect(root.textContent).toContain('STEAMDECK=1')
-  expect(root.textContent).toContain('SteamOS=1')
+  expect(root.textContent).toContain('DEVICE_MODE=portable')
+  expect(root.textContent).toContain('DEVICE_THEME=compact')
   // 用户可识别哪个默认值被覆盖，但这里只能编辑自己的配置行。
   expect(root.textContent).toContain(t('game.rules.overriddenByCustom'))
   expect(field<HTMLInputElement>(root, 'game.launch.variableValue').value).toBe('0')
@@ -147,5 +151,6 @@ test('规则的启动前置和环境变量只读显示，同名自定义值不�
   button(root, 'game.settings.save').click()
   await vi.waitFor(() => expect(root.querySelector('.editor-sync')?.textContent).toBe(t('game.settings.synchronized')))
   const [, payload] = save.mock.lastCall!
-  expect(parseProfile(payload, profile).launch.env).toEqual([{ key: 'SteamOS', value: '0' }])
+  const { draft } = JSON.parse(payload)
+  expect(draft.launch.env).toEqual([{ key: 'DEVICE_THEME', value: '0' }])
 })

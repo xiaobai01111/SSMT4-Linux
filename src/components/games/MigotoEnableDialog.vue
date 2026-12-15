@@ -4,19 +4,23 @@ import 'daisyui/components/modal.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import MigotoCheckReport from './MigotoCheckReport.vue'
 import MigotoModePicker from './MigotoModePicker.vue'
-import type { MigotoMode } from '@/features/games/launch'
+import { loaderFor, statusFor, type MigotoMode } from '@/features/games/launch'
 import { isMigotoModeAvailable } from '@/features/games/migoto'
 import type { GameProfile } from '@/features/games/profile'
+import { loaderLabel } from '@/features/mods/managers'
 import type { MigotoSnapshot } from '@/features/mods/migoto'
 
-const props = defineProps<{ gameId: string, profile: GameProfile, importer: MigotoSnapshot['importers'][number] }>()
+const props = defineProps<{ gameId: string, profile: GameProfile, importer: MigotoSnapshot['importers'][number], targetMode?: MigotoMode }>()
 const emit = defineEmits<{ confirm: [mode: MigotoMode], closed: [] }>()
 const id = useId()
 const t = useUiText()
 const dialog = useTemplateRef<HTMLDialogElement>('dialog')
-const mode = ref(props.profile.launch.migotoMode)
-const fixedMode = computed(() => props.profile.launch.migotoMode === 'dx11'
-  && Boolean(props.importer.dx12Status) && !props.importer.wwmiDx12 && !isMigotoModeAvailable('dx12', props.importer))
+const mode = ref(props.targetMode ?? props.profile.launch.migotoMode)
+// 加载器页面只检查目标模式，普通游戏设置可以在所有受支持的版本间选择。
+const choices = computed(() => props.targetMode ? [props.targetMode] : undefined)
+const fixedMode = computed(() => !!props.targetMode || (loaderFor(mode.value).protocol === 'importer'
+  && Boolean(props.importer.dx12Status) && props.importer.capabilities?.length === 1))
+const switching = computed(() => props.profile.launch.migotoEnabled && props.profile.launch.migotoMode !== mode.value)
 const open = ref(false)
 const modeAvailable = computed(() => isMigotoModeAvailable(mode.value, props.importer))
 const { available, result, failure, pending, check } = useMigotoCheck(() => {
@@ -51,17 +55,22 @@ onBeforeUnmount(() => dialog.value?.close())
     <div class="modal-box enable-box">
       <header class="enable-header">
         <span class="enable-icon"><AppIcon name="layers" /></span>
-        <h2 :id="`${id}-title`">{{ t('game.launch.migotoEnabled') }}</h2>
+        <h2 :id="`${id}-title`">{{ t(switching ? 'migoto.manager.switchTitle' : 'game.launch.migotoEnabled') }}</h2>
         <button type="button" class="btn btn-sm btn-ghost btn-square" :aria-label="t('game.common.close')"
           :title="t('game.common.close')" @click="dismiss"><AppIcon name="close" /></button>
       </header>
       <div class="enable-scroll">
-        <p :id="`${id}-hint`" class="enable-hint">{{ t(fixedMode ? 'migoto.mode.enableSingleHint' : 'migoto.mode.enableHint') }}</p>
+        <p :id="`${id}-hint`" class="enable-hint" :class="{ 'switch-warning': switching }">
+          {{ switching ? t('migoto.manager.switchConfirm', {
+            game: importer.gameName ?? gameId, from: loaderLabel(profile.launch.migotoMode, importer), to: loaderLabel(mode, importer),
+          }) : t(fixedMode ? 'migoto.mode.enableSingleHint' : 'migoto.mode.enableHint') }}
+        </p>
         <div class="enable-flow">
           <section class="enable-modes" :aria-labelledby="`${id}-modes`">
-            <MigotoModePicker v-model="mode" class="enable-picker" :importer="importer" :fixed="fixedMode" />
-            <p v-if="importer.vulkan?.importer === 'efmi-vulkan'" class="enable-hint vulkan-note">
-              {{ t('migoto.mode.efmiUnavailable', { version: importer.vulkan.version }) }}
+            <MigotoModePicker v-model="mode" class="enable-picker" :importer="importer" :fixed="fixedMode"
+              :choices="choices" :selected-hints="!!choices" />
+            <p v-if="!targetMode && importer.vulkan" class="enable-hint vulkan-note">
+              {{ t(statusFor(importer.vulkan.importer).hint, { version: importer.vulkan.version }) }}
             </p>
           </section>
           <section class="enable-checks" :aria-labelledby="`${id}-checks`">
@@ -77,7 +86,7 @@ onBeforeUnmount(() => dialog.value?.close())
           <AppIcon name="refresh" />
           {{ t('migoto.check.recheck') }}
         </button>
-        <button type="submit" class="btn btn-sm btn-primary enable-confirm" :disabled="!result?.ready">{{ t('migoto.mode.enable') }}</button>
+        <button type="submit" class="btn btn-sm btn-primary enable-confirm" :disabled="!result?.ready">{{ t(switching ? 'migoto.manager.switch' : 'migoto.mode.enable') }}</button>
       </form>
     </div>
   </dialog>
@@ -159,8 +168,12 @@ onBeforeUnmount(() => dialog.value?.close())
   font-size: 0.875rem;
 }
 
-/* 单一纵向流程：先选导入器，再看整宽的依赖检查。
-   原来的左右两栏会让选择区与结果区高度失衡，并在左栏留下大片空白。 */
+.switch-warning {
+  color: var(--text);
+  font-weight: 600;
+  line-height: 1.6;
+}
+
 .enable-flow {
   display: grid;
   gap: 1.5rem;

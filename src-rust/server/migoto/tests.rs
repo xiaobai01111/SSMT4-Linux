@@ -1,6 +1,7 @@
 //! 覆盖共享开关、导入器选项和安装任务三个独立的持久化范围。
 
 mod adapters;
+mod tool_settings;
 
 use super::sources::parse_importers;
 use super::{Change, Options, configured_game, database, for_check, importers, requested_change, save, snapshot};
@@ -107,6 +108,9 @@ fn migoto_keeps_settings_and_installation_ids_in_their_own_scopes() -> anyhow::R
     assert_eq!(unregistered["options"]["delay"], 30);
     // 未安装项不发送空任务 ID，但仍保留自己的选项。
     let uninstalled = &status["importers"][1];
+    // 旧清单保留已保存选项及 DX12 声明，不为缺失的 DX11 参数猜测默认值。
+    let dx11 = uninstalled.get("dx11");
+    assert!(checked.dx11.is_none() && dx11.is_none());
     assert_eq!(uninstalled["gameName"], "测试游戏");
     let task = uninstalled.get("taskId");
     assert!(task.is_none());
@@ -124,6 +128,116 @@ fn migoto_rejects_ambiguous_source_mappings() {
     assert!(parse_importers(duplicate.as_bytes()).is_err());
     let upper = SOURCES.replace("id = \"b\"", "id = \"B\"");
     assert!(parse_importers(upper.as_bytes()).is_err());
+}
+
+#[test]
+fn migoto_projects_each_declared_dx11_argument_independently_of_dx12() -> anyhow::Result<()> {
+    // 主仓测试不要求另行检出资源仓库。用同一份清单覆盖已有开关和新游戏。
+    let declarations = [
+        ("wwmi", "-dx11"),
+        ("zzmi", "-use-d3d11"),
+        ("efmi", "-force-d3d11"),
+        ("gimi", "-force-d3d11"),
+        ("srmi", "-force-d3d11"),
+        ("himi", "-force-d3d11"),
+        ("sample-mi", "-sample-d3d11"),
+    ];
+    let mut manifest = String::new();
+    for (id, flag) in declarations {
+        manifest.push_str(&format!(
+            "[[sources]]\nid='{id}'\nname='{id}'\nrepo='example/{id}'\ngame_id='game-{id}'\n[sources.dx11]\nargument='{flag}'\n"
+        ));
+    }
+    // 最后一个游戏同时声明两种参数，切换 DX11 开关不能覆盖另一种模式。
+    manifest.push_str(PROJECT_BUNNY);
+    let mapped = parse_importers(manifest.as_bytes())?;
+    assert_eq!(mapped.len(), declarations.len());
+    for (source, (id, flag)) in mapped.iter().zip(declarations) {
+        assert_eq!(source.id, id);
+        assert_eq!(serde_json::to_value(&source.dx11)?, json!({"argument":flag}));
+    }
+    let changed = manifest.replace("-sample-d3d11", "-other-renderer");
+    let updated = parse_importers(changed.as_bytes())?.pop().context("缺少自定义导入器")?;
+    assert_eq!(updated.id, "sample-mi");
+    assert_eq!(serde_json::to_value(updated.dx11)?, json!({"argument":"-other-renderer"}));
+    assert_eq!(serde_json::to_value(updated.dx12)?["argument"], "-use-d3d12");
+    Ok(())
+}
+
+#[test]
+fn migoto_rejects_malformed_dx11_declarations_and_non_game_sources() {
+    let manifest = |argument: &str| format!("{SOURCES}\n[sources.dx11]\nargument = {}", json!(argument));
+    // 限长包括第一个连字符。空白、控制字符和命令片段不能被裁剪后重新解释。
+    assert!(parse_importers(manifest(&format!("-{}", "a".repeat(63))).as_bytes()).is_ok());
+    let malformed = ["", "-", "dx11", "--dx11", "-1", "-游戏", " -a", "-a ", "-a -b", "-a\tb", "-a\n", "-a\0"];
+    let fragments = ["-a/b", "-a\\b", "-a\"b", "-a'b", "%command%", "-a%command%", "-a;run", "-a=1"];
+    let too_long = format!("-{}", "a".repeat(64));
+    for value in malformed.into_iter().chain(fragments).chain([too_long.as_str()]) {
+        let error = parse_importers(manifest(value).as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("DX11"), "{value:?}: {error}");
+    }
+    // 显式表必须只有 argument，不能混入安装权限或把独立包改为直启来源。
+    let valid = manifest("-custom");
+    for invalid in [
+        format!("{SOURCES}\n[sources.dx11]"),
+        format!("{SOURCES}\ndx11 = ['-one']"),
+        format!("{SOURCES}\n[sources.dx11]\nargument = 1"),
+        format!("{valid}\nversion = 'v1.0.0'"),
+        valid.replace("game_id = \"game-b\"", ""),
+        valid.replace("id = \"b\"", "id = \"xxmi-libs\""),
+        valid.replace("id = \"b\"", "id = \"zzmidx12\"\n    provider = \"github_releases\""),
+    ] {
+        assert!(parse_importers(invalid.as_bytes()).is_err(), "{invalid}");
+    }
+}
+
+#[test]
+fn dx11_ini_policy_is_explicit_and_independent_of_renderer_arguments() -> anyhow::Result<()> {
+    // 用同一个新导入器切换策略，缺少直启参数的发行方入口也可独立声明。
+    let base = SOURCES.replace("id = \"b\"", "id = \"sample-mi\"");
+    for (field, expected) in [("", false), ("optimize_dx11_ini = false", false), ("optimize_dx11_ini = true", true)] {
+        let manifest = format!("{base}\n{field}\n");
+        let mapped = parse_importers(manifest.as_bytes())?;
+        let [other, sample] = mapped.as_slice() else { anyhow::bail!("应保留两项游戏绑定") };
+        assert!(!other.optimize_dx11_ini);
+        assert_eq!(sample.id, "sample-mi");
+        assert!(sample.dx11.is_none());
+        assert_eq!(sample.optimize_dx11_ini, expected);
+        // 设置快照只读投影有效布尔值，不混入用户选项。
+        assert_eq!(serde_json::to_value(sample)?["optimizeDx11Ini"], expected);
+        let both = format!("{manifest}[sources.dx11]\nargument = '-sample-d3d11'\n{PROJECT_BUNNY}");
+        let projected = parse_importers(both.as_bytes())?.pop().context("缺少双模式导入器")?;
+        assert_eq!(projected.optimize_dx11_ini, expected);
+        // 普通直启与 Mod 的参数来自同一份声明，不为没有适配器的游戏猜测参数。
+        use super::MigotoMode;
+        assert_eq!(projected.renderer_argument(MigotoMode::try_from("dx11".to_owned()).unwrap()), Some("-sample-d3d11"));
+        assert_eq!(projected.renderer_argument(MigotoMode::try_from("dx12".to_owned()).unwrap()), Some("-use-d3d12"));
+        assert_eq!(projected.renderer_argument(MigotoMode::try_from("zzmidx12".to_owned()).unwrap()), None);
+        assert_eq!(sample.renderer_argument(MigotoMode::try_from("dx11".to_owned()).unwrap()), None);
+        assert_eq!(serde_json::to_value(projected.dx11)?["argument"], "-sample-d3d11");
+        assert_eq!(serde_json::to_value(projected.dx12)?["argument"], "-use-d3d12");
+    }
+    Ok(())
+}
+
+#[test]
+fn dx11_ini_policy_rejects_non_booleans_and_non_game_sources() {
+    // 声明错误不能按缺省值继续使用，也不能藏在直启参数表中。
+    for value in ["'true'", "'false'", "1", "0", "[]", "{}"] {
+        let invalid = format!("{SOURCES}\noptimize_dx11_ini = {value}");
+        let error = parse_importers(invalid.as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("optimize_dx11_ini"), "{value}: {error}");
+    }
+    let nested = format!("{SOURCES}\n[sources.dx11]\nargument = '-custom'\noptimize_dx11_ini = true");
+    assert!(parse_importers(nested.as_bytes()).is_err());
+    // 独立包和公共库连 false 也不能声明，误给公共库加上游戏绑定也不能获得权限。
+    for id in ["xxmi-libs", "zzmidx12", "package"] {
+        let source = format!("[[sources]]\nid='{id}'\nname='Library'\nrepo='example/pkg'\noptimize_dx11_ini=false");
+        let error = parse_importers(source.as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("optimize_dx11_ini"), "{error}");
+    }
+    let library = SOURCES.replace("id = \"b\"", "id = \"xxmi-libs\"");
+    assert!(parse_importers(format!("{library}\noptimize_dx11_ini = true").as_bytes()).is_err());
 }
 
 #[test]
@@ -173,5 +287,21 @@ fn migoto_only_accepts_valid_settings_changes() -> anyhow::Result<()> {
     body.push(b' ');
     let rejected = requested_change(&args, body.as_slice());
     assert!(rejected.is_err());
+    Ok(())
+}
+
+#[test]
+fn game_can_select_only_proxy_or_explicitly_disable_loaders() -> anyhow::Result<()> {
+    let fixture = |loaders: &str| format!("{SOURCES}loaders = {loaders}\n{PROJECT_BUNNY}");
+    let modes = |list: &str| -> anyhow::Result<Vec<String>> {
+        let mappings = parse_importers(fixture(list).as_bytes())?;
+        let selected = mappings.last().context("缺少游戏声明")?;
+        Ok(selected.capabilities().iter().map(|row| row.mode.folder().to_owned()).collect())
+    };
+    // 旧游戏省略列表时仍列出所有可用协议，显式空列表应禁止该游戏的任何加载器。
+    assert_eq!(modes(r#"["dx12"]"#)?, ["dx12"]);
+    assert!(modes("[]")?.is_empty());
+    assert!(modes(r#"["dx12","dx12"]"#).is_err());
+    assert!(modes(r#"["missing"]"#).is_err());
     Ok(())
 }

@@ -20,7 +20,7 @@ pub(super) fn try_replay(kind: Kind) -> io::Result<bool> {
         result => result?,
     };
     for warning in legacy::replay(&library)? {
-        crate::logging::business::recovery(kind.directory(), None, &warning);
+        crate::logging::business::recovery(kind.id(), None, &warning);
     }
     Ok(true)
 }
@@ -70,8 +70,8 @@ impl Center<'_> {
         // 无关的旧目录告警已交常规日志。只报告可核验、仍阻挡此类别恢复的状态。
         match checked {
             Ok(Some(pending)) => return Some(pending),
-            Ok(None) => self.cache.component_ready(kind.directory()),
-            Err(error) => self.cache.component_failed(kind.directory(), &error),
+            Ok(None) => self.cache.component_ready(kind.id()),
+            Err(error) => self.cache.component_failed(kind.id(), &error),
         }
         None
     }
@@ -94,7 +94,7 @@ impl Center<'_> {
     pub(super) fn run_worker(&self, kind: Kind, replayed: bool) -> io::Result<()> {
         if !replayed {
             self.replay_before_claim(kind).inspect_err(|error| {
-                self.cache.component_failed(kind.directory(), error);
+                self.cache.component_failed(kind.id(), error);
             })?;
         }
         // 等锁的重放也可能因关闭退出。只有该类确实完成了重放才参与启动核对。
@@ -118,7 +118,7 @@ impl Center<'_> {
 
     fn wait_after_attempt(&self, (kind, outcome): (Kind, io::Result<bool>), delay: &mut Duration) -> io::Result<()> {
         if let Err(error) = &outcome {
-            crate::logging::business::recovery(kind.directory(), None, &error.to_string());
+            crate::logging::business::recovery(kind.id(), None, &error.to_string());
         }
         // 恢复状态下没有可领的任务也要退避，可能原任务刚由独立命令结清。
         if matches!(outcome, Ok(true)) {

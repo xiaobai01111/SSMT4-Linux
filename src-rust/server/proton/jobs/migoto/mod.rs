@@ -162,8 +162,9 @@ impl Center<'_> {
     }
 
     // 内部编号只从同一个父范围的提交点解析，不能用相邻任务号猜测。
-    fn migoto_transfers(&self, job: &Frozen) -> io::Result<[Option<TaskSnapshot>; 2]> {
-        let mut slots = [None, None];
+    fn migoto_transfers(&self, job: &Frozen) -> io::Result<Vec<Option<TaskSnapshot>>> {
+        let count = job.package().map_or(0, |plan| plan.members());
+        let mut slots = vec![None; count];
         if job.package().is_some() {
             for index in self.manager.game_members(job)? {
                 let id = job.id_at(index)?;
@@ -173,7 +174,7 @@ impl Center<'_> {
         Ok(slots)
     }
 
-    // 两个附件终态字节仍参与汇总，瞬时速率只取当前写入的一项。
+    // 各附件终态字节仍参与汇总，瞬时速率只取当前写入的一项。
     // 接入前的缓存没有冻结计划，其总量维持未知，不伪造传输计量。
     fn migoto_snapshot(&self, job: &Frozen) -> io::Result<DownloadJob> {
         let (source, version) = job.key();

@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import time
+import tomllib
 import uuid
 
 
@@ -234,11 +235,24 @@ def readonly_saves(f):
     return entry, trusted, prior
 
 
+def outside_selection(trusted):
+    # 只修改当前选中项，原始字节仍保留给重启后的发布验证。
+    fields = tomllib.loads(trusted.decode())
+    assert fields['version'] == 3 and fields['home_game_selected'] == 'trusted'
+    outside = trusted.replace(b'home_game_selected = "trusted"\n', b'home_game_selected = "outside"\n')
+    assert tomllib.loads(outside.decode()) == {**fields, 'home_game_selected': 'outside'}
+    return outside
+
+
+def restored_game(key):
+    # 根据旧版公开字段核对整个发布候选，旧版原件应在原卷按原字节保全。
+    return f'version = 3\ngame_id = "{key}"\nquality = "trusted"\n'.encode()
+
+
 def global_settings(f):
     entry, trusted, prior = readonly_saves(f)
     # 先从外部改变已受信的配置，再登记还原选择。
-    outside = trusted[1].replace(b'home_game_selected=trusted\n', b'home_game_selected=outside\n')
-    assert outside != trusted[1]
+    outside = outside_selection(trusted[1])
     entry.write_bytes(outside)
     f.plan(('config-home-games', 'global'))
     f.remount(True)
@@ -300,7 +314,8 @@ def mixed(f, late):
     assert image(entry) == original and f.heads() == prior and not list(f.games.glob('.ssmt4-recovery-*'))
     f.remount(False)
     assert all(r['verified'] for r in f.progress('apply', SETTLED)) and migoto_value(db) == 1
-    assert b'quality=trusted\n' in entry.read_bytes() and [image(p / entry.name) for p in f.games.glob('.ssmt4-recovery-*')] == [original]
+    assert entry.read_bytes() == restored_game('demo')
+    assert [image(p / entry.name) for p in f.games.glob('.ssmt4-recovery-*')] == [original]
     # 明确接受现场只切换可信头，不要求不被改写的业务目标可写。
     entry.write_bytes(original[1])
     f.remount(True)

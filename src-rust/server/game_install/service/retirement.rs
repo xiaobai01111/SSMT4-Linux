@@ -1,19 +1,19 @@
 //! 已安装功能先获得独立依据，之后才快照可释放介质和可退役日志；这三者不是同一类文件。
-use super::{Database, Record, cache_scan, database, invalid, task_cache, task_record};
+use super::{Database, Publication, Record, cache_scan, database, invalid, task_cache, task_record};
+use crate::server::filesystem::FileMark;
 use crate::server::game_install::{installed_metadata, retire};
 use rusqlite::Connection;
 use std::{fs::File, io, path::Path, time::SystemTime};
 
-fn capture(db: &Connection, root: &Path, (record, ended): (&Record, SystemTime)) -> io::Result<()> {
+fn capture((db, root): (&Connection, &Path), (record, ended): (&Record, SystemTime), progress: Option<&FileMark>) -> io::Result<()> {
     // 两份快照都须早于删除。崩溃后已有的快照不可从后来占据同名位置的文件重新生成。
     cache_scan::snapshot(db, root, (record, ended))?;
     // 即使介质快照已提交，日志索引写入失败也不能继续退役。
-    let prepared = retire::prepare(db, root, record.id);
-    prepared?;
+    retire::prepare(db, root, (record.id, progress))?;
     Ok(())
 }
 
-pub(crate) fn prepare_retirement(id: i64) -> io::Result<()> {
+pub(in crate::server::game_install) fn prepare_retirement(id: i64, summary: &Publication) -> io::Result<()> {
     let root = task_cache::root()?;
     let (_, dir) = task_cache::open_task(&root, id)?;
     let db = database::for_user()?;
@@ -23,7 +23,8 @@ pub(crate) fn prepare_retirement(id: i64) -> io::Result<()> {
     if record.phase != "publishing" || record.settled {
         return Err(invalid());
     }
-    capture(conn, &root, (&record, SystemTime::now()))
+    // 回收只接受本轮持有的印记。同名替代物即使格式正确也不重新认领。
+    capture((conn, &root), (&record, SystemTime::now()), summary.mark.as_ref())
 }
 
 fn recover_job(root: &Path, db: &Database, (dir, record): (&File, &Record)) -> io::Result<()> {
@@ -37,7 +38,7 @@ fn recover_job(root: &Path, db: &Database, (dir, record): (&File, &Record)) -> i
             return Ok(());
         }
         let ended = task_record::updated_at(conn, record.id, dir)?.ok_or_else(invalid)?;
-        capture(conn, root, (record, ended))?;
+        capture((conn, root), (record, ended), None)?;
     }
     retire::finish(root, record.id)
 }

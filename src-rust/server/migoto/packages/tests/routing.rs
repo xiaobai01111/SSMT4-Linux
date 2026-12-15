@@ -64,3 +64,72 @@ download_url = "https://cdn.example/{repo}/{tag}/{name}"
     rejects(requested_install(data.path(), PACKAGE_ID, TAG), "固定的官方 ZIP")?;
     Ok(())
 }
+
+#[test]
+fn missing_routes_allow_local_reads_and_frozen_jobs_but_not_new_requests() -> anyhow::Result<()> {
+    let data = tempfile::tempdir()?;
+    let path = manifest(data.path())?;
+    let archive = zip_body(b"local")?;
+    let pin = package(TAG, archive.len() as u64, Sha256::digest(&archive).into());
+    write_manifest(&path, &pin)?;
+    let (_, selected) = requested_install(data.path(), PACKAGE_ID, TAG)?;
+    // 旧映射与固定来源仍能完整校验。远端发行列表和新计划均不得借用旧路由。
+    let legacy = format!("{ZZMI}{pin}");
+    fs::write(&path, &legacy)?;
+    assert_eq!(sources::parse_importers(legacy.as_bytes())?.len(), 1);
+    assert_eq!(lookup(data.path(), "local")?, json!([]));
+    rejects(lookup(data.path(), "releases"), "[github_releases]")?;
+    rejects(requested_install(data.path(), PACKAGE_ID, TAG), "[github_releases]")?;
+    rejects(resolve_unless_cached(data.path(), (PACKAGE_ID, TAG), None), "未记录发行来源")?;
+    // 旧任务按入队时的模板冻结，发布后照常离线取件、补登记，不必重下。
+    let plan = resolve_unless_cached(data.path(), (PACKAGE_ID, TAG), Some(selected))?.context("缺少计划")?;
+    let root = open_existing(data.path())?;
+    publish(&root, &plan, vec![body(&archive)?])?;
+    assert!(requested_install(data.path(), PACKAGE_ID, TAG)?.0);
+    // 部署实际消费的文件必须来自原始归档，不能只看列表命中。
+    let contents = fs::read(pinned_files(data.path(), PACKAGE_ID, TAG)?.join("package.ini"))?;
+    assert_eq!(contents, b"local");
+    assert!(resolve_unless_cached(data.path(), (PACKAGE_ID, TAG), None)?.is_none());
+    assert_eq!(lookup(data.path(), "local")?[0]["version"], TAG);
+    Ok(())
+}
+
+#[test]
+fn incomplete_repository_routes_identify_the_rejected_template() -> anyhow::Result<()> {
+    let data = tempfile::tempdir()?;
+    let path = manifest(data.path())?;
+    let pin = package(TAG, 41, [5; 32]);
+    // 每一个模板都不可省略，也不能由其他模板补全。
+    for field in ["releases_url", "release_url", "download_url"] {
+        let lines: Vec<_> = RELEASES.lines().filter(|line| !line.starts_with(field)).collect();
+        for replacement in ["".to_owned(), format!("{field}='https://test.invalid/without-slots'")] {
+            fs::write(&path, format!("{}\n{replacement}\n{pin}", lines.join("\n")))?;
+            rejects(lookup(data.path(), "releases"), field)?;
+            rejects(requested_install(data.path(), PACKAGE_ID, TAG), field)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn approved_direct_installers_need_no_repository_templates() -> anyhow::Result<()> {
+    let data = tempfile::tempdir()?;
+    let path = manifest(data.path())?;
+    let policy: toml::Table = crate::server::migoto::catalog_fixture()?;
+    let id = sources::RESHADE_ADDON;
+    // 读取随包授权条目并只投影直接附件。活动资源中没有任何 GitHub 来源。
+    let entries = policy["sources"].as_array().context("随包授权缺少 sources")?;
+    let row = entries.iter().find(|s| s["id"].as_str() == Some(id)).context("缺少 ReShade 授权")?;
+    let direct = toml::Table::from_iter([("sources".into(), toml::Value::Array(vec![row.clone()]))]);
+    fs::write(&path, toml::to_string(&direct)?)?;
+    let version = row["pinned"]["version"].as_str().unwrap();
+    // 首次查询只返回批准的版本，不访问上游。
+    let rows = releases(data.path(), id)?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].version.version, version);
+    let (_, selected) = requested_install(data.path(), id, version)?;
+    let plan = resolve_unless_cached(data.path(), (id, version), Some(selected))?.context("缺少直接附件计划")?;
+    // 授权通过的直接地址不应先拼接到 GitHub URL 上。
+    assert_eq!(plan.spec(0, data.path().join("installer"))?.sources, [row["pinned"]["direct"]["url"].as_str().unwrap()]);
+    Ok(())
+}

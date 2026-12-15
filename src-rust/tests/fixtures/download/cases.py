@@ -12,6 +12,7 @@ from download.migoto_recovery import migoto_renumbered
 from download.ownership import ownership
 from download.packages import package_cases, target, unregistered
 from download.recovery import crash_points
+from download.routes import missing_routes
 from download.seed import BLOCK, FIRST, SECOND, seed
 
 
@@ -320,18 +321,34 @@ def migoto_cached(fx):
 
 
 def enqueue_remote_mod(fx):
-    request = dict(game='fixture-remote', task='60', provider='nexus', item=40, file=21,
-                   name='实际 Mod 名称', grant='nxm://fixture/mods/40/files/21?key=fixture-secret')
+    sources = fx.root / 'resource/Mods'
+    sources.mkdir(parents=True, exist_ok=True)
+    # 从实际生产清单改造一个通用来源，避免重复实现端点声明。
+    shipped = Path(__file__).resolve().parents[4] / 'resource/Mods/sources.toml'
+    manifest = shipped.read_text().replace('id = "nexus"', 'id = "fixture-mirror"')
+    manifest = manifest.replace('providers.nexus', 'providers.fixture-mirror').replace('grant_scheme = "nxm"', 'grant_scheme = "permit"')
+    sources.joinpath('sources.toml').write_text(manifest + '''
+[games.fixture-remote]
+providers.fixture-mirror = "fixture"
+providers.gamebanana = 42
+''')
+    grant = 'permit://fixture/mods/40/files/21?key=fixture-secret&expires=4102444800'
+    request = dict(game='fixture-remote', task='60', workspace='dx12', provider='fixture-mirror', item=40, file=21,
+                   name='实际 Mod 名称', grant=grant)
     with fx.host() as host:
-        # 安装代次必须是十进制字符串，且本机不应接受空的任务显示名称。
-        for invalid in (dict(task=60), dict(name=' ')):
-            assert 'error' in host.reply('enqueueRemoteMod', **(request | invalid))
+        # 新来源继续使用通用账本，许可必须与活动声明和具体附件一致。
+        for invalid in (dict(task=60), dict(name=' '), dict(provider='undeclared'), dict(provider='gamebanana'),
+                        dict(grant=grant.replace('permit:', 'nxm:', 1)), dict(file=22), dict(game='not-registered')):
+            error = host.reply('enqueueRemoteMod', **(request | invalid))
+            assert 'error' in error and 'fixture-secret' not in json.dumps(error)
         row = host.value('enqueueRemoteMod', **request)
         job = row['jobId']
-        # 未配置远程来源时，正式工人也必须领单、结算，不能原样返回模拟任务。
+        # 不配置合成站点的凭据，正式工人应领单并留下可读历史，且不会联网。
         failed = host.phase(job, 'failed')
         assert (failed['kind'], failed['releaseId'], failed['name']) == (
-            'remoteMod', 'fixture-remote:60:nexus:40:21', request['name'])
+            'remoteMod', 'fixture-remote:60:dx12:fixture-mirror:40:21', request['name'])
+        # 终态从历史复合键重建附件，来源标识必须原样保留。
+        assert failed['remoteMod']['provider'] == 'fixture-mirror'
         assert 'fixture-secret' not in json.dumps(failed)
     return job
 
@@ -341,24 +358,24 @@ def seed_mod_publication(fx):
     fx.script("""INSERT INTO game_installations
         (game_id,job_id,folder,channel,quality,version,entry,plan_sha256) VALUES
         ('fixture-remote',60,'Fixture','cn','full','1','game.exe',lower(hex(zeroblob(32)))),
-        ('fixture-collision',64,'Mods','cn','full','1','game.exe',lower(hex(zeroblob(32))));
+        ('fixture-collision',64,'Mod','cn','full','1','game.exe',lower(hex(zeroblob(32))));
         INSERT INTO remote_mod_jobs VALUES
-        (61,'fixture-remote',60,'nexus',40,21,'本次发布','publishing'),
-        (62,'fixture-remote',60,'nexus',41,21,'存在旧副本','publishing'),
-        (63,'fixture-collision',64,'nexus',42,21,'游戏正文中的同名收据','publishing');""")
-    mods = fx.root / 'Game/60/.Mod'
+        (61,'fixture-remote',60,'dx12','nexus',40,21,'本次发布','publishing'),
+        (62,'fixture-remote',60,'dx12','nexus',41,21,'存在旧副本','publishing'),
+        (63,'fixture-collision',64,'dx11','nexus',42,21,'游戏正文中的同名收据','publishing');""")
+    mods = fx.root / 'Game/60/Mod/DX12/Mods/.Mods'
     # 真实发布目录中的收据必须属于当前任务，而不是同一 Mod 的旧发布者。
     for item, owner in [(40, 61), (41, 59)]:
         key = f'nexus-{item}-21'
-        package = mods / key
+        package = mods / (key + '.disable')
         package.mkdir(parents=True)
         (package / '.ssmt4-mod.json').write_text(json.dumps(dict(id=key, name='Mod', job_id=owner)))
     # 游戏正文的同名收据即使任务号正确，也不具备工作区发布资格。
-    occupied = fx.root / 'Game/64/Mods/nexus-42-21'
+    occupied = fx.root / 'Game/64/Mod/DX11/Mods/nexus-42-21'
     occupied.mkdir(parents=True)
     original = json.dumps(dict(id=occupied.name, name='Game content', job_id=63))
     occupied.joinpath('.ssmt4-mod.json').write_text(original)
-    for task, game, folder in [(60, 'fixture-remote', 'Fixture'), (64, 'fixture-collision', 'Mods')]:
+    for task, game, folder in [(60, 'fixture-remote', 'Fixture'), (64, 'fixture-collision', 'Mod')]:
         receipt = dict(jobId=task, gameId=game, folder=folder, channel='cn', quality='full', version='1',
                        entry='game.exe', planSha256='0' * 64)
         (fx.root / 'Game' / str(task) / '.ssmt4-game.json').write_text(json.dumps(receipt, separators=(',', ':')))
@@ -373,7 +390,8 @@ def remote_mod(fx):
         assert host.phase('62', 'failed')['name'] == '存在旧副本'
         assert host.phase('63', 'failed')['error'] == 'MOD_WORKSPACE_BODY_CONFLICT'
         assert occupied.joinpath('.ssmt4-mod.json').read_text() == original
-        assert not (fx.root / 'Game/64/Mod').exists()
+        assert not (fx.root / 'Game/64/Mod/.config').exists()
+        assert not (occupied.parent / '.Mods').exists()
         assert not host.value('list', scope='active')['items']
         settled = {item['jobId'] for item in host.value('list', scope='history')['items']}
         assert {job, '61', '62', '63'} <= settled
@@ -391,7 +409,7 @@ def main(case, binary):
 
 def exercise(fx, case):
     # 强杀路径与常规路径共享同一套资源和传输，不复制下载实现。
-    cases = dict(transfers=transfers, network_pause=network_pause, installation=installation, cancellations=cancellations,
+    cases = dict(transfers=transfers, missing_routes=missing_routes, network_pause=network_pause, installation=installation, cancellations=cancellations,
                  packages=package_cases, ownership=ownership, clear_history=clear_history,
                  migoto_cached=migoto_cached, migoto_renumbered=migoto_renumbered, remote_mod=remote_mod)
     if case in cases:

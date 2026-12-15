@@ -1,17 +1,19 @@
 <script setup lang="ts">
+import OvertonePanel from '@/components/mods/OvertonePanel.vue'
+import { useOvertoneLibrary } from '@/composables/mods/useOvertoneLibrary'
 import LocalModsPanel from '@/components/mods/LocalModsPanel.vue'
 import ModOverviewCard from '@/components/mods/ModOverviewCard.vue'
 import ModSettingsPanel from '@/components/mods/ModSettingsPanel.vue'
 import ModSidebar from '@/components/mods/ModSidebar.vue'
 import RemoteModsPanel from '@/components/mods/RemoteModsPanel.vue'
-import { resolveModSection, type ModSection } from '@/features/mods/model'
+import { formatGameDataSubdir, resolveModSection } from '@/features/mods/model'
+import { managerForMode, modManagement } from '@/features/mods/managers'
 
 const route = useRoute()
 const router = useRouter()
 const t = useUiText()
 
 const requestedGameId = computed(() => typeof route.query.game === 'string' ? route.query.game : '')
-const activeSection = computed<ModSection>(() => resolveModSection(route.query.tab))
 
 const {
   available,
@@ -21,9 +23,11 @@ const {
   gameEntries,
   selectedGameId,
   selectedEntry,
-  selectedProfile,
-  installStatus,
-  installReading,
+  selectedImporter,
+  assignment,
+  assignmentIssue,
+  native,
+  workspace,
   totalGamesCount,
   migotoEnabledGamesCount,
   supportedImportersCount,
@@ -34,7 +38,7 @@ const {
   disabledModsDirectory,
   shaderFixesDirectory,
   modPreferences,
-  togglingGameMigoto,
+  preferencesReadOnly,
   localModBusy,
   localModBlocked,
   hasRemoteBridge,
@@ -50,33 +54,70 @@ const {
   refreshRemoteMods,
   downloadRemoteMod,
   inspectRemoteMod,
-  updateNexusToken,
+  updateCredential,
   closeRemoteDetails,
   selectGame,
   refreshAll,
   updateModPreferences,
   resetModPreferences,
-  toggleSelectedGameMigoto,
+  verifyTarget,
+  loadWorkspaceDetails,
 } = useModWorkspace(() => requestedGameId.value)
 useInitialPageLoad(() => busy.value)
+
+const layout = ref<'grid' | 'list'>('grid')
+const activeSection = computed(() => resolveModSection(route.query.tab))
+// 切换分区时展示当前游戏和正在管理的方案。调整同一页的偏好时保留滚动位置。
+const content = useTemplateRef<HTMLElement>('content')
+watch(activeSection, () => {
+  if (content.value) content.value.scrollTop = 0
+}, { flush: 'post' })
+const mode = computed(() => assignment.value?.mode)
+const manager = computed(() => mode.value ? managerForMode(mode.value) : modManagement)
+const target = computed(() => {
+  const importer = selectedImporter.value
+  if (!native.value || busy.value || !mode.value || !importer) return
+  return { gameId: importer.gameId, taskId: importer.taskId, mode: mode.value }
+})
+const library = useOvertoneLibrary(target, { verifyTarget, refreshOnFocus: false })
+const nativePath = computed(() => formatGameDataSubdir(
+  migotoSnapshot.value?.dataDir ?? '', target.value?.taskId, assignment.value?.nativeFolder ?? '',
+))
+const activeCount = computed(() => library.view.value?.entries.filter(item => item.enabled).length)
+const inactiveCount = computed(() => library.view.value?.entries.filter(item => !item.enabled).length)
+
+// 只重置界面偏好，不隐式启用全局开关，也不改变任何游戏的分配。
+async function restoreDefaults() {
+  if (modPreferences.value.canEdit && await resetModPreferences()) layout.value = 'grid'
+}
 
 function workspacePath(path: string) {
   return localModBlocked.value ? '' : path
 }
 
-// 分区只写 tab 参数，其余查询参数原样保留，深链接来源不会因切换而丢失。
-function switchSection(section: ModSection) {
-  const query = { ...route.query }
-  if (section === 'local') delete query.tab
-  else query.tab = section
-  void router.replace({ name: 'mods', query })
-}
+const switching = computed(() => busy.value || localModBusy.value || remoteActionBusy.value || library.busy.value)
 
-// 下拉选中的游戏同步回地址栏，刷新页面后仍回到同一工作区。
+// 从独立设置窗口返回时重新读取分配。系统文件选择器返回时，等待导入完成再刷新。
+let pendingFocus = false
+function onFocus() {
+  pendingFocus = switching.value
+  if (!pendingFocus) void loadWorkspaceDetails()
+}
+// 同一次读写中发生多次切回窗口，只排队一次，避免丢掉其他窗口里的改派。
+watch(switching, active => {
+  if (!active && pendingFocus) onFocus()
+})
+onMounted(() => window.addEventListener('focus', onFocus))
+onScopeDispose(() => window.removeEventListener('focus', onFocus))
+
 function handleSelectGame(gameId: string) {
+  if (gameId === selectedGameId.value) return
   selectGame(gameId)
-  if (!route.query.game) return
-  const query = { ...route.query, game: gameId }
+  const query = { ...route.query }
+  delete query.workspace
+  delete query.mode
+  if (query.tab && resolveModSection(query.tab) === 'local') delete query.tab
+  query.game = gameId
   void router.replace({ name: 'mods', query })
 }
 
@@ -86,60 +127,78 @@ useHead(() => ({ title: t('mods.pageTitle', { section: t(`mods.nav.${activeSecti
 <template>
   <div class="mods-page">
     <ModSidebar
-      :active-section="activeSection"
-      :local-mod-total="localModBlocked ? undefined : currentLocalMods.length"
-      :mods-directory="workspacePath(modsDirectory)"
-      @select-section="switchSection"
+      :games="gameEntries"
+      :game-id="selectedGameId"
+      @select-game="handleSelectGame"
+      :manager="manager"
+      :mods-directory="native ? nativePath : workspacePath(modsDirectory)"
     />
 
-    <section class="mods__content" :aria-label="t(`mods.nav.${activeSection}`)">
+    <section ref="content" class="mods__content" :aria-label="t(`mods.nav.${activeSection}`)">
       <ModOverviewCard
         :available="available"
-        :busy="busy"
-        :games="gameEntries"
-        :selected-game-id="selectedGameId"
+        :busy="switching"
+        :manager="manager"
+        :mode="mode"
+        :issue="assignmentIssue"
+        :overtone="native ? { total: library.view.value?.entries.length, presets: library.view.value?.presets.length } : undefined"
         :selected-entry="selectedEntry"
-        :migoto-mode="selectedProfile?.launch.migotoMode"
         :migoto-snapshot="migotoSnapshot"
         :total-games-count="totalGamesCount"
         :pinned-count="pinned.length"
         :migoto-enabled-games-count="migotoEnabledGamesCount"
         :supported-importers-count="supportedImportersCount"
-        :loaded-mods-count="localModBlocked ? undefined : loadedModsCount"
-        :disabled-mods-count="localModBlocked ? undefined : disabledModsCount"
-        @select-game="handleSelectGame"
+        :loaded-mods-count="native ? activeCount : localModBlocked ? undefined : loadedModsCount"
+        :disabled-mods-count="native ? inactiveCount : localModBlocked ? undefined : disabledModsCount"
         @refresh="refreshAll"
       />
 
+      <OvertonePanel
+        v-model:layout="layout"
+        v-if="native && activeSection === 'local'"
+        :key="`${selectedGameId}:${selectedImporter?.taskId}:${mode}`"
+        class="mods__panel"
+        :library="library"
+        :manager="manager.id"
+        :default-filter="modPreferences.defaultFilter"
+        :game-id="selectedGameId"
+        :installed="Boolean(target?.taskId)"
+      />
       <LocalModsPanel
-        v-if="activeSection === 'local'"
+        v-model:layout="layout"
+        v-else-if="activeSection === 'local'"
         class="mods__panel"
         :available="available"
         :selected-entry="selectedEntry"
+        :workspace="workspace"
+        :issue="assignmentIssue"
         :mods="currentLocalMods"
         :mods-directory="workspacePath(modsDirectory)"
         :disabled-mods-directory="workspacePath(disabledModsDirectory)"
         :shader-fixes-directory="workspacePath(shaderFixesDirectory)"
         :preferences="modPreferences"
-        :busy="localModBusy"
+        :busy="localModBusy || busy"
         :blocked="localModBlocked"
         @change="changeLocalMods"
         @refresh="refreshLocalMods()"
         @open-folder="openModFolder"
       />
       <RemoteModsPanel
+        v-model:layout="layout"
         v-else-if="activeSection === 'remote'"
         class="mods__panel"
+        :native-library="native"
+        :issue="assignmentIssue"
         :has-remote-bridge="hasRemoteBridge"
         :remote-loading="remoteLoading"
-        :action-busy="remoteActionBusy"
+        :action-busy="remoteActionBusy || busy"
         :catalog="remoteCatalog"
         :sites="remoteSites"
         :provider="remoteProvider"
         :details="remoteDetails"
         :selected-entry="selectedEntry"
         :mods-directory="workspacePath(disabledModsDirectory)"
-        :update-nexus-token="updateNexusToken"
+        :update-credential="updateCredential"
         @refresh="refreshRemoteMods"
         @download="downloadRemoteMod"
         @inspect="inspectRemoteMod"
@@ -148,19 +207,22 @@ useHead(() => ({ title: t('mods.pageTitle', { section: t(`mods.nav.${activeSecti
       <ModSettingsPanel
         v-else
         class="mods__panel"
+        :manager="manager"
+        :mode="mode"
+        :native-path="native ? nativePath : undefined"
         :available="available"
         :selected-entry="selectedEntry"
-        :profile="selectedProfile"
-        :install-status="installStatus"
-        :install-reading="installReading"
-        :global-enabled="Boolean(migotoSnapshot?.enabled)"
+        :issue="assignmentIssue"
+        :global-enabled="migotoSnapshot?.enabled"
+        :preferences-read-only="preferencesReadOnly"
+        :busy="busy"
+        :library-busy="switching"
         :mods-directory="workspacePath(modsDirectory)"
         :shader-fixes-directory="workspacePath(shaderFixesDirectory)"
         :preferences="modPreferences"
-        :toggling-game-migoto="togglingGameMigoto"
-        @toggle-game-migoto="toggleSelectedGameMigoto"
         @update-preferences="updateModPreferences"
-        @reset-preferences="resetModPreferences"
+        @reset-preferences="restoreDefaults"
+        @open-directory="native ? library.open() : openModFolder()"
       />
     </section>
   </div>
@@ -171,6 +233,7 @@ useHead(() => ({ title: t('mods.pageTitle', { section: t(`mods.nav.${activeSecti
    各个面板自带表面与分隔，避免出现框套框的多余层次。 */
 .mods-page {
   --appearance-card: light-dark(#fff, #1a1c1e);
+  --mod-selection: color-mix(in srgb, var(--appearance-accent) 13%, var(--appearance-card));
   --appearance-border: light-dark(#d6d9de, #303235);
   --appearance-muted: light-dark(#575d67, #aaadb4);
   --appearance-accent: light-dark(#0864ac, #459fff);
@@ -201,7 +264,7 @@ useHead(() => ({ title: t('mods.pageTitle', { section: t(`mods.nav.${activeSecti
   --noise: 0;
   display: grid;
   flex: 1;
-  grid-template-columns: clamp(11.5rem, 19vw, 14.5rem) minmax(0, 1fr);
+  grid-template-columns: clamp(12.5rem, 16.6vw, 15rem) minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   block-size: 100%;
   min-inline-size: 0;
@@ -213,14 +276,15 @@ useHead(() => ({ title: t('mods.pageTitle', { section: t(`mods.nav.${activeSecti
   container-type: inline-size;
   display: flex;
   flex-direction: column;
-  gap: clamp(0.75rem, 1.2vw, 1.125rem);
+  --page-inset: clamp(1rem, 2.45vw, 2.625rem);
   min-inline-size: 0;
-  padding: clamp(0.75rem, 1.4vw, 1.25rem);
+  padding: 0 var(--page-inset) 2rem;
   overflow: auto;
   scrollbar-gutter: stable;
   scrollbar-width: thin;
 }
 
+.mods-page :deep(.btn-sm), .mods-page :deep(.select-sm) { font-size: .86rem; }
 .mods-page :deep(.btn:enabled) {
   color: var(--btn-fg);
 }
@@ -236,6 +300,8 @@ useHead(() => ({ title: t('mods.pageTitle', { section: t(`mods.nav.${activeSecti
 }
 
 .mods__panel {
+  flex: none;
+  min-width: 0;
   animation: content-reveal 180ms var(--ease-enter) backwards;
 }
 
@@ -245,9 +311,10 @@ useHead(() => ({ title: t('mods.pageTitle', { section: t(`mods.nav.${activeSecti
   }
 }
 
-@media (max-width: 36rem) {
-  .mods-page {
-    grid-template-columns: 8.5rem minmax(0, 1fr);
-  }
+@media (max-width: 65rem) {
+  .mods-page { grid-template-columns: 4.6rem minmax(0, 1fr); }
+}
+@media (max-width: 42rem) {
+  .mods-page { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); }
 }
 </style>

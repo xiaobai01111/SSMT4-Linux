@@ -48,11 +48,28 @@ fn profile_migration_ignores_missing_game_config() -> io::Result<()> {
     fixture.0.migrate_profile("new", |old| {
         assert_eq!(old, None);
         stored = true;
-        Ok(())
+        Ok(true)
     })?;
     assert!(stored);
     assert!(!fixture.0.root.join("games").try_exists()?);
     Ok(())
+}
+
+#[test]
+fn conflicting_patch_leaves_legacy_profile_for_next_read() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let games = fixture.0.root.join("games");
+    fs::create_dir(&games)?;
+    let path = games.join("demo.conf");
+    let original = b"version=2\ngame_id=demo\ncustom=keep\nprofile_json={}\n";
+    seed(&path, original)?;
+    let inode = fs::metadata(&path)?.ino();
+    // 冲突回执本身可以成功送达，但旧配置既不能被替换也不能丢失迁移字段。
+    fixture.0.migrate_profile("demo", |old| {
+        assert_eq!(old, Some("{}"));
+        Ok(false)
+    })?;
+    assert_unchanged(&path, (original, inode))
 }
 
 /// 两个独立的管理器同时改同一文件的不同字段，验证读改写期间一直持有目录锁。

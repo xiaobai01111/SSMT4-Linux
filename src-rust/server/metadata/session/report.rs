@@ -1,4 +1,6 @@
 //! 存储仅供展示的检查回执；读取时重挂时间和待办状态，不泄露现场指纹或恢复值。
+mod assessment;
+mod cached;
 pub(in crate::server::metadata) mod repair;
 
 use super::super::{
@@ -36,6 +38,8 @@ fn with_plan(store: Option<&Store>, mut value: Value) -> io::Result<Value> {
     }
     let progress = store.map(|s| plan::progress(&s.db)).transpose()?.flatten();
     value["pending"] = json!(progress.as_ref().is_some_and(plan::Progress::pending));
+    // 与当前待办一起重算，避免缓存报告或窗口提示改变后台复查资格。
+    value["resourcePending"] = json!(retry_resources(&value));
     value["planProgress"] = serde_json::to_value(progress)?;
     // 明细只来自结算状态，不复制进供诊断使用的检查缓存。
     for field in ["rebuiltAt", "browserProfileRebuiltAt"] {
@@ -46,7 +50,13 @@ fn with_plan(store: Option<&Store>, mut value: Value) -> io::Result<Value> {
         Domain::Database.display(&store.db, &mut value)?;
         Domain::Browser.display(&store.db, &mut value)?;
     }
+    assessment::project(&mut value);
     Ok(value)
+}
+
+// 真正的恢复异常、待执行计划和独占浏览器证据都必须等待用户操作。
+fn retry_resources(value: &Value) -> bool {
+    value["mode"] == "normal" && value["pending"] == false && value[OFFLINE_BROWSER] != true && busy_scope(value).is_some()
 }
 
 pub(in crate::server::metadata) fn disabled(reason: &str) -> io::Result<Value> {
@@ -195,6 +205,32 @@ pub(in crate::server::metadata) fn current(store: &Store) -> io::Result<Option<V
     let Some(mut value) = state(&store.db, "report")? else {
         return Ok(None);
     };
+    cached::validate(&mut value)?;
     envelope(Some(store), &mut value)?;
     with_plan(Some(store), value).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_normal_reports_without_plans_retry_busy_resources() -> io::Result<()> {
+        let busy = json!({"state":"runtime-pending","reason":resources::BUSY_REASON});
+        let report = json!({"mode":"normal","pending":false,"items":[busy]});
+        assert_eq!(with_plan(None, report.clone())?["resourcePending"], true);
+        // 报告中的锁等待行仍然存在，新增待办或恢复异常都应暂停自动核对。
+        for (key, value) in [("mode", json!("recovery")), ("pending", json!(true)), (OFFLINE_BROWSER, json!(true))] {
+            let mut blocked = report.clone();
+            blocked[key] = value;
+            assert!(!retry_resources(&blocked));
+        }
+        // 运行组件和浏览器来源也可能等待，但不能借用资源锁的定时器。
+        let mut other = report;
+        other["items"][0]["state"] = json!("unavailable");
+        assert!(!retry_resources(&other));
+        other["items"][0] = json!({"state":"runtime-pending","reason":"other"});
+        assert!(!retry_resources(&other));
+        Ok(())
+    }
 }

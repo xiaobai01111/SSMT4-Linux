@@ -1,6 +1,10 @@
 //! 真实会话握手和离线请求共用临时档案；用离线进程的请求记录判断路径，不靠计时。
+#[path = "browser_data.rs"]
+mod browser_data;
 #[path = "browser_history.rs"]
 mod browser_history;
+#[path = "browser_mod_import.rs"]
+mod browser_mod_import;
 #[path = "browser_session_fixture.rs"]
 mod browser_session_fixture;
 #[path = "browser_source_startup.rs"]
@@ -28,7 +32,7 @@ fn explicit_offline_check_preserves_queued_plan_and_revalidates_browser_selectio
     live.finish(Some(&original))?;
 
     // 临时窗口仍持布局租约；取回同一个档案 inode 后才能脱离它的临时 Chromium 数据。
-    let profile = home.root().join("electron");
+    let profile = home.profile();
     let stored = home.0.path().join("original-profile");
     let sentinel = profile.join("IndexedDB/archive-data");
     write_fixture(&sentinel, b"original Chromium bytes")?;
@@ -46,7 +50,7 @@ fn explicit_offline_check_preserves_queued_plan_and_revalidates_browser_selectio
     assert_eq!(recorded, 1);
     drop(index);
 
-    let edited = fs::read_to_string(home.conf())?.replace("=first", "=second");
+    let edited = super::replace_first_game(&fs::read_to_string(home.conf())?, "second");
     write_fixture(home.conf(), &edited)?;
     let shared = home.check()?;
     let reason = "dataRecovery.reason.browserOfflineRequired";
@@ -107,7 +111,7 @@ fn sealed_browser_read_does_not_clean_shutdown_after_profile_replacement() -> Re
     let home = browser_home()?;
     let session = Session::start(&home, LOOPBACK)?;
     assert_eq!(session.hello["mode"], "normal", "{}", session.hello);
-    let profile = home.root().join("electron");
+    let profile = home.profile();
     fs::create_dir_all(profile.join("IndexedDB"))?;
     let original = records("authorized profile");
     session.verify_start(&original)?;
@@ -172,7 +176,7 @@ fn ordinary_start_defers_history_and_current_change_reopens_in_recovery() -> Res
     let restricted = Session::start(&home, LOOPBACK)?;
     assert_eq!(restricted.hello["mode"], "recovery", "{}", restricted.hello);
     // 离线读不到也不能再次开放原档案，避免普通窗口反复重启。
-    assert_ne!(restricted.hello["profile"], json!(home.root().join("electron")));
+    assert_ne!(restricted.hello["profile"], json!(home.profile()));
     assert_eq!(static_head()?, Some(trusted));
     restricted.finish(None)
 }
@@ -182,7 +186,7 @@ fn confirm_restore(home: &Home, original: &Value, changed: &Value) -> Result<Vec
     session.verify_start(original)?;
     home.json(&["ui-preferences", "home-games", "select", "first"])?;
     let before = fs::read_to_string(home.conf())?;
-    let native_change = before.replace("=first", "=second");
+    let native_change = super::replace_first_game(&before, "second");
     write_fixture(home.conf(), &native_change)?;
     let report = session.observe("check", changed)?;
     // 原生项在前：若未做整批预检，会先错误地改写原生文件。
@@ -197,22 +201,18 @@ fn confirm_restore(home: &Home, original: &Value, changed: &Value) -> Result<Vec
     Ok(native_change.into_bytes())
 }
 
-fn assert_restored_requests(calls: &[Value], original: &Value, changed: &Value) -> Result {
+fn assert_restored_requests(calls: &[Value], original: &Value, changed: &Value) {
     // 完整独占扫描也读取未选择的历史静态来源，而不是把旧在线回执拿来当现场。
-    let static_scan = calls.iter().any(|request| {
-        let page = request["page"].as_str();
-        page.is_some_and(|page| page.starts_with(STATIC)) && request["change"].is_null()
-    });
-    assert!(static_scan, "{calls:?}");
-    let mut loopback = calls.iter().filter(|request| request["page"] == LOOPBACK);
-    assert_eq!(loopback.next().context("缺少独占离线读数")?["change"], Value::Null);
+    assert!(
+        calls.iter().any(|request| request["page"].as_str().is_some_and(|page| page.starts_with(STATIC)) && request["change"].is_null()),
+        "{calls:?}"
+    );
     let expected = json!({"role":"bookmarks","before":changed["records"]["bookmarks"],"after":original["records"]["bookmarks"]});
     // 预检和回写必须使用同样的前态和目标；只有预检带只读标志。
     let mut verify = expected.clone();
     verify["verifyOnly"] = json!(true);
-    assert_eq!(loopback.next().context("缺少写入前复核")?["change"], verify);
-    assert_eq!(loopback.next().context("缺少已确认的回写")?["change"], expected);
-    Ok(())
+    let loopback = calls.iter().filter(|request| request["page"] == LOOPBACK).take(3).map(|request| &request["change"]);
+    assert!(loopback.eq([&Value::Null, &verify, &expected]), "回环页未按顺序读、预检和回写：{calls:?}");
 }
 
 #[test]
@@ -235,7 +235,7 @@ fn confirmed_restore_requires_fresh_exclusive_browser_evidence() -> Result {
     let rejected = Session::start(&home, LOOPBACK)?;
     // 普通逐项待办未通过复核，不等于活动 Chromium 目录已丢失；保留正常档案路径。
     assert_eq!(rejected.hello["mode"], "normal");
-    assert_eq!(rejected.hello["profile"], json!(home.root().join("electron")));
+    assert_eq!(rejected.hello["profile"], json!(home.profile()));
     assert_eq!(home.json(&["ui-metadata", "status"])?["pending"], true);
     let denied = requests(&home)?;
     assert!(denied.iter().any(|request| request["page"] == LOOPBACK && request["change"].is_null()), "{denied:?}");
@@ -250,7 +250,7 @@ fn confirmed_restore_requires_fresh_exclusive_browser_evidence() -> Result {
     write_fixture(&source, changed.to_string())?;
     write_fixture(home_dir.join("browser-restored.json"), original.to_string())?;
     let restored = Session::normal(&home, LOOPBACK)?;
-    assert_restored_requests(&requests(&home)?, &original, &changed)?;
+    assert_restored_requests(&requests(&home)?, &original, &changed);
     assert_eq!(serde_json::from_slice::<Value>(&read_fixture(&source)?)?, original);
     assert_eq!(home.json(&["ui-preferences", "home-games"])?["selected"], "first");
     assert_eq!(home.json(&["ui-metadata", "status"])?["pending"], false);
@@ -262,7 +262,7 @@ fn confirmed_restore_requires_fresh_exclusive_browser_evidence() -> Result {
 fn unavailable_recovery_repository_neither_blocks_a_healthy_profile_nor_recreates_a_missing_database() -> Result {
     let h = Home::new()?;
     let first = h.json(&["metadata-session"])?;
-    let profile = h.root().join("electron");
+    let profile = h.profile();
     assert_eq!(first["profile"], json!(profile));
     write_fixture(profile.join("Preferences"), b"{}")?;
     // 不碰真实 Electron 会话：该标记只代表独立 HOME 中已经存在的 Chromium 档案。
@@ -304,18 +304,21 @@ fn unavailable_recovery_repository_neither_blocks_a_healthy_profile_nor_recreate
 }
 
 #[test]
-fn replaced_data_root_never_authorizes_chromium_when_recovery_repository_is_unavailable() -> Result {
+fn fixed_profile_survives_missing_index_and_replaced_data_root() -> Result {
     let h = browser_home()?;
-    h.json(&["metadata-session"])?;
+    h.bind_roots()?;
     let active = h.0.path().join("active");
     fs::create_dir(&active)?;
     h.json(&["ui-storage", "set", "data", active.to_str().context("夹具路径不是 UTF-8")?])?;
-    let layout = h.json(&["storage-bootstrap"])?;
-    assert_eq!(layout["active"]["data"], json!(active));
+    assert_eq!(h.json(&["storage-bootstrap"])?["active"]["data"], json!(active));
+    // 从真正的旧数据位置升级，避免用预先存在的固定档案绕过迁移。
+    fs::create_dir(active.join("electron"))?;
     write_fixture(active.join("electron/Preferences"), b"{\"original\":true}")?;
+    assert_eq!(h.json(&["metadata-session"])?["profile"], json!(h.profile()));
+    assert_eq!(read_fixture(h.profile().join("Preferences"))?, b"{\"original\":true}");
     move_fixture(h.metadata(), h.0.path().join("archived-metadata"))?;
-    let healthy = h.json(&["metadata-session"])?;
-    assert_eq!(healthy["profile"], json!(active.join("electron")));
+    // 固定索引不可用时仍能重用已落盘的浏览器数据，但不能重新绑定业务库。
+    assert_eq!(h.json(&["metadata-session"])?["profile"], json!(h.profile()));
     let parked = h.0.path().join("parked");
     move_fixture(&active, &parked)?;
     // 新目录也有可读 Chromium 文件，不能仅凭路径存在给它开放观察权限。
@@ -324,13 +327,73 @@ fn replaced_data_root_never_authorizes_chromium_when_recovery_repository_is_unav
     let sentinel = b"{\"replacement\":true}";
     write_fixture(replacement.join("Preferences"), sentinel)?;
     let session = Session::start(&h, STATIC)?;
-    assert_eq!(session.hello["mode"], "recovery");
-    assert_ne!(session.hello["profile"], json!(replacement));
+    assert_eq!(session.hello["mode"], "normal");
+    assert_eq!(session.hello["profile"], json!(h.profile()));
     assert_eq!(session.hello["observeBrowser"], false);
     assert_eq!(session.hello["databaseReady"], false);
     assert_eq!(read_fixture(replacement.join("Preferences"))?, sentinel);
-    // 临时档案不能落进替代根或影响原档案；否则会掩盖原卷未接回。
+    // 浏览器仍用固定档案；无授权的替代盘不应收到任何写入。
     assert_eq!(fs::read_dir(&active)?.count(), 1);
     assert_eq!(read_fixture(parked.join("electron/Preferences"))?, b"{\"original\":true}");
+    assert_eq!(read_fixture(h.profile().join("Preferences"))?, b"{\"original\":true}");
     session.finish(None)
+}
+
+#[test]
+fn legacy_profile_migrates_after_release_and_stays_put_across_a_layout_move() -> Result {
+    let home = Home::new()?;
+    home.bind_roots()?;
+    let legacy = home.root().join("electron");
+    fs::create_dir_all(legacy.join("Local Storage"))?;
+    write_fixture(legacy.join("Preferences"), b"{\"legacy\":true}")?;
+    write_fixture(legacy.join("Local Storage/000001.log"), b"browser records")?;
+    // SingletonLock 代表旧 Chromium 进程，不属于需要迁入的浏览器数据。
+    std::os::unix::fs::symlink("previous-host-1234", legacy.join("SingletonLock"))?;
+
+    // 旧版本尚未关窗时不复制它的存储；失败不改变源档案或占用新位置。
+    let lock = fs::File::open(&legacy)?;
+    lock.try_lock()?;
+    let blocked = home.json(&["metadata-session"])?;
+    assert_eq!(blocked["profileIssue"], "dataRecovery.reason.profileInUse");
+    assert!(!home.profile().try_exists()?);
+    drop(lock);
+
+    let ready = home.json(&["metadata-session"])?;
+    let profile = home.profile();
+    assert_eq!(ready["profile"], json!(profile));
+    assert_eq!(read_fixture(profile.join("Local Storage/000001.log"))?, b"browser records");
+    assert_eq!(read_fixture(legacy.join("Preferences"))?, b"{\"legacy\":true}");
+    assert!(fs::symlink_metadata(profile.join("SingletonLock")).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+
+    // 在正式档案写入新值，数据盘迁移后必须读到新值而不是旧副本。
+    write_fixture(profile.join("Preferences"), b"{\"updated\":true}")?;
+    let target = home.0.path().join("active");
+    fs::create_dir(&target)?;
+    home.json(&["ui-storage", "set", "data", target.to_str().context("夹具路径不是 UTF-8")?])?;
+    assert_eq!(home.json(&["storage-bootstrap"])?["active"]["data"], json!(target));
+    assert!(!target.join("electron").try_exists()?);
+    assert_eq!(home.json(&["metadata-session"])?["profile"], json!(profile));
+    assert_eq!(read_fixture(profile.join("Preferences"))?, b"{\"updated\":true}");
+    Ok(())
+}
+
+#[test]
+fn migration_does_not_overwrite_an_unrecognized_destination() -> Result {
+    let home = Home::new()?;
+    home.bind_roots()?;
+    let legacy = home.root().join("electron");
+    fs::create_dir_all(&legacy)?;
+    write_fixture(legacy.join("Preferences"), b"{\"legacy\":true}")?;
+    // 同名目标也具有 Chromium 文件形状；不能凭此认领它或覆盖它。
+    let profile = home.profile();
+    fs::create_dir_all(&profile)?;
+    write_fixture(profile.join("Preferences"), b"{\"unrelated\":true}")?;
+    assert_eq!(home.json(&["metadata-session"])?["mode"], "recovery");
+    assert_eq!(read_fixture(profile.join("Preferences"))?, b"{\"unrelated\":true}");
+    assert_eq!(read_fixture(legacy.join("Preferences"))?, b"{\"legacy\":true}");
+
+    move_fixture(&profile, home.0.path().join("unrelated"))?;
+    assert_eq!(home.json(&["metadata-session"])?["profile"], json!(profile));
+    assert_eq!(read_fixture(profile.join("Preferences"))?, b"{\"legacy\":true}");
+    Ok(())
 }

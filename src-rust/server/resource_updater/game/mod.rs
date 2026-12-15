@@ -5,8 +5,8 @@ use crate::server::{database::Database, filesystem::open_child, metadata};
 use std::{borrow::BorrowMut, collections::BTreeMap, fs::File, io, path::Path};
 
 mod catalog;
-pub(in crate::server) use catalog::worktree_names;
 pub(super) use catalog::{artwork, list, worktree_versions};
+pub(in crate::server) use catalog::{require_resource, worktree_names};
 mod files;
 mod install_source;
 pub(crate) use install_source::{InstallRegistration, InstallSource};
@@ -18,6 +18,8 @@ mod recovery_files;
 pub(crate) use recovery_files::{LIMIT as RECOVERY_FILE_LIMIT, RecoveryFile, RecoveryScope};
 pub(in crate::server) mod recovery_metadata;
 mod registry;
+mod runtime;
+pub(in crate::server) use runtime::{loader_bindings, runtime_environment};
 mod stage;
 mod version;
 use version::GameVersion;

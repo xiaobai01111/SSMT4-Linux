@@ -4,7 +4,7 @@
 use super::{
     Database, Slot, layout,
     manifest::{self, Choice, Plan},
-    registry, task_record,
+    registry, task_record, transfer,
 };
 use crate::server::{download::object_identity, filesystem::storage_volume, task_cache};
 use rusqlite::{Connection, params};
@@ -107,8 +107,12 @@ impl Record {
         if self.settled && !terminal {
             return Err(invalid());
         }
-        let frozen = self.plan_sha256.is_some();
-        match self.phase.as_str() {
+        self.check_stage(&self.phase, self.plan_sha256.is_some())
+    }
+
+    // 历史中可能既有冻结前的排队，也有冻结后的继续。按各段当时有无总量校验。
+    pub(super) fn check_stage(&self, phase: &str, frozen: bool) -> io::Result<()> {
+        match phase {
             "queued" | "paused" | "pausing" | "cancelling" | "cancelled" | "failed" => Ok(()),
             "resolving" if !frozen => Ok(()),
             "running_installer" if frozen && self.attempt.is_some() => Ok(()),
@@ -133,10 +137,20 @@ impl Record {
 
     // 只在写者已经排空后调用；
     // 成功必须由部署器在登记事务内提交。
-    pub fn record_stop(&self) -> io::Result<()> {
+    pub fn record_stop(&self, stages: &[crate::server::task_progress::Stage]) -> io::Result<()> {
         let total = self.total.map(i64::try_from).transpose().map_err(io::Error::other)?;
-        registry::terminal((self.id, &self.game_id, &self.folder), &self.phase, (total, self.error.as_deref()))
+        registry::terminal((self.id, &self.game_id, &self.folder), (&self.phase, self.error.as_deref()), (total, self.received, stages))
     }
+}
+
+pub(super) fn frozen(root: &Path, (directory, record): (&File, &Record), db: &Connection) -> io::Result<(transfer::Frozen, File)> {
+    let (frozen, file) = transfer::Frozen::inspect((root, record.id), directory.try_clone()?, db)?;
+    record.check_plan(frozen.plan())?;
+    // 不能混用两次读取之间刚发生变化的父任务头与子计划。
+    if frozen.digest() != record.sha()? {
+        return Err(invalid());
+    }
+    Ok((frozen, file))
 }
 
 impl Slot {
@@ -147,7 +161,9 @@ impl Slot {
             disk_rate: 0,
             due: Instant::now(),
             busy: false,
-            last_sample: Default::default(),
+            last_sample: None,
+            snapshot_file: super::samples::Destination::Missing,
+            stages: Vec::new(),
             progress: None,
             problem: None,
             record: Arc::new(record),
@@ -163,48 +179,6 @@ impl Slot {
         if object_identity(&current)? != held || (held != r.directory && !storage_volume::matches_packed(&self.dir, r.directory)?) {
             return Err(invalid());
         }
-        Ok(())
-    }
-
-    pub(super) fn restore_sample(&mut self, db: &Database) -> io::Result<()> {
-        use rusqlite::OptionalExtension;
-        let conn = db.read_connection().map_err(io::Error::other)?;
-        let last: Option<(String, Option<i64>, Option<String>)> = conn
-            .query_row(
-                "SELECT phase,received,progress FROM task_stages WHERE job_id=?1 ORDER BY sequence DESC LIMIT 1",
-                [self.record.id],
-                |r| r.try_into(),
-            )
-            .optional()
-            .map_err(io::Error::other)?;
-        // 阶段已切换时仍然信任父日志；
-        // 历史样本不能把工人退回上一步。
-        let Some((_, amount, detail)) = last.filter(|(phase, ..)| phase == &self.record.phase) else {
-            return Ok(());
-        };
-        self.received = amount.map(u64::try_from).transpose().map_err(io::Error::other)?.unwrap_or(self.received);
-        self.progress = detail.as_deref().map(serde_json::from_str).transpose()?;
-        Ok(())
-    }
-
-    pub(super) fn sample(&self, db: &Database, force: bool) -> io::Result<()> {
-        // 逐介质回调可能每秒数千次。
-        // 先在持槽锁内限频，阶段边界始终落盘。
-        let last = self.last_sample.get();
-        if !force && last.is_some_and(|t| t.elapsed().as_secs() == 0) {
-            return Ok(());
-        }
-        let progress = self.progress.map(serde_json::to_value).transpose()?;
-        let frame = crate::server::task_progress::Frame {
-            phase: &self.record.phase,
-            stage: "",
-            received: Some(self.received),
-            total: self.record.total,
-            progress,
-            error: self.record.error.as_deref(),
-        };
-        frame.save(db, self.record.id, true)?;
-        self.last_sample.set(Some(Instant::now()));
         Ok(())
     }
 
@@ -236,6 +210,7 @@ impl Slot {
         }
         self.record = Arc::new(next);
         self.due = Instant::now();
-        self.sample(db, true)
+        self.sample(true);
+        Ok(())
     }
 }

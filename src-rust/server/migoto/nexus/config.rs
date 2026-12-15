@@ -82,7 +82,7 @@ fn host_matches(host: &str, rule: &str) -> bool {
 }
 
 // 游戏域名来自资源映射；必须始终能嵌入单个路径段。
-pub(super) fn check_game(game: &str) -> io::Result<()> {
+pub(in crate::server::migoto) fn check_game(game: &str) -> io::Result<()> {
     if game.is_empty() || game.len() > 64 || !game.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')) {
         return Err(invalid("Nexus Mods 游戏域名无效。"));
     }

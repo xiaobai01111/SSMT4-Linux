@@ -85,7 +85,7 @@ const categories = ['compatibility', 'files', 'sources', 'system'] as const
   </div>
 </template>
 
-<style scoped src="./document-step.css"></style>
+<style scoped src="./documentStep.css"></style>
 <style scoped>
 /* 告警沿用应用的语义色，不影响长文弹窗和上一步。 */
 .risk-table { border: 1px solid var(--surface-border); border-radius: var(--radius-box); overflow: hidden; }

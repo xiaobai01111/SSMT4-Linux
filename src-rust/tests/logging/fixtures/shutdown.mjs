@@ -2,8 +2,8 @@
 import { spawn } from 'node:child_process'
 import { existsSync, readlinkSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { watchWindowShutdown } from '../../../../electron/desktop/launcher.mjs'
-import { openLogChannel } from '../../../../electron/shared/channel.mjs'
+import { watchWindowShutdown } from '../../../../electron/transport/launcher.mjs'
+import { openLogChannel } from '../../../../electron/transport/log/channel.mjs'
 
 const mode = process.env.SSMT4_TEST_SHUTDOWN
 // PID 只能在所属命名空间解释；Rust 在已知宿主的树内找到对应的进程句柄。

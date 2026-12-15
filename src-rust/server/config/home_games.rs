@@ -2,6 +2,7 @@
 
 use super::{Config, Scope, Settings, invalid};
 use serde::Serialize;
+use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
@@ -60,6 +61,12 @@ impl HomeGames {
         Self { ids, selected }
     }
 
+    // 只为成功提交的变更记录实际条目数。高频查询只返回快照。
+    fn desktop(&self, action: Option<&str>) -> Value {
+        let log = action.map(|action| json!(["INFO", format!("dock_{action}"), format!("Dock 配置已保存，现有 {} 项", self.ids.len())]));
+        json!({"value":self,"log":log})
+    }
+
     // 游戏库添加为幂等操作，不把正在使用的工作区切走。
     fn add(&mut self, id: &str) {
         if !self.ids.iter().any(|saved| saved == id) {
@@ -87,7 +94,19 @@ impl HomeGames {
     }
 }
 
-fn update(config: &Config, action: &OsStr, id: &OsStr) -> io::Result<Settings> {
+// 页面取得目录后资源可能已经撤销。仅移除旧入口和直接 CLI 操作允许使用未登记的标识。
+fn verify_window_target(config: &Config, target: (&OsStr, &str), window: bool) -> io::Result<()> {
+    let (action, id) = target;
+    if !window || action == "remove" {
+        return Ok(());
+    }
+    let db = crate::server::database::for_config(config)?;
+    let connection = db.read_connection().map_err(io::Error::other)?;
+    crate::server::resource_updater::game::require_resource(connection, id)
+}
+
+fn update(config: &Config, target: (&OsStr, &OsStr), window: bool) -> io::Result<Settings> {
+    let (action, id) = target;
     let Some(id) = id.to_str().filter(|id| valid_id(id)) else {
         return Err(invalid("无效的首页游戏标识"));
     };
@@ -97,6 +116,7 @@ fn update(config: &Config, action: &OsStr, id: &OsStr) -> io::Result<Settings> {
         Some("remove") => HomeGames::unpin,
         _ => return Err(invalid("未知的首页游戏操作")),
     };
+    verify_window_target(config, (action, id), window)?;
     // 修改时重新读盘并合并其他窗口的操作，页面无需传回整份列表。
     config.save(Scope::Global, |fields| {
         let mut games = HomeGames::from_settings(fields);
@@ -106,13 +126,34 @@ fn update(config: &Config, action: &OsStr, id: &OsStr) -> io::Result<Settings> {
 }
 
 /// 无参数的查询兼容还没有首页游戏的旧配置，写入失败时保留上一次选择。
-pub(super) fn command(args: &[OsString], out: impl io::Write) -> io::Result<()> {
+pub(super) fn command(args: &[OsString], out: impl io::Write, window: bool) -> io::Result<()> {
     let config = Config::for_user()?;
     let fields = match args {
         [] => config.observe(Scope::Global)?,
-        [action, id] => update(&config, action, id)?,
+        [action, id] => update(&config, (action, id), window)?,
         _ => return Err(invalid("首页游戏操作需要一个游戏标识")),
     };
     let snapshot = HomeGames::from_settings(&fields);
+    if window {
+        let action = args.first().and_then(|v| v.to_str());
+        return Ok(serde_json::to_writer(out, &snapshot.desktop(action))?);
+    }
     Ok(serde_json::to_writer(out, &snapshot)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_counts_saved_ids_only_after_mutations() {
+        let mut games = HomeGames::from_settings(&Settings::new());
+        assert!(games.desktop(None)["log"].is_null());
+        // 重复选中为幂等操作，实际回执只计一次。
+        games.add("demo");
+        games.select("demo");
+        let saved = games.desktop(Some("select"));
+        assert_eq!(saved["value"], json!({"ids":["demo"],"selected":"demo"}));
+        assert_eq!(saved["log"], json!(["INFO", "dock_select", "Dock 配置已保存，现有 1 项"]));
+    }
 }

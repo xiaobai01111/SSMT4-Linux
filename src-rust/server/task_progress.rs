@@ -2,7 +2,7 @@
 //! 下载、解包及向导仍按各自的持久交接凭据恢复。
 use super::database::Database;
 use rusqlite::{Connection, OptionalExtension, params};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::io;
 
 #[derive(Default)]
@@ -31,6 +31,32 @@ impl Frame<'_> {
     // 子阶段由安装器随进度上报，旧记录只提供外层阶段名。
     fn stage_name(&self) -> &str {
         self.progress.as_ref().and_then(|p| p["stage"].as_str()).unwrap_or(self.stage)
+    }
+
+    // 文件采样沿用详情接口的阶段与字节类型。相邻同阶段只保留首个时间与最后一帧。
+    pub(super) fn summarize(self, stages: &mut Vec<Stage>, now: i64) -> io::Result<()> {
+        let received = integer(self.received).map_err(io::Error::other)?;
+        let total = integer(self.total).map_err(io::Error::other)?;
+        let mut next = Stage {
+            phase: self.phase.into(),
+            stage: self.stage_name().into(),
+            started_ms: now,
+            updated_ms: now,
+            received,
+            total,
+            progress: self.progress,
+            error: self.error.map(str::to_owned),
+        };
+        if let Some(last) = stages.last_mut()
+            && last.phase == next.phase
+            && last.stage == next.stage
+        {
+            next.started_ms = last.started_ms;
+            *last = next;
+        } else {
+            stages.push(next);
+        }
+        Ok(())
     }
 
     pub fn save(&self, db: &Database, id: i64, force: bool) -> io::Result<()> {
@@ -96,17 +122,64 @@ impl Frame<'_> {
 
 // 历史接口返回同一任务的所有阶段；
 // 列表仍然只读取当前动态进度。
-#[derive(Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Stage {
-    phase: String,
-    stage: String,
+    pub(super) phase: String,
+    pub(super) stage: String,
     started_ms: i64,
     updated_ms: i64,
     pub received: Option<i64>,
-    total: Option<i64>,
-    progress: Option<serde_json::Value>,
+    pub(super) total: Option<i64>,
+    pub(super) progress: Option<serde_json::Value>,
     error: Option<String>,
+}
+
+impl Stage {
+    pub(super) fn terminal(&self) -> bool {
+        matches!(self.phase.as_str(), "complete" | "cancelled" | "failed")
+    }
+
+    // 升级时可能从 SQLite 中的最后一个阶段直接开始文件采样。
+    // 只比较交接处相邻的两段，保留继续后再次发生的暂停。
+    fn same_step(&self, previous: (&str, &str)) -> bool {
+        (self.phase.as_str(), self.stage.as_str()) == previous
+    }
+
+    pub(super) fn omit_diagnostic(&mut self) -> bool {
+        self.error.take().is_some()
+    }
+}
+
+pub(super) fn append_active(history: &mut Vec<Stage>, active: &[Stage]) {
+    if let (Some(last), Some(first)) = (history.last(), active.first())
+        && first.same_step((&last.phase, &last.stage))
+    {
+        // 详情展示当前帧，原库中的历史样本仍原样保留。
+        history.pop();
+    }
+    history.extend_from_slice(active);
+}
+
+// 仅在结算事务内调用。旧版本已写入的阶段保持原顺序，已提交的回执禁止重放摘要。
+pub(super) fn archive(conn: &Connection, id: i64, stages: &[Stage]) -> rusqlite::Result<()> {
+    let previous: Option<(String, String)> = conn
+        .query_row("SELECT phase,stage FROM task_stages WHERE job_id=?1 ORDER BY sequence DESC LIMIT 1", [id], |row| row.try_into())
+        .optional()?;
+    // 结算不更新旧样本，只追加尚未入库的阶段。
+    let stages = match (previous, stages.split_first()) {
+        (Some((phase, stage)), Some((first, rest))) if first.same_step((&phase, &stage)) => rest,
+        _ => stages,
+    };
+    let mut append = conn.prepare(
+        "INSERT INTO task_stages(job_id,phase,stage,started_ms,updated_ms,received,total,progress,error)
+         SELECT ?1,?2,?3,?4,?5,?6,?7,?8,?9 WHERE NOT EXISTS(SELECT 1 FROM install_history WHERE job_id=?1)",
+    )?;
+    for s in stages {
+        let detail = s.progress.as_ref().map(ToString::to_string);
+        append.execute(params![id, s.phase, s.stage, s.started_ms, s.updated_ms, s.received, s.total, detail, s.error])?;
+    }
+    Ok(())
 }
 
 type StoredStage = (String, String, i64, i64, Option<i64>, Option<i64>, Option<String>, Option<String>);

@@ -1,7 +1,7 @@
 //! 共用活动数据根；正文、任务状态和恢复日志使用同一个正整数编号。
 
 use super::{
-    filesystem::{UserDirs, descriptor, open_existing, write_at},
+    filesystem::{UserDirs, descriptor, local_leaf as leaf, open_existing, open_local_dir, open_local_file, write_at},
     game_install::task_record,
     task_id,
 };
@@ -26,11 +26,7 @@ fn owned(meta: &fs::Metadata) -> io::Result<()> {
 
 // cache 或任务号若是挂载别名，后续清理可能落到正式安装树；只允许主数据根本身挂载。
 pub(crate) fn local_child(parent: &File, name: &OsStr) -> io::Result<File> {
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
-    let policy = ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH;
-    let dir = File::from(openat2(parent, leaf(name)?, flags, Mode::empty(), policy)?);
-    owned(&dir.metadata()?)?;
-    Ok(dir)
+    open_local_dir(parent, name, owned)
 }
 
 // 父目录已由调用者固定；逐级创建不依赖可被换绑的绝对路径。
@@ -75,37 +71,11 @@ pub(crate) fn root() -> io::Result<PathBuf> {
     Ok(dirs.data_dir().join("cache"))
 }
 
-fn leaf(name: &OsStr) -> io::Result<&OsStr> {
-    let path = Path::new(name);
-    if path.file_name() != Some(path.as_os_str()) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "缓存条目必须是单一文件名"));
-    }
-    Ok(path.as_os_str())
-}
+// 保留任务记录的错误分类，盘点可区分非普通文件与实际磁盘错误。
+pub(crate) use super::filesystem::RecordNotRegular;
 
-// 保留既有 ErrorKind 与文案；盘点可以只跳过无法确权的对象，绝不吞掉真正的磁盘错误。
-#[derive(Debug, thiserror::Error)]
-#[error("缓存记录必须是独立普通文件")]
-pub(crate) struct RecordNotRegular;
-
-// 归属判断和空间计量都使用同一描述符；绑定挂载也不能将记录引到任务目录外。
 pub(crate) fn open_record(dir: &File, name: &OsStr) -> io::Result<Option<File>> {
-    // 先以 O_PATH 核对文件类型，避免打开设备或阻塞于 FIFO。
-    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let policy = ResolveFlags::NO_XDEV | ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH;
-    let pinned: File = match openat2(dir, leaf(name)?, flags, Mode::empty(), policy) {
-        Ok(fd) => fd.into(),
-        Err(Errno::NOENT) => return Ok(None),
-        Err(e) => return Err(e.into()),
-    };
-    let meta = pinned.metadata()?;
-    // 硬链接即使指向普通文件也不是本任务独占的日志，绝不用于认领磁盘内容。
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err(io::Error::other(RecordNotRegular));
-    }
-    owned(&meta)?;
-    let file = File::open(descriptor(&pinned))?;
-    Ok(Some(file))
+    open_local_file(dir, name, owned)
 }
 
 pub(crate) fn load<T: DeserializeOwned>(dir: &File, name: &OsStr) -> io::Result<Option<T>> {

@@ -6,9 +6,10 @@ import 'daisyui/components/radio.css'
 import 'daisyui/components/status.css'
 import 'daisyui/components/table.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
+import type { VersionLibrary } from '@/features/runtime/versionLibraries'
 import type { MetadataAction, MetadataItem, MetadataStatus } from '@/desktop/bridge'
-import { isResourceBusy } from '@/shared/metadata-status'
-import { browserSourceCheckReason, browserSourceDigest, isBrowserSourceWaiting } from '../recoveryBrowserSource'
+import { isResourceBusy } from '@/shared/metadataStatus'
+import { isBrowserSourceWaiting } from '../recoveryBrowserSource'
 import { itemNeedsAttention, needsOriginalGameSite, type RecoveryGroup, type RecoveryHealthSummary } from '../recoveryGroups'
 
 const props = defineProps<{
@@ -37,7 +38,7 @@ const props = defineProps<{
   directionLabel: (item: MetadataItem, action: MetadataAction) => string
   available: (item: MetadataItem) => readonly MetadataAction[]
   receiptLabel: (item: MetadataItem) => string
-  componentSection: (item: MetadataItem) => 'proton' | 'dxvk' | 'vkd3d' | undefined
+  componentSection: (item: MetadataItem) => VersionLibrary | undefined
   previousImpact: (item: MetadataItem) => string
   publicOnlyRestore: (item: MetadataItem) => boolean
   reasonText: (reason: string) => string
@@ -268,18 +269,18 @@ function filterOptions() {
                           </p>
                           <p v-if="item.repairableGameEvidence" class="detail-line">{{ t('dataRecovery.gameEvidence.scope') }}</p>
                           <p v-else-if="item.reason" class="detail-line detail-line--note">
-                            <bdi>{{ reasonText(browserSourceCheckReason(item) ?? item.reason) }}</bdi>
+                            <bdi>{{ reasonText(item.reason) }}</bdi>
                           </p>
                           <p v-else-if="!item.receiptState && !passiveStates.includes(item.state) && !item.actions.includes('restore')"
                             class="detail-line detail-line--muted">
                             {{ t('dataRecovery.noRestore') }}
                           </p>
-                          <button v-if="showBrowserSourceCheck && browserSourceDigest(item)" :data-browser-source-check="browserSourceDigest(item)"
+                          <button v-if="showBrowserSourceCheck && item.browserSource" :data-browser-source-check="item.browserSource"
                             :disabled="!canCheckBrowserSource" type="button" class="btn btn-xs"
-                            @click="emit('checkBrowserSource', browserSourceDigest(item)!)">
+                            @click="emit('checkBrowserSource', item.browserSource!)">
                             {{ t(item.state === 'unavailable' ? 'dataRecovery.browserSource.retry' : 'dataRecovery.browserSource.action') }}
                           </button>
-                          <p v-else-if="browserSourceDigest(item)" class="detail-line detail-line--note">
+                          <p v-else-if="item.browserSource" class="detail-line detail-line--note">
                             {{ t('dataRecovery.browserSource.normalWindow') }}
                           </p>
                         </div>
@@ -320,16 +321,16 @@ function filterOptions() {
                             {{ t('dataRecovery.check') }}
                           </button>
                           <NuxtLink v-if="!occupied" class="btn btn-xs link-btn"
-                            :to="{ name: 'settings', query: { section: componentSection(item) } }">
-                            {{ t(`settings.navigation.${componentSection(item)}`) }}
+                            :to="{ name: 'settings', query: { component: componentSection(item)?.id } }">
+                            {{ t(componentSection(item)?.navigation ?? '') }}
                           </NuxtLink>
                           <button v-else type="button" class="btn btn-xs" disabled>
-                            {{ t(`settings.navigation.${componentSection(item)}`) }}
+                            {{ t(componentSection(item)?.navigation ?? '') }}
                           </button>
                         </div>
                         <button v-else-if="needsOriginalGameSite(item)" class="btn btn-xs" type="button" :disabled="occupied"
                           @click="emit('recheck')">{{ t('dataRecovery.gameEvidence.recheck') }}</button>
-                        <span v-else-if="browserSourceDigest(item)" class="detail-line detail-line--note">
+                        <span v-else-if="item.browserSource" class="detail-line detail-line--note">
                           {{ t('dataRecovery.browserSource.noDirection') }}
                         </span>
                         <span v-else class="muted-dash" aria-hidden="true">—</span>

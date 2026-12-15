@@ -6,7 +6,7 @@ import 'daisyui/components/toggle.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { configPublicationNotice, configReadOnlyNotice, handledFailure, storageVolumeNotice } from '@/diagnostics/operations'
 import { usePreferencesStore, type Theme } from '@/stores/preferences'
-import type { LogStoragePolicy } from '@/shared/diagnostics/log-storage'
+import type { LogStoragePolicy } from '@/shared/diagnostics/logStorage'
 
 const t = useUiText()
 const preferences = usePreferencesStore()
@@ -124,8 +124,8 @@ onMounted(() => void exchangeLog())
   </div>
 </template>
 
-<style scoped src="./document-step.css"></style>
-<style scoped src="./setup-form.css"></style>
+<style scoped src="./documentStep.css"></style>
+<style scoped src="./setupForm.css"></style>
 <style scoped>
 /* 默认 select 宽度用于单独的输入行；这里限制在当前设置行。 */
 .select { inline-size: min(100%, 11rem); }

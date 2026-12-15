@@ -67,7 +67,7 @@ fn restore_keeps_live_secrets_and_raw_originals() -> io::Result<()> {
     restore(&root, (&candidate, (Some(&witness), None)), |_| Ok(()))?;
     // 核对规范化后的原始文本，不能用解析后的结果掩盖编码或凭据丢失。
     let games = config.path().join("games");
-    assert_eq!(fs::read_to_string(games.join("demo.conf"))?, "version=2\ngame_id=demo\napi_key=private\nquality=new\n");
+    assert_eq!(fs::read_to_string(games.join("demo.conf"))?, "version = 3\ngame_id = \"demo\"\napi_key = \"private\"\nquality = \"new\"\n");
     let archive = fs::read_dir(games)?
         .collect::<io::Result<Vec<_>>>()?
         .into_iter()

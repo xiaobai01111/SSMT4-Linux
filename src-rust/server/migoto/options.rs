@@ -1,6 +1,6 @@
 //! Bridge 配置由原生助手校验，SQLite 回读时不会绕过同一套约束。
 
-use super::invalid;
+use super::{invalid, tool_settings::ToolSettings};
 use crate::server::game_install::manifest::valid_id;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,6 +22,12 @@ pub(crate) struct Options {
     pub library_directory: String,
     #[serde(default, deserialize_with = "optional_path", skip_serializing_if = "Option::is_none")]
     pub dx12_library: Option<String>,
+    // 旧数据库仍可读，路径不再返回给界面或用于部署，下次保存自动丢弃。
+    #[serde(default, deserialize_with = "optional_path", skip_serializing)]
+    pub overtone_directory: Option<String>,
+    // 旧版配置没有工具偏好，读取和再次保存时均可省略空集合。
+    #[serde(default, skip_serializing_if = "ToolSettings::is_empty")]
+    pub tools: ToolSettings,
     pub arguments: String,
     pub method: String,
     pub priority: String,
@@ -36,35 +42,26 @@ pub(crate) struct Options {
     pub debug_logging: bool,
 }
 
-// 回退值只用于未保存设置的导入器，不会在解码时覆盖用户字段。
+// 测试工厂也从真实的随包模板创建配置，不维护第二份默认值。
+#[cfg(test)]
 impl Default for Options {
     fn default() -> Self {
-        Self {
-            executable: String::new(),
-            package_directory: String::new(),
-            library_directory: String::new(),
-            dx12_library: None,
-            arguments: String::new(),
-            method: "direct".into(),
-            priority: "normal".into(),
-            delay: 500,
-            timeout: 60,
-            injection: "direct".into(),
-            force_rendering: false,
-            silent_warnings: true,
-            hunting: false,
-            export_shaders: false,
-            call_logging: false,
-            debug_logging: false,
-        }
+        Self::initial().expect("测试所需的加载器模板必须有效")
     }
 }
 
 impl Options {
+    // 默认值只在不存在个人记录时使用，不能填充破损或不完整的已保存设置。
+    fn initial() -> io::Result<Self> {
+        let options: Self = crate::distribution::runtime("loaderDefaults.toml")?;
+        options.validate()?;
+        Ok(options)
+    }
+
     // 缺行才等价于默认选项；损坏或不再有效的内容必须报告给调用者。
     pub(super) fn from_stored(stored: Option<String>) -> io::Result<Self> {
         let Some(stored) = stored else {
-            return Ok(Self::default());
+            return Self::initial();
         };
         Self::recovery_parse(&stored)
     }
@@ -80,6 +77,7 @@ impl Options {
 
     fn validate(&self) -> io::Result<()> {
         self.validate_bridge()?;
+        self.tools.validate()?;
         for path in [&self.executable, &self.package_directory, &self.library_directory] {
             validate_path(path)?;
         }
@@ -87,6 +85,9 @@ impl Options {
             if path.is_empty() {
                 return Err(invalid("ProjectBunny DLL 必须使用有效的绝对路径。"));
             }
+            validate_path(path)?;
+        }
+        if let Some(path) = &self.overtone_directory {
             validate_path(path)?;
         }
         // 参数保留原样，由 Bridge 解释，但不能让 NUL 截断传递给进程的内容。

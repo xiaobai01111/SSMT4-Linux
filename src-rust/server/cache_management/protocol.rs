@@ -1,6 +1,7 @@
 //! 缓存协议沿用宿主的有界帧。枚举限制可接受的字段，本地路径只由业务模块决定。
 
 use super::{Host, Source, policy::Policy};
+mod window;
 use serde::Deserialize;
 use serde_json::Value;
 use std::io;

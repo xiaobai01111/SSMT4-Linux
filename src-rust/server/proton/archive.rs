@@ -3,7 +3,7 @@
 use super::{
     catalog::Release,
     jobs::publication,
-    kind::Kind,
+    kind::{Archive, Kind},
     library::{Library, Receipt, runnable},
 };
 use std::{
@@ -15,11 +15,6 @@ use std::{
     thread,
     time::Duration,
 };
-
-// D7VK 的发布包只有 ddraw.dll，其余 DXVK 通常包含多个 D3D 组件。
-const DXVK_FILES: &[&str] = &["d3d8.dll", "d3d9.dll", "d3d10core.dll", "d3d11.dll", "dxgi.dll", "ddraw.dll"];
-// 头文件属于源码证据，不能充当可部署的 D3D12 运行时。
-const VKD3D_FILES: &[&str] = &["d3d12.dll", "d3d12core.dll"];
 
 /// 归档通过已验证的只读句柄传递，解包器不会按旧路径重新打开内容。
 pub(super) fn unpack(archive: File, stage: &Path, processed: &mut dyn FnMut(u64, Option<u64>)) -> io::Result<()> {
@@ -151,23 +146,31 @@ fn competing_root(kind: Kind, stage: &Path, entry: fs::DirEntry) -> io::Result<b
     if !valid_root(kind, &folder)? {
         return Ok(false);
     }
-    // 平铺 proton 可以是指向 bin/proton 的链接；同一入口并非第二份工具。
-    Ok(kind != Kind::Proton || stage.join("proton").canonicalize()? != folder.join("proton").canonicalize()?)
+    // 平铺入口可以链接到子目录中的同一程序。
+    let Some(name) = kind.executable() else { return Ok(true) };
+    Ok(stage.join(name).canonicalize()? != folder.join(name).canonicalize()?)
 }
 
 // 固有的架构目录即使是唯一顶层项也不剥离，用户部署时仍应能选择架构。
 fn wrapper_candidate(kind: Kind, entry: &fs::DirEntry) -> io::Result<bool> {
     let name = entry.file_name();
-    Ok(entry.file_type()?.is_dir() && (kind == Kind::Proton || (!runtime_branch(&name) && name != "build")))
+    let container = match kind.archive() {
+        Archive::Executable { .. } => false,
+        Archive::WindowsLibraries { architectures, build, .. } => {
+            runtime_branch(&name, architectures) || build.as_ref().is_some_and(|dir| name == dir.as_str())
+        }
+    };
+    Ok(entry.file_type()?.is_dir() && !container)
 }
 
 fn valid_root(kind: Kind, folder: &Path) -> io::Result<bool> {
-    if kind == Kind::Proton {
-        // 允许同树相对链接，不为指向系统程序的入口签发收据。
-        return Ok(runnable(folder) && folder.join("proton").canonicalize()?.starts_with(folder.canonicalize()?));
+    match kind.archive() {
+        Archive::Executable { entry, .. } => {
+            // 允许同树相对链接，不为指向系统程序的入口签发收据。
+            Ok(runnable(kind, folder) && folder.join(entry).canonicalize()?.starts_with(folder.canonicalize()?))
+        }
+        Archive::WindowsLibraries { files, architectures, build, .. } => graphics_root(folder, (files, architectures), build.as_deref()),
     }
-    let expected = if kind == Kind::Dxvk { DXVK_FILES } else { VKD3D_FILES };
-    graphics_root(folder, expected, kind == Kind::Dxvk)
 }
 
 impl Library {
@@ -189,33 +192,31 @@ impl Library {
     }
 }
 
-// RTX Remix 桥接包及单架构包均保留固有目录；Sarek 的发行树在 build/<arch>。
-// x86 Remix 也可附带 ARM64 桥接后端，这两套隐藏文件属于同一入口，不是竞争版本。
-fn runtime_branch(name: &std::ffi::OsStr) -> bool {
-    ["x32", "x64", "x86", "arm64x", ".trex", ".trex_arm64"].iter().any(|branch| name.eq_ignore_ascii_case(branch))
+fn runtime_branch(name: &std::ffi::OsStr, architectures: &[String]) -> bool {
+    architectures.iter().any(|branch| name.eq_ignore_ascii_case(branch))
 }
 
-fn graphics_root(folder: &Path, expected: &[&str], allow_build: bool) -> io::Result<bool> {
+fn graphics_root(folder: &Path, layout: (&[String], &[String]), build: Option<&str>) -> io::Result<bool> {
     for item in fs::read_dir(folder)? {
         let entry = item?;
         let ty = entry.file_type()?;
-        if ty.is_file() && entry_dll(&entry, expected)? {
+        if ty.is_file() && entry_dll(&entry, layout.0)? {
             return Ok(true);
         }
-        if ty.is_dir() && runtime_files(&entry, expected, allow_build)? {
+        if ty.is_dir() && runtime_files(&entry, layout, build)? {
             return Ok(true);
         }
     }
     Ok(false)
 }
 
-fn runtime_files(entry: &fs::DirEntry, expected: &[&str], allow_build: bool) -> io::Result<bool> {
-    // Sarek 的 build 层只进入一次，不允许在整棵树里任意递归寻找同名 DLL。
+fn runtime_files(entry: &fs::DirEntry, (expected, architectures): (&[String], &[String]), build: Option<&str>) -> io::Result<bool> {
+    // 一层构建目录不能授权任意深度的递归。
     let name = entry.file_name();
-    if allow_build && name == "build" {
-        return graphics_root(&entry.path(), expected, false);
+    if build.is_some_and(|dir| name == dir) {
+        return graphics_root(&entry.path(), (expected, architectures), None);
     }
-    if !runtime_branch(&name) {
+    if !runtime_branch(&name, architectures) {
         return Ok(false);
     }
     for item in fs::read_dir(entry.path())? {
@@ -227,7 +228,7 @@ fn runtime_files(entry: &fs::DirEntry, expected: &[&str], allow_build: bool) -> 
     Ok(false)
 }
 
-fn entry_dll(entry: &fs::DirEntry, expected: &[&str]) -> io::Result<bool> {
+fn entry_dll(entry: &fs::DirEntry, expected: &[String]) -> io::Result<bool> {
     // Linux 包中同名项可能大小写不同，比较原始文件名而非改写安装后的拼写。
     let name = entry.file_name();
     if !expected.iter().any(|dll| name.eq_ignore_ascii_case(dll)) {
@@ -285,38 +286,40 @@ mod tests {
 
     #[test]
     fn wrapped_build_preserves_the_release_root_and_rejects_a_second_copy() -> io::Result<()> {
+        let kind = Kind::resolve("dxvk")?;
         let stage = tempdir()?;
         let wrapper = stage.path().join("sarek");
         let arch = wrapper.join("build/x32");
         fs::create_dir_all(&arch)?;
         fixture(&arch.join("ddraw.dll"), &dll_header())?;
-        assert_eq!(payload_root(Kind::Dxvk, stage.path())?, wrapper);
+        assert_eq!(payload_root(kind, stage.path())?, wrapper);
         // 并列的独立版本即使同样有效也不能随机二选一。
         fs::create_dir(wrapper.join("other"))?;
         fixture(&wrapper.join("other/dxgi.dll"), &dll_header())?;
-        assert!(payload_root(Kind::Dxvk, stage.path()).is_err());
+        assert!(payload_root(kind, stage.path()).is_err());
         Ok(())
     }
 
     #[test]
     fn dll_name_does_not_authorize_an_external_link_an_exe_or_a_bad_offset() -> io::Result<()> {
+        let kind = Kind::resolve("vkd3d")?;
         let stage = tempdir()?;
         let outside = tempdir()?;
         let entry = stage.path().join("d3d12.dll");
         fixture(&outside.path().join("x.dll"), &dll_header())?;
         // 链接目标本身含有效 PE 头，因此这里验证的是归属边界而非内容损坏。
         symlink(outside.path().join("x.dll"), &entry)?;
-        assert!(payload_root(Kind::Vkd3d, stage.path()).is_err());
+        assert!(payload_root(kind, stage.path()).is_err());
         fs::remove_file(&entry)?;
         // EXE 和越界偏移都不能变成有效入口，拒绝时不修改包内容。
         let mut bytes = dll_header();
         bytes[87] = 0;
         fixture(&entry, &bytes)?;
-        assert!(payload_root(Kind::Vkd3d, stage.path()).is_err());
+        assert!(payload_root(kind, stage.path()).is_err());
         bytes[87] = 0x20;
         bytes[63] = 0xff;
         fixture(&entry, &bytes)?;
-        assert!(payload_root(Kind::Vkd3d, stage.path()).is_err());
+        assert!(payload_root(kind, stage.path()).is_err());
         Ok(())
     }
 }

@@ -1,5 +1,5 @@
 import { createLogger, errorDetails, rendererErrors } from '../diagnostics/logging.ts'
-import { publicLogSource } from '../shared/log-fields.ts'
+import { publicLogSource } from '../shared/logFields.ts'
 
 // 只接收会影响页面执行或显示的资源，不把实际加载的地址重复放入原因文本。
 function resourceFailure(event: Event) {

@@ -6,7 +6,7 @@ use super::super::{
 };
 use super::{Original, RESET_EVIDENCE, Root, Store, empty_records, has_lost_values, probe, save, stale, state};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, io, path::Path};
+use std::{collections::BTreeSet, io};
 
 #[derive(PartialEq)]
 pub(super) enum Assessment {
@@ -30,13 +30,9 @@ pub(super) fn remember(store: &Store, (root, original): (&Root, Original), origi
 }
 
 // 临时窗口没有在线原值；只有严格回读覆盖了全部来源、文件也未变时才可投影旧读数。
-pub(in crate::server::metadata::browser) fn shared_empty(
-    store: &Store,
-    (data, profile): (&Path, &Profile),
-    origins: &BTreeSet<String>,
-) -> io::Result<bool> {
+pub(in crate::server::metadata::browser) fn shared_empty(store: &Store, profile: &Profile, origins: &BTreeSet<String>) -> io::Result<bool> {
     let Some(witness) = evidence(store, origins)? else { return Ok(false) };
-    let root = Root::open_owned(data.to_owned())?;
+    let root = super::active_root(store)?;
     let matched = witness.root == root.key && profile.identity == witness.original.identity;
     Ok(matched && root.original(PROFILE_DIR)?.as_ref() == Some(&witness.original))
 }

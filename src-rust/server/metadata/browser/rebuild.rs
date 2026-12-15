@@ -9,7 +9,7 @@ mod tests;
 
 use super::{
     identity::{Endpoint, Origin, PROFILE_DIR, Profile, ProfileBinding, binding_key},
-    offline, payload,
+    migration, offline, payload,
     restore::Mode,
     worker,
 };
@@ -128,7 +128,7 @@ fn held_key(identity: &str) -> String {
 }
 
 // 无遗留头时移除记录，与新档案未跳过任何项目的状态一致。
-fn save_held(db: &Connection, identity: &str, heads: &[(String, String, i64)]) -> io::Result<()> {
+pub(super) fn save_held(db: &Connection, identity: &str, heads: &[(String, String, i64)]) -> io::Result<()> {
     if heads.is_empty() {
         db.execute("DELETE FROM state WHERE name=?", [held_key(identity)]).map_err(sql)?;
         return Ok(());
@@ -177,10 +177,14 @@ pub(super) fn empty_records(records: &payload::Records) -> bool {
     records.records.is_empty() && records.unreadable.is_empty() && records.credentials.is_empty()
 }
 
+fn active_root(store: &Store) -> io::Result<Root> {
+    let path = if migration::configured(&store.db)? { migration::root()? } else { roots()?.0 };
+    Root::open_owned(path)
+}
+
 // 非独占窗口只可复用与当前文件完全一致的离线证据。
 pub(in crate::server::metadata) fn preview_profile(store: &Store) -> io::Result<Option<ProfilePreview>> {
-    let (data, _) = roots()?;
-    let inspected = Root::open_owned(data).and_then(|root| {
+    let inspected = active_root(store).and_then(|root| {
         let Some(old) = root.binding(&store.db, &store.objects)? else { return Ok(None) };
         inspect_profile(store, &root, &old)
     });
@@ -222,8 +226,7 @@ pub(in crate::server::metadata) fn apply_profile(store: &mut Store, plan: &Profi
     if !offline::active() {
         return Err(invalid("必须在独占维护时重建 Chromium 档案"));
     }
-    let (data, _) = roots()?;
-    let root = Root::open_owned(data)?;
+    let root = active_root(store)?;
     let old = root.binding(&store.db, &store.objects)?.ok_or_else(|| invalid(PATH_BLOCKED))?;
     // 续作允许活动目录已改名，仍须出示原始确认和随后登记的发布见证。
     let inventory = if resume {

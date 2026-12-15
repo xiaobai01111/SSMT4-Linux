@@ -1,9 +1,7 @@
 import { errorText, replyValue, type GameRulesPreview } from '@/desktop/bridge'
 import { handledFailure } from '@/diagnostics/operations'
+import { gameErrorKey } from '@/features/games/error'
 import { gameMaintenanceSample } from '@/features/games/maintenance'
-
-// 这些固定默认值由宿主在 steam_deck 生效时注入，不属于配置草稿。
-export const steamDeckEnvironment = { STEAMDECK: '1', SteamOS: '1' } as const
 
 export function useGameRulesPreview(gameId: () => string | undefined, jobId: () => string | undefined) {
   const preview = shallowRef<GameRulesPreview | null>(null), reading = ref(false), error = ref('')
@@ -29,7 +27,7 @@ export function useGameRulesPreview(gameId: () => string | undefined, jobId: () 
       const snapshot = await replyValue(bridge.previewRules(game, job), fallback)
       if (current()) preview.value = snapshot
     } catch (cause) {
-      if (current()) error.value = handledFailure('game_maintenance', cause, { notice: errorText(cause, fallback), gameId: game, taskId: job })
+      if (current()) error.value = handledFailure('game_maintenance', cause, { notice: gameErrorKey(cause) ?? errorText(cause, fallback), gameId: game, taskId: job })
     } finally {
       if (current()) reading.value = false
     }

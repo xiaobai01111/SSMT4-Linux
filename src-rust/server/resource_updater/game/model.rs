@@ -45,16 +45,6 @@ fn data_component(part: &str) -> bool {
     component(part) && !matches!(part, "scripts" | "tests" | "docs" | "node_modules")
 }
 
-// 图像类型各有固定文件头，解码器只接收来源配置登记的媒体。
-fn bitmap_signature(ext: &str, bytes: &[u8]) -> bool {
-    match ext {
-        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "jpg" | "jpeg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
-        "webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
-        _ => false,
-    }
-}
-
 /// 图片除了登记路径还应与声明的格式相符。客户端不向渲染器提供可执行文档。
 pub(super) fn validate_data(path: &str, bytes: &[u8]) -> io::Result<()> {
     let lower = path.to_ascii_lowercase();
@@ -62,7 +52,7 @@ pub(super) fn validate_data(path: &str, bytes: &[u8]) -> io::Result<()> {
         "json" => serde_json::from_slice::<serde::de::IgnoredAny>(bytes).is_ok(),
         "zst" => sophon_path(path) && bytes.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]),
         "toml" => path == "sources.toml",
-        ext => bitmap_signature(ext, bytes),
+        ext => crate::server::game_media::bitmap::matches(ext, bytes),
     };
     valid.then_some(()).ok_or_else(|| invalid(format!("游戏数据格式与文件名不符：{path}")))
 }
@@ -162,6 +152,9 @@ fn valid_sha(value: &str) -> bool {
 
 #[derive(Deserialize)]
 pub(super) struct Config {
+    // 安装和更新也校验运行声明，实际映射按活动目录读取，不在数据库复制一份。
+    #[serde(rename = "runtime")]
+    _runtime: Option<super::runtime::Binding>,
     #[serde(default)]
     pub(super) risk_control: crate::server::game_install::rules::Rules,
     #[serde(rename = "type")]

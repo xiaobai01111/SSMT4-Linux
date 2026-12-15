@@ -3,10 +3,10 @@ import 'daisyui/components/alert.css'
 import 'daisyui/components/badge.css'
 import 'daisyui/components/button.css'
 import 'daisyui/components/status.css'
+import type { VersionLibrary } from '@/features/runtime/versionLibraries'
 import type { MetadataAction, MetadataItem, MetadataStatus } from '@/desktop/bridge'
 import RecoveryGameVerify from './RecoveryGameVerify.vue'
 import RecoveryPlanProgress from '../RecoveryPlanProgress.vue'
-import { browserSourceCheckReason } from '../recoveryBrowserSource'
 import { needsOriginalGameSite, type BrowserCheckReceipt, type RecoveryAttentionEntry } from '../recoveryGroups'
 
 interface RebuildReceiptView {
@@ -46,7 +46,7 @@ const props = defineProps<{
   directionLabel: (item: MetadataItem, action: MetadataAction) => string
   available: (item: MetadataItem) => readonly MetadataAction[]
   receiptLabel: (item: MetadataItem) => string
-  componentSection: (item: MetadataItem) => 'proton' | 'dxvk' | 'vkd3d' | undefined
+  componentSection: (item: MetadataItem) => VersionLibrary | undefined
   previousImpact: (item: MetadataItem) => string
   publicOnlyRestore: (item: MetadataItem) => boolean
   reasonText: (reason: string) => string
@@ -215,7 +215,7 @@ function showSpecialSource(item: MetadataItem) {
               </p>
               <p v-if="entry.item.repairableGameEvidence" class="issue-text">{{ t('dataRecovery.gameEvidence.scope') }}</p>
               <p v-else-if="entry.item.reason" class="issue-text">
-                <bdi>{{ reasonText(browserSourceCheckReason(entry.item) ?? entry.item.reason) }}</bdi>
+                <bdi>{{ reasonText(entry.item.reason) }}</bdi>
               </p>
               <p v-else-if="stateHint(entry.item)" class="issue-text issue-text--muted">
                 {{ stateHint(entry.item) }}
@@ -265,11 +265,11 @@ function showSpecialSource(item: MetadataItem) {
                 {{ t('dataRecovery.check') }}
               </button>
               <NuxtLink v-if="!occupied" class="btn btn-xs issue-link-btn"
-                :to="{ name: 'settings', query: { section: componentSection(entry.item) } }">
-                {{ t(`settings.navigation.${componentSection(entry.item)}`) }}
+                :to="{ name: 'settings', query: { component: componentSection(entry.item)?.id } }">
+                {{ t(componentSection(entry.item)?.navigation ?? '') }}
               </NuxtLink>
               <button v-else type="button" class="btn btn-xs" disabled>
-                {{ t(`settings.navigation.${componentSection(entry.item)}`) }}
+                {{ t(componentSection(entry.item)?.navigation ?? '') }}
               </button>
             </template>
             <button v-else-if="needsOriginalGameSite(entry.item)" class="btn btn-xs issue-game-recheck" type="button"

@@ -7,6 +7,8 @@ mod desktop;
 mod failures;
 mod instances;
 mod runtime_capture;
+#[path = "../fixtures/runtime.rs"]
+mod runtime_fixture;
 mod shutdown;
 
 use serde_json::{Value, json};
@@ -34,7 +36,9 @@ fn command(home: &Path) -> Command {
 
 // 空资源目录会进入受限窗口，不会启动下载服务或写入本次测试要检查的磁盘日志。
 fn seed_worktree(project: &Path) -> io::Result<()> {
-    let index = project.join("resource/resource");
+    let resources = project.join("resource");
+    runtime_fixture::install(&resources)?;
+    let index = resources.join("resource");
     fs::create_dir_all(&index)?;
     fs::write(index.join("sources.toml"), "version = '1.0.0'\nsources = []\n")
 }

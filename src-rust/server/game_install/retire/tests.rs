@@ -91,7 +91,7 @@ fn publishing_requires_both_archives_and_exact_success_history() -> io::Result<(
     set(db, "UPDATE install_history SET phase='complete' WHERE job_id=7", [])?;
     authorize(db, 7)?;
     // 长期资料已归档，但缓存中没有可核验的原计划。空清单也要永久短路，不能下次重新认领。
-    let captured = prepare(db, temp.path(), 7);
+    let captured = prepare(db, temp.path(), (7, None));
     captured.map_err(|e| io::Error::new(e.kind(), format!("提交空清单失败：{e}")))?;
     place(&path, "deploy.json", "后来补入的文件")?;
     release::drain(db, 7, &task)?;

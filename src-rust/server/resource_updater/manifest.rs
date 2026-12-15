@@ -3,7 +3,10 @@
 use super::invalid;
 use crate::server::{migoto, proton, resource_version::ResourceVersion};
 use serde::Deserialize;
-use std::{collections::HashSet, io};
+use std::{
+    collections::{BTreeMap, HashSet},
+    io,
+};
 
 pub(in crate::server) const INDEX: &str = "resource/sources.toml";
 // 账本只在这一个本地位置使用，Git 来源无法将它解析成子清单路径。
@@ -21,12 +24,57 @@ pub(in crate::server) struct Index {
     pub sources: Option<Vec<toml::Table>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+enum Kind {
+    #[default]
+    ComponentReleases,
+    SignedPackages,
+    ModSources,
+}
+
+#[derive(Deserialize)]
+struct Registry {
+    manifest_types: BTreeMap<String, Kind>,
+}
+
+impl Registry {
+    fn load() -> io::Result<Self> {
+        let registry: Self = crate::server::filesystem::runtime::release::bundled_policy()?;
+        registry.check()?;
+        Ok(registry)
+    }
+
+    fn check(&self) -> io::Result<()> {
+        // 比较前按 ASCII 大小写统一，避免同一文件落入两个不同的校验协议。
+        let mut paths = HashSet::new();
+        for path in self.manifest_types.keys() {
+            child_id(path)?;
+            if !paths.insert(path.to_ascii_lowercase()) {
+                return Err(invalid(format!("随包清单协议重复登记 {path}")));
+            }
+        }
+        self.signed_packages()?;
+        Ok(())
+    }
+
+    // 加载器读取的清单与更新器要求验签的清单共用这一条路径登记。
+    fn signed_packages(&self) -> io::Result<&str> {
+        let mut paths = self.manifest_types.iter().filter(|(_, kind)| **kind == Kind::SignedPackages);
+        let (path, _) = paths.next().ok_or_else(|| invalid("随包声明缺少签名包清单"))?;
+        if paths.next().is_some() {
+            return Err(invalid("随包声明重复登记签名包清单"));
+        }
+        Ok(path)
+    }
+}
+
 pub(in crate::server) fn child_id(path: &str) -> io::Result<&str> {
     let id = path.strip_suffix("/sources.toml").unwrap_or("");
     let usable = id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
-    // 保留控制目录和程序更新源，路径不能指向账本或 Git 自己的文件。
-    if !usable || id.len() > 64 || ["resource", "SSMT4-Linux"].iter().any(|s| id.eq_ignore_ascii_case(s)) {
+    // 保留控制目录、受信任的运行策略和程序更新源，路径不能指向账本或 Git 自己的文件。
+    if !usable || id.len() > 64 || ["resource", "SSMT4-Linux", "Runtime"].iter().any(|s| id.eq_ignore_ascii_case(s)) {
         return Err(invalid(format!("非法的子清单路径 {path:?}")));
     }
     Ok(id)
@@ -92,7 +140,7 @@ impl Index {
         let mut seen = HashSet::new();
         // 重复登记会使同一文件在一次更新中拥有两个发布位置。
         for path in index.files.iter().flatten() {
-            if !seen.insert(child_id(path)?) {
+            if !seen.insert(child_id(path)?.to_ascii_lowercase()) {
                 return Err(invalid(format!("总索引重复登记 {path}")));
             }
         }
@@ -107,18 +155,32 @@ pub(super) fn check_size(bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+fn registry() -> io::Result<&'static Registry> {
+    static TYPES: std::sync::LazyLock<io::Result<Registry>> = std::sync::LazyLock::new(Registry::load);
+    TYPES.as_ref().map_err(|error| io::Error::new(error.kind(), format!("无法读取随包清单协议：{error}")))
+}
+
+pub(in crate::server) fn signed_package_path() -> io::Result<&'static str> {
+    registry()?.signed_packages()
+}
+
+// 校验协议只取自随包登记。旧总索引和用户编辑的来源不能改变签名要求。
+fn protocol(path: &str) -> io::Result<Kind> {
+    let registry = registry()?;
+    let kind = registry.manifest_types.iter().find(|(key, _)| key.eq_ignore_ascii_case(path)).map(|(_, kind)| *kind).unwrap_or_default();
+    Ok(kind)
+}
+
 fn validate(path: &str, bytes: &[u8], publication: bool) -> io::Result<ResourceVersion> {
     check_size(bytes)?;
     if path == INDEX {
         return Ok(Index::from_bytes(bytes)?.version);
     }
-    let version = match child_id(path)? {
-        "Mods" => migoto::mod_sources::version(bytes)?,
-        id => {
-            // 只豁免经专用校验核准的固定附件，不跳过其他仓库来源或版本校验。
-            let direct = if id == "3DMigoto" { migoto::validate_sources(bytes)? } else { None };
-            proton::manifest_version(bytes, publication, direct)?
-        }
+    child_id(path)?;
+    let version = match protocol(path)? {
+        Kind::ModSources => migoto::mod_sources::version(bytes)?,
+        Kind::SignedPackages => proton::Manifest::Packages { direct: migoto::validate_sources(bytes)? }.version(bytes, publication)?,
+        Kind::ComponentReleases => proton::Manifest::Component.version(bytes, publication)?,
     };
     if version != header_version(bytes)? {
         return Err(invalid("子清单的文件头与正文版本不同"));
@@ -133,4 +195,20 @@ pub(super) fn validate_remote(path: &str, bytes: &[u8]) -> io::Result<ResourceVe
 pub(in crate::server) fn validate_local(path: &str, bytes: &[u8]) -> io::Result<ResourceVersion> {
     // 历史活动配置支持按来源单独报错，整体结构和版本仍需严格有效。
     validate(path, bytes, false)
+}
+
+#[cfg(test)]
+#[test]
+fn signed_protocol_requires_one_unambiguous_manifest_path() {
+    let registry = |entries: &str| toml::from_str::<Registry>(&format!("[manifest_types]\n{entries}")).unwrap();
+    let signed = "\"Signer/sources.toml\" = \"signed-packages\"\n";
+    // 新组件不需要补录类型。签名包路径必须唯一，并遵守普通清单的路径边界。
+    let valid = registry(signed);
+    valid.check().unwrap();
+    assert_eq!(valid.signed_packages().unwrap(), "Signer/sources.toml");
+    assert_eq!(protocol("NewComponent/sources.toml").unwrap(), Kind::ComponentReleases);
+    assert!(registry("").check().is_err());
+    assert!(registry(&format!("{signed}\"Second/sources.toml\" = \"signed-packages\"")).check().is_err());
+    assert!(registry(&format!("{signed}\"signer/sources.toml\" = \"component-releases\"")).check().is_err());
+    assert!(registry("\"../Signer/sources.toml\" = \"signed-packages\"").check().is_err());
 }

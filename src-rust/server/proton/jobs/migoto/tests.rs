@@ -13,6 +13,8 @@ use zip::{ZipWriter, write::SimpleFileOptions};
 // 非生产标签由临时活动清单提供，测试不能碰到系统的资源目录。
 const RELEASE: (&str, &str) = ("wwmi-dx12", "v2.3.4");
 
+mod overtone;
+
 fn set_pin(data: &Path, (size, hash): (u64, [u8; 32])) -> io::Result<()> {
     let source = data.join("resource/3DMigoto");
     fs::create_dir_all(&source)?;
@@ -21,7 +23,11 @@ fn set_pin(data: &Path, (size, hash): (u64, [u8; 32])) -> io::Result<()> {
     let written = fs::write(
         &manifest,
         format!(
-            r#"[[sources]]
+            r#"[github_releases]
+releases_url = "https://api.github.com/repos/{{repo}}/releases"
+release_url = "https://api.github.com/repos/{{repo}}/releases/tags/{{tag}}"
+download_url = "https://github.com/{{repo}}/releases/download/{{tag}}/{{name}}"
+[[sources]]
 id = "{}"
 name = "WWMI-DX12"
 repo = "lekarsenten/wwmi-dx12"
@@ -95,7 +101,7 @@ fn settle_published(center: &Center<'_>, dirs: &UserDirs, (bytes, id): (&[u8], i
     let mut zip = tempfile::tempfile()?;
     zip.write_all(bytes)?;
     zip.rewind()?;
-    packages::publish(&dirs.open_data_dir()?, package, (zip, None))?;
+    packages::publish(&dirs.open_data_dir()?, package, vec![zip])?;
     let mut store = center.ledger()?;
     center.settle_migoto(&mut store, &job, "complete")?;
     Ok(())

@@ -22,9 +22,12 @@ const OBJECT_QUERY_LIMIT: usize = 512;
 
 /// 调用者先探测版本，确认需要升级后再读取同一候选文件的完整内容。
 pub(super) trait Source {
-    // 不提供文件树的旧来源在总索引同版时仅需探测版本头。
-    fn supports_discovery(&self) -> bool {
-        false
+    // 固定提交的对象标识允许逐文件复用本机原文，普通清单来源默认不参与。
+    fn runtime_object(&self, _path: &str) -> io::Result<Option<String>> {
+        Ok(None)
+    }
+    fn read_runtime(&self, _path: &str, _limit: usize) -> io::Result<Vec<u8>> {
+        Err(invalid("此来源未授权读取运行声明"))
     }
     fn discover_files(&self) -> io::Result<Vec<String>> {
         Err(io::Error::other("此来源未提供固定提交的文件树"))
@@ -68,10 +71,14 @@ impl GitSource {
         Ok(Self { program, repository, commit })
     }
 
-    fn blob(&self, path: &str) -> io::Result<String> {
+    fn entry(&self, path: &str) -> io::Result<Vec<u8>> {
         let mut command = git_command(&self.program, &self.repository);
         command.args(["ls-tree", "--full-tree", "-z", &self.commit, "--", path]);
-        let record = capture(&mut command, ReadMode::Whole(OBJECT_QUERY_LIMIT), TIMEOUT)?;
+        capture(&mut command, ReadMode::Whole(OBJECT_QUERY_LIMIT), TIMEOUT)
+    }
+
+    fn blob(&self, path: &str) -> io::Result<String> {
+        let record = self.entry(path)?;
         // Git 中符号链接也属于 blob，但树条目模式不同，须与目录及子模块一并排除。
         let object = regular_blob(&record, path)?;
         let mut command = git_command(&self.program, &self.repository);
@@ -86,7 +93,7 @@ impl GitSource {
 
     fn load(&self, path: &str, mode: ReadMode) -> io::Result<Vec<u8>> {
         // 账本与程序更新源均位于路径白名单之外。
-        if path != INDEX && !super::game::remote_path(path) {
+        if path != INDEX && !super::game::remote_path(path) && !super::runtime::remote_path(path) {
             child_id(path)?;
         }
         let result = self.blob(path).and_then(|object| {
@@ -100,6 +107,20 @@ impl GitSource {
 }
 
 impl GitSource {
+    fn runtime_file(&self, path: &str) -> io::Result<Option<String>> {
+        // Git 不会向下遍历链接和子模块。逐级检查，避免把这种缺件误判成未发布。
+        for directory in super::runtime::parent_paths(path) {
+            let record = self.entry(directory)?;
+            if !record.is_empty() && !record.starts_with(b"040000 tree ") {
+                return Err(invalid("Runtime 控制路径的父条目不是 Git 目录"));
+            }
+        }
+        match self.blob(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            result => result.map(Some),
+        }
+    }
+
     fn tree_paths(&self) -> io::Result<Vec<String>> {
         let mut command = git_command(&self.program, &self.repository);
         command.args(["ls-tree", "-rz", "--full-tree", &self.commit]);
@@ -115,8 +136,19 @@ impl GitSource {
 }
 
 impl Source for GitSource {
-    fn supports_discovery(&self) -> bool {
-        true
+    fn runtime_object(&self, path: &str) -> io::Result<Option<String>> {
+        if !super::runtime::remote_path(path) {
+            return Err(invalid("Runtime 数据路径无效"));
+        }
+        self.runtime_file(path)
+    }
+
+    fn read_runtime(&self, path: &str, limit: usize) -> io::Result<Vec<u8>> {
+        // 显式本地导入只读取调用者确认的提交，并继续检查索引及模块原文。
+        if !super::runtime::remote_path(path) {
+            return Err(invalid("Runtime 数据路径无效"));
+        }
+        self.load(path, ReadMode::Whole(limit))
     }
 
     fn discover_files(&self) -> io::Result<Vec<String>> {

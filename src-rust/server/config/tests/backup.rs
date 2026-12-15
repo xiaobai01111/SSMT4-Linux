@@ -48,7 +48,7 @@ fn preserves_a_legacy_backup_and_upgrades_only_the_restored_file() -> io::Result
     assert_eq!(restored[INSTALL_DIR], "/old");
     assert_eq!(restored["extra"], "  x  ");
     let current = fs::read_to_string(&path)?;
-    assert!(current.starts_with("version=2\n"));
+    assert!(current.starts_with("version = 3\n"));
     assert_bytes(&path.with_extension("bak"), legacy.as_bytes())?;
     Ok(())
 }

@@ -36,9 +36,9 @@ pub(super) fn is_source(kind: Kind, family: &str) -> bool {
 
 pub(super) fn source_policy(kind: Kind, family: &str) -> io::Result<Option<bool>> {
     // 冻结任务可以离线恢复；但已登记来源的分类错误不能当作二进制授权。
-    let path = format!("{}/sources.toml", kind.config());
+    let path = kind.source();
     let config = crate::server::resource_updater::Store::for_user()
-        .and_then(|store| store.contents(&path))
+        .and_then(|store| store.contents(path))
         .and_then(|data| sources::Config::load(&data));
     let Ok(config) = config else { return Ok(None) };
     config.listed_policy(family)
@@ -120,12 +120,11 @@ pub(super) fn releases(kind: Kind, force: bool) -> io::Result<Vec<Family>> {
     let mut cache = Cache::for_sources(kind)?;
     let saved = if force { None } else { cache.take_catalog(false) };
     let mut families = match saved {
-        Some(mut families) => {
-            annotate(&cache.sources, &mut families);
-            families
-        }
+        Some(families) => families,
         None => update(&mut cache, force)?,
     };
+    // 新旧目录都可展示；失效的 API 不再允许用旧的完整链接签发新任务。
+    annotate(&cache.sources, &mut families);
     // 下载地址留在原生进程，桌面页面只能提交版本标识。
     for item in families.iter_mut().flat_map(|family| &mut family.versions) {
         item.download = None;
@@ -138,7 +137,7 @@ fn annotate(data: &[u8], families: &mut [Family]) {
     let config = sources::Config::load(data);
     for family in families {
         let policy =
-            config.as_ref().map_err(ToString::to_string).and_then(|config| config.installable(&family.id).map_err(|e| e.to_string()));
+            config.as_ref().map_err(ToString::to_string).and_then(|config| config.downloadable(&family.id).map_err(|e| e.to_string()));
         family.set_policy(policy);
     }
 }
@@ -173,9 +172,14 @@ pub(super) fn resolve(kind: Kind, id: &str) -> io::Result<Release> {
 
 // 缓存命中也必须经过原生源码策略，不能通过 CLI 绕过界面的禁用状态。
 fn cached_release(cache: &Cache, release: Release, id: &str) -> io::Result<Release> {
+    // 先核实历史快照中确有标签和所选附件，再判断当前允许的请求范围。
+    let release = validate(release, id)?;
     let family = release.info.family_id.as_deref().ok_or_else(|| io::Error::other("无法确认缓存附件来源，请刷新远程列表"))?;
-    sources::require_binary(sources::Config::load(&cache.sources)?.installable(family)?)?;
-    validate(release, id)
+    if sources::release_family(id).is_some_and(|expected| expected != family) {
+        return Err(io::Error::other("缓存附件标识与来源不一致，请刷新远程列表"));
+    }
+    sources::require_binary(sources::Config::load(&cache.sources)?.downloadable(family)?)?;
+    Ok(release)
 }
 
 fn validate(release: Release, id: &str) -> io::Result<Release> {

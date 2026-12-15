@@ -1,0 +1,179 @@
+diff --git a/dist/parser/tree-sitter-parser.js b/dist/parser/tree-sitter-parser.js
+--- a/dist/parser/tree-sitter-parser.js
++++ b/dist/parser/tree-sitter-parser.js
+@@ -542,6 +542,7 @@
+             const classes = this.extractClasses(rootNode);
+             const imports = this.extractImports(rootNode);
+             const { commentLines, blankLines, codeLines, totalLines } = this.countLines(rootNode, content);
++            const propagatedCalls = this.propagatedCalls(rootNode);
+             tree.delete();
+             return {
+                 filePath,
+@@ -553,6 +554,7 @@
+                 functions,
+                 classes,
+                 imports,
++                propagatedCalls,
+                 errors: [],
+             };
+         }
+@@ -560,6 +562,44 @@
+             throw new Error(`Tree-sitter parse failed: ${error instanceof Error ? error.message : String(error)}`);
+         }
+     }
++    propagatedCalls(rootNode) {
++        const rust = this.language === 'rust';
++        if (!rust && this.language !== 'javascript' && this.language !== 'typescript')
++            return undefined;
++        const lines = new Map();
++        for (const node of rootNode.descendantsOfType(rust ? 'try_expression' : 'await_expression')) {
++            let result = node.firstNamedChild;
++            while (result) {
++                if (result.type === 'parenthesized_expression' || result.type === 'await_expression') {
++                    result = result.firstNamedChild;
++                    continue;
++                }
++                // Rust 语法树也可能把 `&open()?` 表示为传播节点内的引用。
++                if (rust && result.type === 'reference_expression') {
++                    result = result.childForFieldName('value');
++                    continue;
++                }
++                if (result.type !== 'call_expression')
++                    break;
++                const callee = result.childForFieldName('function');
++                const method = callee?.childForFieldName(rust ? 'field' : 'property');
++                // map_err 保留 Result 的失败；参数里的其他调用不继承外层 ?。
++                if (rust && method?.text === 'map_err') {
++                    result = callee.childForFieldName('value');
++                    continue;
++                }
++                const name = method ?? callee?.childForFieldName('name') ?? callee;
++                if (name && (name.type === 'identifier' || name.type === 'field_identifier' || name.type === 'property_identifier')) {
++                    const { row, column } = name.startPosition;
++                    const calls = lines.get(row) ?? [];
++                    calls.push([column, name.endPosition.column]);
++                    lines.set(row, calls);
++                }
++                break;
++            }
++        }
++        return lines;
++    }
+     supportedLanguages() {
+         return Object.keys(LANG_CONFIGS);
+     }
+@@ -619,6 +659,10 @@
+             // the enclosing function's size metrics in React/TSX-style code.
+             const lineCount = this.calculateOwnLineCount(node);
+             const parameterCount = this.countParameters(node);
++            // 与 Clippy 一样，单独标记受非 Rust 调用约定约束的签名。
++            const abi = this.language === 'rust' && node.namedChildren
++                .find(child => child.type === 'function_modifiers')?.namedChildren
++                .find(child => child.type === 'extern_modifier');
+             const bodyNode = node.childForFieldName(this.config.functionBodyField);
+             const complexity = bodyNode ? this.calculateComplexity(bodyNode) + 1 : 1;
+             const nestingDepth = bodyNode ? this.calculateMaxNesting(bodyNode, 0) : 0;
+@@ -630,6 +674,7 @@
+                 lineCount,
+                 complexity,
+                 parameterCount,
++                foreignAbi: Boolean(abi && abi.firstNamedChild?.text !== '"Rust"'),
+                 nestingDepth,
+                 hasDocstring,
+             });
+@@ -723,6 +768,9 @@
+                 name = node.childForFieldName(this.config.classNameField)?.text ?? null;
+                 bodyNode = node.childForFieldName(this.config.classBodyField);
+             }
++            // 类型位置上的无正文标签只是引用；独立前置声明仍须检查名称。
++            if ((this.language === 'c' || this.language === 'cpp') && !bodyNode && node.parent?.childForFieldName('type')?.id === node.id)
++                return;
+             if (!name)
+                 return;
+             const startLine = node.startPosition.row + 1;
+diff --git a/dist/metrics/size/parameter-count.js b/dist/metrics/size/parameter-count.js
+--- a/dist/metrics/size/parameter-count.js
++++ b/dist/metrics/size/parameter-count.js
+@@ -28,10 +28,15 @@
+                 details: t('detail_no_functions'),
+             };
+         }
++        let counted = 0;
+         let totalParams = 0;
+         let maxParams = 0;
+         const locations = [];
+         for (const func of functions) {
++            // 固定 ABI 参数不计为本项目设计的参数；其他指标仍检查完整函数。
++            if (func.foreignAbi)
++                continue;
++            counted++;
+             totalParams += func.parameterCount;
+             if (func.parameterCount > maxParams) {
+                 maxParams = func.parameterCount;
+@@ -45,7 +50,7 @@
+                 });
+             }
+         }
+-        const avgParams = totalParams / functions.length;
++        const avgParams = counted === 0 ? 0 : totalParams / counted;
+         let normalizedScore;
+         if (maxParams <= thresholds.excellent) {
+             normalizedScore = 100;
+diff --git a/dist/metrics/error/error-handling.js b/dist/metrics/error/error-handling.js
+--- a/dist/metrics/error/error-handling.js
++++ b/dist/metrics/error/error-handling.js
+@@ -22,6 +22,8 @@
+     /\b(parse|stringify|marshal|unmarshal|decode|encode)\s*\(/,
+     /\b(query|exec|execute|prepare|transaction|commit|rollback)\s*\(/,
+ ];
++// 声明不是调用；同一行的函数体仍交给原有规则。
++const rustCalls = line => line.replace(/\bfn\s+(?:r#)?\w+(?=\s*\()/g, 'fn');
+ export class ErrorHandlingMetric {
+     name = 'error_handling';
+     category = 'error';
+@@ -30,7 +32,7 @@
+         this.weight = weight;
+     }
+     calculate(parseResult) {
+-        const { functions, filePath, content } = parseResult;
++        const { functions, filePath, content, language, propagatedCalls } = parseResult;
+         if (functions.length === 0 || !content) {
+             return {
+                 name: this.name,
+@@ -41,7 +43,7 @@
+                 details: t('detail_no_functions'),
+             };
+         }
+-        const { errorProneCallCount, locations } = this.analyzeErrorHandling(content, filePath);
++        const { errorProneCallCount, locations } = this.analyzeErrorHandling(content, filePath, language, propagatedCalls);
+         if (errorProneCallCount === 0) {
+             return {
+                 name: this.name,
+@@ -102,7 +104,7 @@
+             locations: locations.length > 0 ? locations : undefined,
+         };
+     }
+-    analyzeErrorHandling(content, filePath) {
++    analyzeErrorHandling(content, filePath, language, propagatedCalls) {
+         const lines = content.split('\n');
+         const locations = [];
+         let errorProneCallCount = 0;
+@@ -128,9 +130,17 @@
+             if (/\.(catch|then)\s*\(/.test(trimmed) || /\bthrow\b/.test(trimmed)) {
+                 continue;
+             }
+-            if (!this.isErrorProneCall(trimmed))
++            const calls = language === 'rust' ? rustCalls(trimmed) : trimmed;
++            if (!this.isErrorProneCall(calls))
+                 continue;
+             errorProneCallCount++;
++            // 仍计入已处理的调用，只从告警候选里移除对应的名称，保留同一行未处理的调用。
++            const propagated = propagatedCalls?.get(i);
++            if (propagated) {
++                const remaining = propagated.reduce((code, [start, end]) => code.slice(0, start) + ' '.repeat(end - start) + code.slice(end), line);
++                if (!this.isErrorProneCall(language === 'rust' ? rustCalls(remaining) : remaining))
++                    continue;
++            }
+             // Inside try-catch: considered handled
+             if (insideTryCatch > 0)
+                 continue;

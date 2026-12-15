@@ -1,8 +1,5 @@
 //! 通过真实桌面助手提交合法重名安装；被挡住的是 Mod 操作，不是游戏本身。
-use super::{
-    deployment::{dx12_deployment, pinned_dx12_fixture},
-    *,
-};
+use super::{deployment::pinned_dx12_fixture, *};
 use std::os::unix::fs::MetadataExt;
 
 const OP: &str = "c07649cc-e29c-40ab-95d9-163b56cc73b2";
@@ -48,7 +45,7 @@ fn migoto_conflicting_body_survives_deploy_check_preview_and_launch() -> TestRes
     fixture_file(&task.join("Body/keep.ini"), PLAYER)?;
     executable(&task.join("Body").join(ENTRY), "#!/bin/sh\nprintf 'ran normally' > ordinary-started\n")?;
     let mut previous = "Body";
-    for (folder, modes) in [("Mods", &["dx11"][..]), ("Mod", &["dx11"]), ("ShaderFixes", &["dx11"]), ("ModDX12", &["dx12", "zzmidx12"])] {
+    for folder in ["mOd", "Mod"] {
         let body = task.join(folder);
         let moved = fs::rename(task.join(previous), &body);
         moved?;
@@ -56,23 +53,15 @@ fn migoto_conflicting_body_survives_deploy_check_preview_and_launch() -> TestRes
         receipt(&task, (folder, "public"), ENTRY)?;
         // 目录身份在重命名前后相同，不能误把已登记本体认成新工作区。
         let identity = body.metadata()?.ino();
-        for &mode in modes {
+        for mode in ["dx11", "dx12", "zzmidx12"] {
             assert_mode_conflict(home, mode)?;
         }
         assert_eq!(body.metadata()?.ino(), identity);
         let retained = fs::read(body.join("keep.ini"))?;
         assert_eq!(retained, PLAYER);
         // 被拒绝的尝试不能遗留私有 Mod 目录或新的部署痕迹。
-        assert!(!task.join(".Mod").try_exists()?);
+        assert!(!task.join("Mod/.config").try_exists()?);
         assert!(!data.join("3DMigoto/41").try_exists()?);
-        if folder == "Mods" {
-            // ProjectBunny 读 ModDX12，不使用旧 Mods，不能因别的模式冲突误挡它。
-            let deploy = dx12_deployment(home, "deploy", ("41", "dx12"))?;
-            assert!(deploy.status.success(), "{}", String::from_utf8_lossy(&deploy.stderr));
-            let removed = dx12_deployment(home, "undeploy", ("41", "dx12"))?;
-            assert!(removed.status.success(), "{}", String::from_utf8_lossy(&removed.stderr));
-            assert!(!task.join("Mod").try_exists()?);
-        }
         previous = folder;
     }
     assert!(!data.join("3DMigoto/dx12/41/dx12").try_exists()?);
@@ -90,7 +79,7 @@ fn migoto_conflicting_body_survives_deploy_check_preview_and_launch() -> TestRes
         assert_eq!(started, b"ran normally");
         eprintln!("已实际运行无 Mod 的本机测试游戏");
     }
-    let retained = fs::read(task.join("ModDX12/keep.ini"))?;
+    let retained = fs::read(task.join("Mod/keep.ini"))?;
     assert_eq!(retained, PLAYER);
     Ok(())
 }

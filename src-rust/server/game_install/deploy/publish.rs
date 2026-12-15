@@ -12,6 +12,7 @@ use crate::server::{
         installer::{self, Observation},
         manifest::Install,
         registry,
+        service::{Publication, prepare_retirement},
         transfer::Stamp,
     },
 };
@@ -31,7 +32,7 @@ pub(crate) fn needs_settlement(error: &io::Error) -> bool {
 }
 
 impl Deployment<'_> {
-    fn settle(&self, j: &Journal) -> io::Result<()> {
+    fn settle(&self, j: &Journal, summary: &Publication) -> io::Result<()> {
         self.attached()?;
         let root = self.final_dir(j)?;
         let (game, prefix) = self.pair(&root, j)?;
@@ -46,18 +47,18 @@ impl Deployment<'_> {
         let integrity = source.as_ref().map(|(file, sha)| (file, *sha));
         let archive = installed_metadata::archive((self.id, self.sha), (&self.task, &root), integrity);
         archive.map_err(|e| io::Error::new(e.kind(), format!("归档已安装校验凭据：{e}")))?;
-        let retirement = super::super::service::prepare_retirement(self.id);
+        let retirement = prepare_retirement(self.id, summary);
         retirement.map_err(|e| io::Error::new(e.kind(), format!("保存已发布任务的回收凭据：{e}")))?;
         // 磁盘收据和父目录都已同步，库层在同一个事务里安装登记及成功历史。
         let body = crate::server::game_install::uninstall::body_id(&root, &game)?;
         registry::complete(
-            self.id,
+            (self.id, &summary.stages),
             self.plan,
             registry::Binding { plan_sha: self.sha, integrity: integrity.map(|(_, sha)| sha), body, entry: &entry },
         )
     }
 
-    pub(crate) fn publish(&self) -> io::Result<()> {
+    pub(in crate::server::game_install) fn publish(&self, summary: &Publication) -> io::Result<()> {
         let j = self.journal()?;
         if self.interactive() || j.step != Step::DirectReady {
             return Err(conflict("候选尚未完成验收"));
@@ -72,7 +73,7 @@ impl Deployment<'_> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => self.replay_rename(&j)?,
             Err(e) => return Err(e),
         }
-        self.settle(&j).map_err(pending)
+        self.settle(&j, summary).map_err(pending)
     }
 
     fn rename_candidate(&self, j: &Journal) -> io::Result<()> {
@@ -116,7 +117,7 @@ impl Deployment<'_> {
         Ok(())
     }
 
-    pub(crate) fn finish_installer(&self, attempt: &str) -> io::Result<()> {
+    pub(in crate::server::game_install) fn finish_installer(&self, attempt: &str, summary: &Publication) -> io::Result<()> {
         let mut j = self.journal()?;
         if !self.interactive() || j.step != Step::InstallerReady {
             return Err(conflict("未确认安装向导"));
@@ -137,6 +138,6 @@ impl Deployment<'_> {
         // 按持有的文件系统同步，不递归跟随这些链接。
         rustix::fs::syncfs(&root)?;
         receipt::install(self, &root, &mut j)?;
-        self.settle(&j).map_err(pending)
+        self.settle(&j, summary).map_err(pending)
     }
 }

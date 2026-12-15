@@ -1,6 +1,7 @@
 //! DX12 发布的是经核对的资源引用；会话仍暂存自己的只读副本。
 
-use super::{Importer, Options, deployment, invalid, ownership, packages};
+use super::{Importer, MigotoMode as Mode, Options, artifacts, deployment, invalid, ownership, packages, sources::overtone};
+use crate::server::migoto::Protocol;
 use crate::server::{
     filesystem::open_existing,
     task_cache::{self, child, local_child},
@@ -14,33 +15,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const ROOT: &str = "dx12";
-const RECEIPT: &str = "deployment.json";
-const NOT_DEPLOYED: &str = "请在 3DMigoto 管理中为当前模式部署资源。";
-
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum Mode {
-    #[default]
-    Dx11,
-    Dx12,
-    Zzmidx12,
-    #[serde(rename = "wwmi-dx12")]
-    WwmiDx12,
-}
-
-impl Mode {
-    pub(super) const DX12: [Self; 3] = [Self::Dx12, Self::Zzmidx12, Self::WwmiDx12];
-
-    pub(super) fn folder(self) -> &'static str {
-        match self {
-            Self::Dx11 => "dx11",
-            Self::Dx12 => "dx12",
-            Self::Zzmidx12 => "zzmidx12",
-            Self::WwmiDx12 => "wwmi-dx12",
-        }
-    }
-}
+const NOT_DEPLOYED: &str = "请在「Mod 功能管理」中为当前模式部署资源。";
 
 // 回执记录选择，不授权路径；加载时用活动登记重新解析已经部署的同一组引用。
 #[derive(Deserialize, Serialize)]
@@ -57,7 +32,8 @@ type Choice<'a> = (&'a Importer, &'a Options);
 type Links = Vec<(&'static str, PathBuf)>;
 
 pub(super) fn root(migoto: Option<&File>) -> io::Result<Option<File>> {
-    migoto.map(|root| deployment::absent(local_child(root, ROOT.as_ref()))).transpose().map(Option::flatten)
+    let mounted = &artifacts::storage()?.mounted;
+    migoto.map(|root| deployment::absent(local_child(root, mounted.as_ref()))).transpose().map(Option::flatten)
 }
 
 pub(super) fn status(root: Option<&File>, task: Option<&str>) -> io::Result<Vec<Mode>> {
@@ -65,7 +41,7 @@ pub(super) fn status(root: Option<&File>, task: Option<&str>) -> io::Result<Vec<
     let (Some(root), Some(task)) = (root, task) else { return Ok(Vec::new()) };
     let Some(parent) = deployment::absent(local_child(root, task.as_ref()))? else { return Ok(Vec::new()) };
     let mut modes = Vec::new();
-    for mode in Mode::DX12 {
+    for mode in Mode::slotted()? {
         let name = mode.folder();
         // 隔离后的重试也能从设置页发起；不需要正式目录仍然在位。
         if deployment::absent(local_child(&parent, name.as_ref()))?.is_some() || ownership::pending(&parent, name)? {
@@ -75,18 +51,30 @@ pub(super) fn status(root: Option<&File>, task: Option<&str>) -> io::Result<Vec<
     Ok(modes)
 }
 
+fn required_pin<T: Serialize>(pin: &Option<T>) -> io::Result<Value> {
+    let value = pin.as_ref().ok_or_else(|| invalid("当前游戏未登记所选 DX12 模式。"))?;
+    Ok(json!(value))
+}
+
 fn backend_pin(importer: &Importer, mode: Mode) -> io::Result<Value> {
-    let missing = || invalid("当前游戏未登记所选 DX12 模式。");
-    if mode == Mode::WwmiDx12 {
-        return importer.wwmi_dx12.as_ref().map(|pin| json!(pin)).ok_or_else(missing);
+    // 协议独立冻结依赖。适配器缺失时不能借普通 DX12 的参数启动。
+    match mode.protocol() {
+        Protocol::Native => {
+            // 旧版手动部署缺少来源标记，提示撤销重部署，不再读取旧目录。
+            let mut pin = required_pin(&importer.overtone)?;
+            pin["package"] = json!(artifacts::native()?);
+            Ok(pin)
+        }
+        Protocol::Addon => required_pin(&importer.wwmi_dx12),
+        Protocol::Proxy => required_pin(&importer.dx12).map(projectbunny_pin),
+        Protocol::Adapter => adapter_pin(importer),
+        Protocol::Importer => Err(invalid("当前游戏未登记所选 DX12 模式。")),
     }
-    let pin = importer.dx12.as_ref().ok_or_else(&missing)?;
-    // ZZMIDX12 必须有明确的适配器声明，不允许借普通 DX12 的参数启动。
-    match mode {
-        Mode::Dx12 => Ok(projectbunny_pin(json!(pin))),
-        Mode::Zzmidx12 if pin.adapter.is_some() => Ok(json!(pin)),
-        _ => Err(missing()),
-    }
+}
+
+fn adapter_pin(importer: &Importer) -> io::Result<Value> {
+    let pin = importer.dx12.as_ref().filter(|pin| pin.adapter.is_some()).ok_or_else(|| invalid("当前游戏未登记所选 DX12 模式。"))?;
+    Ok(json!(pin))
 }
 
 fn projectbunny_pin(mut pin: Value) -> Value {
@@ -110,10 +98,28 @@ fn wwmi_core(data: &Path, (importer, options): Choice<'_>, version: &str) -> io:
 }
 
 fn resources(data: &Path, choice: Choice<'_>, (mode, core_version): (Mode, &str)) -> io::Result<Links> {
-    if mode == Mode::WwmiDx12 {
+    if mode.protocol() == Protocol::Native {
+        return overtone_resources(data, choice.0);
+    }
+    if mode.protocol() == Protocol::Addon {
         return wwmi_resources(data, choice, core_version);
     }
     projectbunny_resources(data, choice, mode)
+}
+
+fn overtone_resources(data: &Path, importer: &Importer) -> io::Result<Links> {
+    let pin = importer.overtone.as_ref().ok_or_else(overtone::unknown)?;
+    let files = packages::pinned_files(data, artifacts::native()?, &pin.version)?;
+    let mut links = vec![("overtoneFiles", files)];
+    if let Some(config) = &pin.compiler {
+        // 首次升级可能连来源目录都没有，明确提示所缺的组件。
+        let root = packages::pinned_files(data, artifacts::compiler()?, &config.version).map_err(|error| match error.kind() {
+            io::ErrorKind::NotFound => invalid("没有下载 Overtone 所需的 DirectX Shader Compiler，请先补齐编译器。"),
+            _ => error,
+        })?;
+        links.push(("overtoneCompiler", root.join(artifacts::compiler_library()?)));
+    }
+    Ok(links)
 }
 
 fn wwmi_resources(data: &Path, choice: Choice<'_>, core_version: &str) -> io::Result<Links> {
@@ -130,12 +136,12 @@ fn wwmi_resources(data: &Path, choice: Choice<'_>, core_version: &str) -> io::Re
 fn projectbunny_resources(data: &Path, (importer, options): Choice<'_>, mode: Mode) -> io::Result<Links> {
     let pin = importer.dx12.as_ref().ok_or_else(|| invalid("当前游戏未登记 ProjectBunny。"))?;
     // 固定发行包一旦登记，就不允许手动路径掩盖其缺失或损坏。
-    let source = match pin.package {
-        Some(id) => packages::pinned_files(data, id, &pin.version)?.join("d3d12.dll"),
-        None => PathBuf::from(options.dx12_library.as_deref().ok_or_else(|| invalid("请先保存 ProjectBunny d3d12.dll 路径。"))?),
+    let source = match pin.package.as_deref() {
+        Some(id) => packages::pinned_files(data, id, &pin.version)?.join(artifacts::proxy_library()?),
+        None => PathBuf::from(options.dx12_library.as_deref().ok_or_else(|| invalid("请先保存已登记的代理库路径。"))?),
     };
     let mut files = vec![("dx12Library", source)];
-    if mode == Mode::Zzmidx12 {
+    if mode.protocol() == Protocol::Adapter {
         // 专用模式的 INI 必须与当前登记的适配器匹配。
         let adapter = pin.adapter.as_ref().ok_or_else(|| invalid("当前游戏未登记 ZZMIDX12。"))?;
         files.push(("adapterIni", adapter.ini(data)?));
@@ -149,21 +155,21 @@ fn link_target(data: &Path, path: &Path) -> PathBuf {
 }
 
 pub(super) fn deploy((data, task): (&Path, &str), choice: Choice<'_>, (mode, core_version): (Mode, &str)) -> io::Result<()> {
+    let layout = artifacts::storage()?;
     let data_root = task_cache::open_business_path(data)?;
     let pin = backend_pin(choice.0, mode)?;
     let files = resources(data, choice, (mode, core_version))?;
     let mut input = json!({"mode": mode, "dataDir": data, "taskId": task, "importer": choice.0.id,
         "options": {"executable": choice.1.executable}});
     // 验收和回执使用同一份模式专用钉选，避免发布与启动解释不同。
-    let backend = if mode == Mode::WwmiDx12 { "wwmiDx12" } else { "dx12" };
-    input[backend] = pin.clone();
+    input[&mode.definition().pin_field] = pin.clone();
     for (field, path) in &files {
         input[*field] = json!(path);
     }
-    // 借现有工作器验收即将发布的正文；不用 Proton，不下载、不启动游戏。
-    crate::server::game_launch::runtime::deploy_migoto(&input)?;
-    let migoto = child(&data_root, "3DMigoto".as_ref())?;
-    let parent = child(&child(&migoto, ROOT.as_ref())?, task.as_ref())?;
+    // 与会话共享同一份只读校验逻辑。成功后才发布引用和清单回执。
+    super::runtime_files::verify(&input)?;
+    let migoto = child(&data_root, layout.root.as_ref())?;
+    let parent = child(&child(&migoto, layout.mounted.as_ref())?, task.as_ref())?;
     // 私有暂存目录只保存链接和选择回执；双重发布不会覆盖已登记的模式。
     ownership::stage(&parent, mode.folder(), |ready| {
         for (field, path) in files {
@@ -171,22 +177,35 @@ pub(super) fn deploy((data, task): (&Path, &str), choice: Choice<'_>, (mode, cor
         }
         let record = Receipt { task: task.into(), mode, importer: choice.0.id.clone(), pin, core_version: core_version.into() };
         // 冻结这次核心来源，启动不改用设置中新选择的缓存版本。
-        task_cache::save(ready, RECEIPT.as_ref(), &record)
+        task_cache::save(ready, layout.deployment_receipt.as_ref(), &record)
     })
 }
 
 pub(crate) fn load((data, task): (&Path, &str), mode: Mode, choice: Choice<'_>) -> io::Result<Map<String, Value>> {
-    let directory = deployed_directory(data, (task, mode))?;
-    let record = task_cache::load::<Receipt>(&directory, RECEIPT.as_ref())?.ok_or_else(|| invalid(NOT_DEPLOYED))?;
-    record.verify((task, mode), choice.0)?;
+    let (directory, record) = registered((data, task), mode, choice.0)?;
     verified_links(&directory, data, resources(data, choice, (mode, &record.core_version))?)
+}
+
+// 展示只对比登记和回执，依赖正文及链接是否就绪仍由预检核对。
+pub(super) fn stale((data, task): (&Path, Option<&str>), importer: &Importer, modes: &[Mode]) -> Vec<Mode> {
+    let Some(task) = task else { return Vec::new() };
+    modes.iter().copied().filter(|mode| registered((data, task), *mode, importer).is_err()).collect()
+}
+
+fn registered((data, task): (&Path, &str), mode: Mode, importer: &Importer) -> io::Result<(File, Receipt)> {
+    let directory = deployed_directory(data, (task, mode))?;
+    let name = &artifacts::storage()?.deployment_receipt;
+    let record = task_cache::load::<Receipt>(&directory, name.as_ref())?.ok_or_else(|| invalid(NOT_DEPLOYED))?;
+    record.verify((task, mode), importer)?;
+    Ok((directory, record))
 }
 
 fn deployed_directory(data: &Path, (task, mode): (&str, Mode)) -> io::Result<File> {
     // 逐层固定，任务目录与模式目录都不能由符号链接重定向。
+    let layout = artifacts::storage()?;
     let directory = open_existing(data)
-        .and_then(|root| local_child(&root, "3DMigoto".as_ref()))
-        .and_then(|root| local_child(&root, ROOT.as_ref()))
+        .and_then(|root| local_child(&root, layout.root.as_ref()))
+        .and_then(|root| local_child(&root, layout.mounted.as_ref()))
         .and_then(|root| local_child(&root, task.as_ref()))
         .and_then(|parent| local_child(&parent, mode.folder().as_ref()));
     deployment::absent(directory)?.ok_or_else(|| invalid(NOT_DEPLOYED))
@@ -219,10 +238,12 @@ fn verified_links(directory: &File, data: &Path, links: Links) -> io::Result<Map
 }
 
 pub(super) fn undeploy(data: &Path, task: &str, mode: Mode) -> io::Result<()> {
+    // 布局本身损坏时保留具体诊断，不能伪装成旧部署缺乏归属证据。
+    artifacts::storage()?;
     let data = task_cache::open_business_path(data)?;
     // 撤销不加载回执或检查下载缓存，归属由私有槽内的证明确定。
     let task_parent = || -> io::Result<Option<File>> {
-        let migoto = deployment::absent(local_child(&data, "3DMigoto".as_ref()))?;
+        let migoto = deployment::local_root(&data)?;
         let Some(root) = root(migoto.as_ref())? else { return Ok(None) };
         deployment::absent(local_child(&root, task.as_ref()))
     };

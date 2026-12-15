@@ -53,9 +53,9 @@ fn downloading_fixture(host: &mut Store, kind: Kind, release: &str) -> io::Resul
 
 store_test!(settles_pending_tasks_from_the_previous_version, {
     let (mut host, _session) = protected_store()?;
-    let previous = host.enqueue(Kind::Dxvk, "dxvk.ready")?;
+    let previous = host.enqueue(Kind::resolve("dxvk").expect("测试组件声明"), "dxvk.ready")?;
     host.fail(previous, "下载中断")?;
-    let child = host.enqueue(Kind::Dxvk, "dxvk.ready")?;
+    let child = host.enqueue(Kind::resolve("dxvk").expect("测试组件声明"), "dxvk.ready")?;
     let (_, directory) = task_cache::open_task(&host.root, child)?;
     let name = "job.json".as_ref();
     // 写出旧版已经接单的日志，普通新任务没有关联字段。
@@ -79,11 +79,32 @@ store_test!(settles_pending_tasks_from_the_previous_version, {
     Ok(())
 });
 
+store_test!(component_samples_still_update_the_current_sqlite_stage, {
+    use crate::server::task_progress::{self, Frame};
+    let (mut host, _session) = protected_store()?;
+    let id = downloading_fixture(&mut host, Kind::resolve("proton").expect("测试组件声明"), "proton.progress")?;
+    let reader = Store::for_user()?;
+    // 共享采样入口仍在原阶段内更新，另一个连接可以即时读回；游戏文件不能取代组件采样。
+    for received in [3, 7] {
+        host.sample(id, Frame { phase: "downloading", received: Some(received), total: Some(9), ..Frame::default() }, true)?;
+        let stages = task_progress::history(&reader.db, id)?;
+        assert_eq!(stages.iter().filter(|s| s.phase == "downloading").count(), 1);
+        assert_eq!(stages.last().unwrap().received, Some(received as i64));
+    }
+    host.phase(id, "cancelled")?;
+    // 迟到的样本仍不能覆盖已提交的组件回执。
+    host.sample(id, Frame { phase: "downloading", received: Some(9), ..Frame::default() }, true)?;
+    let stages = task_progress::history(&reader.db, id)?;
+    let last = stages.last().unwrap();
+    assert_eq!((last.phase.as_str(), last.received), ("cancelled", Some(7)));
+    Ok(())
+});
+
 store_test!(component_cache_signal_follows_committed_terminal_history, {
     let (signals, _host) = test_settlement_lease()?;
     let signal = signals.join("proton");
     let (mut host, _session) = protected_store()?;
-    let id = host.enqueue(Kind::Dxvk, "dxvk.settlement")?;
+    let id = host.enqueue(Kind::resolve("dxvk").expect("测试组件声明"), "dxvk.settlement")?;
     host.phase(id, "downloading")?;
     host.pause_network(id, METADATA_TIMEOUT.into())?;
     assert!(!signal.exists());
@@ -100,13 +121,13 @@ store_test!(component_cache_signal_follows_committed_terminal_history, {
 
 store_test!(offline_metadata_remains_active_but_unclaimed_after_restart, {
     let (mut host, _session) = protected_store()?;
-    let id = downloading_fixture(&mut host, Kind::Dxvk, "dxvk.1.2")?;
+    let id = downloading_fixture(&mut host, Kind::resolve("dxvk").expect("测试组件声明"), "dxvk.1.2")?;
     // 尚未冻结链接，故没有可依赖的原生子任务；暂停意图必须在业务账本内自足。
     host.pause_network(id, METADATA_TIMEOUT.into())?;
     drop(host);
     let mut restored = Store::for_user()?;
-    let next = restored.enqueue(Kind::Dxvk, "dxvk.2.3")?;
-    assert_eq!(restored.next(Kind::Dxvk)?.unwrap().id, next);
+    let next = restored.enqueue(Kind::resolve("dxvk").expect("测试组件声明"), "dxvk.2.3")?;
+    assert_eq!(restored.next(Kind::resolve("dxvk").expect("测试组件声明"))?.unwrap().id, next);
     assert!(restored.history_page(None)?.0.is_empty());
     let paused = restored.public(id)?;
     assert_eq!(paused.phase, "paused");
@@ -114,13 +135,13 @@ store_test!(offline_metadata_remains_active_but_unclaimed_after_restart, {
     // 显式继续重新使用原编号并清除诊断，不会认领另一项或留下假的历史失败。
     restored.phase(id, "queued")?;
     assert!(restored.public(id)?.error.is_none());
-    assert_eq!(restored.next(Kind::Dxvk)?.unwrap().id, id);
+    assert_eq!(restored.next(Kind::resolve("dxvk").expect("测试组件声明"))?.unwrap().id, id);
     Ok(())
 });
 
 store_test!(stale_metadata_fault_cannot_replace_a_control_intent, {
     let (mut host, _session) = protected_store()?;
-    let id = downloading_fixture(&mut host, Kind::Dxvk, "dxvk.1.2")?;
+    let id = downloading_fixture(&mut host, Kind::resolve("dxvk").expect("测试组件声明"), "dxvk.1.2")?;
     host.phase(id, "pausing")?;
     assert!(host.pause_network(id, METADATA_TIMEOUT.into()).is_err());
     host.phase(id, "paused")?;
@@ -133,7 +154,7 @@ store_test!(stale_metadata_fault_cannot_replace_a_control_intent, {
 
 store_test!(terminal_intent_survives_a_failed_history_commit, {
     let (mut host, _session) = protected_store()?;
-    let id = downloading_fixture(&mut host, Kind::Proton, "proton.failure")?;
+    let id = downloading_fixture(&mut host, Kind::resolve("proton").expect("测试组件声明"), "proton.failure")?;
     let dir = task_cache::task_dir(&host.root, id)?;
     let personal = dir.join("personal");
     let write = fs::write(&personal, b"not owned");
@@ -149,7 +170,7 @@ store_test!(terminal_intent_survives_a_failed_history_commit, {
     let mut recovered = Store::for_user()?;
     recovered.connection()?.execute_batch("DROP TRIGGER reject_history").map_err(io::Error::other)?;
     // 不显式结算，领单过程应自行重放日志，而不是把失败任务派给 worker。
-    assert!(recovered.next(Kind::Proton)?.is_none());
+    assert!(recovered.next(Kind::resolve("proton").expect("测试组件声明"))?.is_none());
     assert!(recovered.active_page(None)?.is_empty());
     let (history, _) = recovered.history_page(None)?;
     assert_eq!(history.len(), 1);
@@ -164,7 +185,7 @@ store_test!(terminal_intent_survives_a_failed_history_commit, {
     restore.map_err(|e| io::Error::new(e.kind(), format!("还原未解绑的日志：{e}")))?;
     drop(recovered);
     let mut replay = Store::for_user()?;
-    assert!(replay.next(Kind::Proton)?.is_none());
+    assert!(replay.next(Kind::resolve("proton").expect("测试组件声明"))?.is_none());
     let (visible, revision) = replay.history_page(None)?;
     assert!(visible.is_empty());
     assert_eq!(revision, 1);
@@ -175,15 +196,15 @@ store_test!(terminal_intent_survives_a_failed_history_commit, {
 
 store_test!(clearing_task_cache_does_not_reuse_terminal_ids, {
     let (mut host, _session) = protected_store()?;
-    let first = host.enqueue(Kind::Dxvk, "dxvk.ready")?;
-    assert_eq!(host.enqueue(Kind::Dxvk, "dxvk.ready")?, first);
+    let first = host.enqueue(Kind::resolve("dxvk").expect("测试组件声明"), "dxvk.ready")?;
+    assert_eq!(host.enqueue(Kind::resolve("dxvk").expect("测试组件声明"), "dxvk.ready")?, first);
     host.phase(first, "cancelled")?;
     host.clear_history()?;
     // 连分配器高水位一并丢失，此时防止编号重用只能依靠业务库记录。
     fs::remove_dir_all(&host.root)?;
     drop(host);
     let mut host = Store::for_user()?;
-    let next = host.enqueue(Kind::Dxvk, "dxvk.ready")?;
+    let next = host.enqueue(Kind::resolve("dxvk").expect("测试组件声明"), "dxvk.ready")?;
     assert!(next > first);
     assert_eq!(host.public(first)?.phase, "cancelled");
     assert_eq!(host.active_page(None)?.first().map(|j| j.job_id), Some(next));
@@ -223,9 +244,9 @@ store_test!(history_interleaves_games_and_components_with_one_numeric_cursor, {
 store_test!(settlement_order_not_job_id_controls_visibility, {
     let (mut host, _session) = protected_store()?;
     // 两个类别的任务先后分配；旧编号保持暂停，让新编号先失去执行资格。
-    let late = host.enqueue(Kind::Proton, "proton.late")?;
+    let late = host.enqueue(Kind::resolve("proton").expect("测试组件声明"), "proton.late")?;
     host.phase(late, "paused")?;
-    let early = host.enqueue(Kind::Dxvk, "dxvk.early")?;
+    let early = host.enqueue(Kind::resolve("dxvk").expect("测试组件声明"), "dxvk.early")?;
     host.fail(early, "传输终止")?;
     assert!(late < early);
     host.clear_history()?;
@@ -251,7 +272,7 @@ store_test!(settlement_order_not_job_id_controls_visibility, {
 
 store_test!(failed_revision_update_rolls_back_removed_rows, {
     let (mut host, _session) = protected_store()?;
-    let id = host.enqueue(Kind::Dxvk, "dxvk.rollback")?;
+    let id = host.enqueue(Kind::resolve("dxvk").expect("测试组件声明"), "dxvk.rollback")?;
     host.phase(id, "cancelled")?;
     // 在可见索引已删除、但事务还未提交的时刻制造第二步故障。
     host.connection()?
@@ -275,7 +296,7 @@ store_test!(failed_revision_update_rolls_back_removed_rows, {
 
 store_test!(clear_history_rejects_untrusted_revision, {
     let (mut host, _session) = protected_store()?;
-    let id = host.enqueue(Kind::Dxvk, "dxvk.untrusted")?;
+    let id = host.enqueue(Kind::resolve("dxvk").expect("测试组件声明"), "dxvk.untrusted")?;
     host.phase(id, "cancelled")?;
     // 另一连接不是正式清空写者，不能让活动宿主认可其直接修改的世代。
     let mut outside = Store::for_user()?;
@@ -294,7 +315,7 @@ store_test!(history_page_keeps_one_snapshot_during_concurrent_clear, {
     let (mut reader, _session) = protected_store()?;
     // WAL 允许读快照存活时另一连接完成提交；默认回滚日志下写者会等待读者。
     reader.connection()?.execute_batch("PRAGMA journal_mode=WAL").map_err(io::Error::other)?;
-    let id = reader.enqueue(Kind::Vkd3d, "vkd3d.snapshot")?;
+    let id = reader.enqueue(Kind::resolve("vkd3d").expect("测试组件声明"), "vkd3d.snapshot")?;
     reader.phase(id, "cancelled")?;
     let mut writer = Some(Store::for_user()?);
     let (report, completed) = std::sync::mpsc::channel();

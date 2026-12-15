@@ -1,17 +1,41 @@
+import { parse } from 'smol-toml'
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import type { Server } from 'node:net'
 import { addTemplate, createResolver, resolveFiles } from 'nuxt/kit'
 import type { Nuxt } from 'nuxt/schema'
-import { translate } from './locales/translate.mjs'
+import ts from 'typescript'
+import { runtimeBuildData } from './src/shared/toml.ts'
+import { translate } from './src/shared/translate.ts'
+import { windowScripts } from './scripts/build/windowScripts.ts'
 import { validateRoutes } from './src/router/validate.ts'
 
 const { resolve } = createResolver(import.meta.url)
 const viewsDir = resolve('./src/views')
-const routeTablePath = resolve('./src/assets/router/router.json')
+const routeTablePath = resolve('./src/assets/router/router.toml')
+
+// 独立窗口没有模块加载器。保留经典脚本的作用域和加载顺序，产物只写入构建目录。
+async function windowScript(source: string) {
+  const fileName = resolve('src', source)
+  const code = await readFile(fileName, 'utf8')
+  // Preserve 会擦除类型导入，避免引入 CommonJS 包装或空的 export 语句。
+  return ts.transpileModule(code, {
+    fileName, compilerOptions: { module: ts.ModuleKind.Preserve, target: ts.ScriptTarget.ESNext },
+  }).outputText
+}
+
+function prepareWindows(nuxt: Nuxt) {
+  for (const [name, source] of Object.entries(windowScripts)) {
+    nuxt.runWithContext(() => addTemplate({
+      filename: `windows/${name}`, write: true,
+      getContents: () => windowScript(source),
+    }))
+  }
+  return setStartupMark(nuxt)
+}
 
 async function setStartupMark(nuxt: Nuxt) {
   // 编译页和 SPA 加载层使用同一份动画；此时不能依赖客户端样式或资源请求。
-  const orbit = (await readFile(resolve('./src/assets/startup-orbit.svg'), 'utf8')).trim()
+  const orbit = (await readFile(resolve('./src/assets/startupOrbit.svg'), 'utf8')).trim()
   const render = nuxt.options.devServer.loadingTemplate
   const renderStartup = (status: Parameters<typeof render>[0]) => render(status)
     // 着色器按插槽定位，外层按钮触发波纹；只替换插槽里的 SVG 和按钮的无障碍名称。
@@ -44,7 +68,7 @@ async function readRouteTable(): Promise<unknown> {
   try {
     // 开发时重载配置需要读到刚保存的路由表。
     const source = await readFile(routeTablePath, 'utf8')
-    return JSON.parse(source)
+    return parse(source).routes
   } catch (cause) {
     throw new Error(`加载路由表失败（${routeTablePath}）`, { cause })
   }
@@ -95,6 +119,8 @@ const config = defineNuxtConfig({
   },
   experimental: { spaLoadingTemplateLocation: 'body' },
   vite: {
+    // 构建和开发预览使用同一组按索引校验的运行声明，表单不能读到未登记的本地文件。
+    define: { __SSMT4_RUNTIME__: runtimeBuildData() },
     // 编译开发服务器时预热实际首屏；向导仍按需加载，但预先发现其依赖，避免二次打包。
     server: { warmup: { clientFiles: ['src/main.ts', 'src/App.vue', 'src/views/HomeView.vue'].map(file => resolve(file)) } },
     optimizeDeps: { entries: [resolve('./src/components/onboarding/OnboardingWizard.vue')] },
@@ -102,13 +128,17 @@ const config = defineNuxtConfig({
   srcDir: 'src/',
   imports: { dirs: ['composables/**'] },
   pinia: { storesDirs: ['stores/**'] },
-  typescript: { nodeTsConfig: { compilerOptions: { types: ['node'] } } },
+  typescript: {
+    // Electron 作为间接依赖只提供官方类型，避免 pnpm 将下载器放在系统命令之前。
+    tsConfig: { compilerOptions: { types: ['@ssmt4/electron-types'] } },
+    nodeTsConfig: { compilerOptions: { types: ['node'] } },
+  },
   modules: ['@pinia/nuxt'],
   plugins: ['~/main'],
   pages: true,
   router: { options: { hashMode: true } },
-  watch: ['router/index.ts', 'router/validate.ts', 'assets/router/router.json'],
-  hooks: { 'modules:done': validateConfiguredRoutes, ready: setStartupMark, listen: reportDesktopPort },
+  watch: ['../resource/Runtime/**/*.toml', 'router/index.ts', 'router/validate.ts', 'assets/router/router.toml', ...Object.values(windowScripts)],
+  hooks: { 'modules:done': validateConfiguredRoutes, ready: prepareWindows, listen: reportDesktopPort },
 })
 
 // Nuxt CLI 从本文件的默认导出读取构建配置。

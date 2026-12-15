@@ -1,9 +1,9 @@
 //! 版本发布是同一目录中的无覆盖改名；暂存过程和部署都不会修改已发布版本。
 //! 离线只复用本盘收据，不缓存远端列表，也不代替部署时的签名校验。
 
-use super::super::sources::{RESHADE_ADDON, WWMI_DX12, pinned_package, reshade_origin, reshade_runtime, valid_pinned_release};
+use super::super::sources::{Archive, compiler, overtone, pinned_package, reshade_origin, reshade_runtime, valid_pinned_release};
 use super::{
-    LIBRARY, MANIFEST, MANIFEST_LIMIT, PackagePlan, PackageRow, REQUEST_LIMIT, RESHADE_LIBRARY, Version, archive, invalid, valid_tag,
+    MANIFEST, MANIFEST_LIMIT, PackagePlan, PackageRow, REQUEST_LIMIT, Version, archive, artifacts, direct_library, invalid, valid_tag,
 };
 use crate::server::{
     filesystem::{descriptor, open_existing},
@@ -22,10 +22,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const LOCATION: [&str; 2] = ["3DMigoto", "packages"];
-const FILES: &str = "files";
-const RECEIPT: &str = "receipt.json";
-
 // 收据在正文目录外，归档不能自行写入已完成标记。
 // 不把运行时摘要写回收据，让旧收据和新收据沿用同一独立来源。
 #[derive(Deserialize, Serialize)]
@@ -39,8 +35,8 @@ struct Receipt<S> {
 impl<S: AsRef<str>> Receipt<S> {
     fn check_zip(&self, expected: Option<(u64, &[u8; 32])>) -> io::Result<()> {
         if expected.is_some_and(|(size, digest)| self.version.size != size || self.sha256.as_ref() != Some(digest)) {
-            if self.source.as_ref() == RESHADE_ADDON {
-                return Err(invalid("ReShade 缓存收据与所请求的官方安装器不符。"));
+            if self.source.as_ref() == artifacts::installer()? {
+                return Err(invalid("缓存收据与所请求的官方安装器不符。"));
             }
             return Err(invalid("3DMigoto 缓存收据与所请求的 ZIP 不符。"));
         }
@@ -53,9 +49,38 @@ impl Receipt<String> {
         self.sha256.is_some() && valid_pinned_release(&self.source, (&self.version.version, self.version.size, &self.version.published_at))
     }
 
-    fn runtime(&self) -> io::Result<&'static [u8; 32]> {
-        let digest = self.sha256.as_ref().ok_or_else(reshade_origin)?;
-        reshade_runtime((&self.version.version, self.version.size, digest))
+    fn check_pin(&self) -> io::Result<()> {
+        if artifacts::is_native(&self.source) || artifacts::is_compiler(&self.source) {
+            // 两个独立收据都必须与签名清单中的历史记录完整匹配。
+            let pin = if artifacts::is_compiler(&self.source) {
+                compiler::release(&self.version.version)?
+            } else {
+                overtone::release(&self.version.version)?.pin()?
+            };
+            let identity = (self.version.published_at.as_str(), self.version.size, self.sha256);
+            return (identity == (pin.published_at.as_str(), pin.size, Some(pin.sha256))).then_some(()).ok_or_else(overtone::unknown);
+        }
+        if !pinned_package(&self.source) || self.has_pin() {
+            return Ok(());
+        }
+        if self.source == artifacts::installer()? {
+            return Err(invalid("缓存收据不符合固定的官方安装器。"));
+        }
+        Err(invalid(format!("{} 缓存收据不符合固定的官方 ZIP。", self.source)))
+    }
+
+    // 直接附件离线复核时读取固定名称，不跟随缓存内的链接或从收据取文件名。
+    fn runtime(&self, payload: &File) -> io::Result<(File, &'static str, [u8; 32])> {
+        let name = direct_library(&self.source)?.ok_or_else(|| invalid("该来源未声明直接附件。"))?;
+        let hash = if artifacts::is_compiler(&self.source) {
+            let pin = compiler::release(&self.version.version)?;
+            pin.direct.as_ref().ok_or_else(compiler::unknown)?.runtime_sha256
+        } else {
+            let digest = self.sha256.as_ref().ok_or_else(reshade_origin)?;
+            reshade_runtime((&self.version.version, self.version.size, digest))?
+        };
+        let file = open_record(payload, name.as_ref())?.ok_or_else(|| payload_error(&self.source, io::ErrorKind::NotFound.into()))?;
+        Ok((file, name, hash))
     }
 
     fn into_row(self) -> PackageRow {
@@ -65,9 +90,13 @@ impl Receipt<String> {
 }
 
 fn source_dir(data: &File, source: &str, descend: fn(&File, &OsStr) -> io::Result<File>) -> io::Result<File> {
+    // 未加载受保护来源时，不能将其缓存误当普通归档。
+    artifacts::validate()?;
+    super::super::registry::validate()?;
     // 与任务树使用同一描述符约束，不经符号链接/挂载别名定位缓存。
-    let root = descend(data, LOCATION[0].as_ref())?;
-    let packages = descend(&root, LOCATION[1].as_ref())?;
+    let layout = artifacts::storage()?;
+    let root = descend(data, layout.root.as_ref())?;
+    let packages = descend(&root, layout.packages.as_ref())?;
     // 每个来源独占一层，同名发行标签不能跨来源复用。
     descend(&packages, source.as_ref())
 }
@@ -92,7 +121,7 @@ fn absent_as_none<T>(result: io::Result<T>) -> io::Result<Option<T>> {
 
 fn read_cache(parent: &File, (source, version): (&str, &str), expected: Option<(u64, &[u8; 32])>) -> io::Result<(Receipt<String>, File)> {
     let directory = local_child(parent, version.as_ref())?;
-    let file = open_record(&directory, RECEIPT.as_ref())?.ok_or_else(missing)?;
+    let file = open_record(&directory, artifacts::storage()?.package_receipt.as_ref())?.ok_or_else(missing)?;
     // 收据不是上游正文；不解析体积不受控的本地条目。
     if file.metadata()?.len() > REQUEST_LIMIT {
         return Err(invalid("3DMigoto 下载收据超过 4 KiB。"));
@@ -102,71 +131,66 @@ fn read_cache(parent: &File, (source, version): (&str, &str), expected: Option<(
     if receipt.source != source || receipt.version.version != version {
         return Err(invalid("3DMigoto 缓存收据与发行版本不符。"));
     }
-    if pinned_package(source) && !receipt.has_pin() {
-        if source == RESHADE_ADDON {
-            return Err(invalid("ReShade 缓存收据不符合固定的官方安装器。"));
-        }
-        return Err(invalid(format!("{source} 缓存收据不符合固定的官方 ZIP。")));
-    }
-    // 在读取 DLL 之前拒绝同标签、不同安装器的请求。
+    // 在读取 DLL 之前核对请求身份，账本锁内不读取大文件正文。
+    receipt.check_pin()?;
     receipt.check_zip(expected)?;
     Ok((receipt, payload_dir(&directory, source)?))
 }
 
 fn payload_dir(directory: &File, source: &str) -> io::Result<File> {
-    // 已有收据的 ReShade 缺件是损坏，不是可重新入队的未安装版本。
-    let payload = local_child(directory, FILES.as_ref())
-        .map_err(|error| if source == RESHADE_ADDON && error.kind() == io::ErrorKind::NotFound { missing_reshade() } else { error })?;
-    match source {
-        WWMI_DX12 => check_wwmi_dx12_payload(&payload)?,
-        LIBRARY => check_manifest(&payload)?,
-        _ => (),
+    // 已有发布收据的固定运行库缺件属于损坏，不应再次排队覆盖原目录。
+    let name = &artifacts::storage()?.payload;
+    let payload = local_child(directory, name.as_ref()).map_err(|error| payload_error(source, error))?;
+    if Archive::for_id(source) == Archive::Library {
+        check_manifest(&payload)?;
+    } else if Archive::for_id(source) == Archive::Addon {
+        super::runtime::check_addon_payload(&payload)?;
     }
     Ok(payload)
 }
 
-fn missing_reshade() -> io::Error {
-    invalid("已下载的 ReShade 缺少 ReShade64.dll。")
-}
-
-fn reshade_file(payload: &File) -> io::Result<File> {
-    open_record(payload, RESHADE_LIBRARY.as_ref())?.ok_or_else(missing_reshade)
+fn payload_error(source: &str, error: io::Error) -> io::Error {
+    if error.kind() != io::ErrorKind::NotFound {
+        return error;
+    }
+    match direct_library(source) {
+        Ok(Some(name)) => invalid(format!("已下载的 {source} 缺少 {name}。")),
+        Ok(None) if artifacts::is_native(source) => invalid(format!("已下载的 {source} 缺少运行库目录。")),
+        Ok(None) => error,
+        Err(reason) => reason,
+    }
 }
 
 fn check_manifest(payload: &File) -> io::Result<()> {
     // 缓存只核对清单的存在和大小；部署会验证具体 DLL。
-    let manifest = open_record(payload, MANIFEST.as_ref())?.ok_or_else(|| invalid("已下载的 XXMI 库缺少 Manifest.json。"))?;
+    let manifest = open_record(payload, MANIFEST.as_ref())?.ok_or_else(|| invalid("已下载的公共库缺少 Manifest.json。"))?;
     if !(1..=MANIFEST_LIMIT).contains(&manifest.metadata()?.len()) {
-        return Err(invalid("已下载的 XXMI 库签名清单大小无效。"));
+        return Err(invalid("已下载的公共库签名清单大小无效。"));
     }
     Ok(())
-}
-
-fn check_wwmi_dx12_payload(payload: &File) -> io::Result<()> {
-    // 这里只检查关键路径的归属；会话在复制真正要交付的文件时核对运行时摘要。
-    for name in ["wwmi_dx12.addon64", "wwmi_dx12.ini.seed"] {
-        open_record(payload, name.as_ref())?.ok_or_else(|| invalid(format!("已下载的 WWMI-DX12 缺少 {name}。")))?;
-    }
-    local_child(payload, "wwmi_dx12".as_ref()).map(drop)
 }
 
 fn verified(parent: &File, key: (&str, &str), expected: Option<(u64, &[u8; 32])>) -> io::Result<Option<Receipt<String>>> {
     // 旧包的正文边界仍按原规则处理；信任表读取错误不能当作缓存未命中。
     let Some((receipt, payload)) = absent_as_none(read_cache(parent, key, expected))? else { return Ok(None) };
-    if key.0 == RESHADE_ADDON {
-        archive::verify_reshade(&reshade_file(&payload)?, receipt.runtime()?)?;
+    if direct_library(key.0)?.is_some() {
+        let (file, name, hash) = receipt.runtime(&payload)?;
+        archive::verify_library(&file, name, &hash)?;
+    }
+    if artifacts::is_native(key.0) {
+        super::runtime::verify(&payload, key.1)?;
     }
     Ok(Some(receipt))
 }
 
 pub(super) fn downloaded(data: &Path, (source, version): (&str, &str), expected: Option<(u64, &[u8; 32])>) -> io::Result<PathBuf> {
     let (receipt, payload) = read_cache(&existing(data, source)?, (source, version), expected)?;
-    if source == RESHADE_ADDON {
+    if direct_library(source)?.is_some() {
         // 启动端在将 DLL 复制到私有会话时校验摘要，此处只核对路径和官方身份。
-        receipt.runtime()?;
-        reshade_file(&payload)?;
+        receipt.runtime(&payload)?;
     }
-    Ok(data.join(LOCATION[0]).join(LOCATION[1]).join(source).join(version).join(FILES))
+    let layout = artifacts::storage()?;
+    Ok(data.join(&layout.root).join(&layout.packages).join(source).join(version).join(&layout.payload))
 }
 
 pub(super) fn present(data: &Path, key: (&str, &str)) -> io::Result<bool> {
@@ -205,44 +229,48 @@ pub(super) fn list(data: &Path, source: &str) -> io::Result<Vec<PackageRow>> {
 }
 
 /// 附件沿用传输证明；固定发行包的发布入口也校验完整附件摘要。
-pub(crate) fn publish(data: &File, plan: &PackagePlan, (mut zip, manifest): (File, Option<File>)) -> io::Result<()> {
+pub(crate) fn publish(data: &File, plan: &PackagePlan, mut members: Vec<File>) -> io::Result<()> {
     plan.validate(&plan.source, &plan.version)?;
-    // 固定附件的凭据来自发布计划，不能仅信任调用方传入的文件长度。
-    let pinned = pinned_package(&plan.source);
-    if pinned {
-        plan.verify(0, &mut zip)?;
-    } else {
-        plan.zip.check_length(&zip)?;
+    if members.len() != plan.members() {
+        return Err(invalid("3DMigoto 发行附件与计划不符。"));
     }
-    let manifest = match (&plan.manifest, manifest) {
-        (Some(member), Some(file)) => {
-            member.check_length(&file)?;
-            Some((file, member.size))
-        }
-        (None, None) => None,
-        _ => return Err(invalid("3DMigoto 发行附件与独立签名清单不符。")),
-    };
+    // 在创建来源目录之前验证所有传入句柄，损坏的下载不留下目录或收据。
+    for (index, file) in members.iter_mut().enumerate() {
+        plan.verify(index, file)?;
+    }
     let parent = source_dir(data, &plan.source, child)?;
     // 暂存目录与发布目标在同一文件系统，错误退出时由 TempDir 清理。
     let temp =
         tempfile::Builder::new().prefix(".download-").permissions(fs::Permissions::from_mode(0o700)).tempdir_in(descriptor(&parent))?;
     let staging = File::open(temp.path())?;
     let ready = child(&staging, "ready".as_ref())?;
-    let files = temp.path().join("ready").join(FILES);
-    stage_payload(&files, (zip, manifest), plan.runtime_sha256.as_ref())?;
+    let files = temp.path().join("ready").join(&artifacts::storage()?.payload);
+    if artifacts::is_native(&plan.source) {
+        super::runtime::stage(&files, plan, members)?;
+    } else {
+        stage_archive(&files, plan, members)?;
+    }
     // 原版需要附加组件和配置模板同时齐全，不能先发布部分正文。
-    if plan.source == WWMI_DX12 {
+    if Archive::for_id(&plan.source) == Archive::Addon {
         payload_dir(&ready, &plan.source)?;
     }
     let receipt = Receipt {
         source: plan.source.as_str(),
         version: Version { version: plan.version.as_str(), size: plan.zip.size, published_at: plan.published_at.as_str() },
-        sha256: if pinned { plan.zip.sha256 } else { None },
+        sha256: if pinned_package(&plan.source) { plan.zip.sha256 } else { None },
     };
     publish_ready(&parent, (&staging, &ready), receipt)
 }
 
-fn stage_payload(files: &Path, (zip, manifest): (File, Option<(File, u64)>), reshade_runtime: Option<&[u8; 32]>) -> io::Result<()> {
+fn stage_archive(files: &Path, plan: &PackagePlan, members: Vec<File>) -> io::Result<()> {
+    let mut members = members.into_iter();
+    let zip = members.next().ok_or_else(|| invalid("3DMigoto 发行附件缺失。"))?;
+    // 文件数和长度已经逐个复核，只有带独立清单的计划会传入第二个文件。
+    let manifest = members.next().zip(plan.manifest.as_ref()).map(|(file, member)| (file, member.size));
+    stage_payload(files, (zip, manifest), plan.runtime_library()?)
+}
+
+fn stage_payload(files: &Path, (zip, manifest): (File, Option<(File, u64)>), runtime: Option<(&str, &[u8; 32])>) -> io::Result<()> {
     fs::create_dir(files)?;
     // 伴随清单先落盘；解包不会让同名 ZIP 条目覆盖它。
     if let Some((file, size)) = manifest {
@@ -253,8 +281,8 @@ fn stage_payload(files: &Path, (zip, manifest): (File, Option<(File, u64)>), res
         out.sync_all()?;
     }
     // 直接安装器只走数据提取，不执行其中的 PE 程序。
-    if let Some(expected) = reshade_runtime {
-        archive::extract_reshade(zip, files, expected)?;
+    if let Some(expected) = runtime {
+        archive::extract_library(zip, files, expected)?;
     } else {
         archive::extract(zip, files)?;
     }
@@ -263,7 +291,7 @@ fn stage_payload(files: &Path, (zip, manifest): (File, Option<(File, u64)>), res
 
 fn publish_ready(parent: &File, (staging, ready): (&File, &File), receipt: Receipt<&str>) -> io::Result<()> {
     // 正文文件和目录同步后才写收据，半成品不能成为已发布版本。
-    save(ready, RECEIPT.as_ref(), &receipt)?;
+    save(ready, artifacts::storage()?.package_receipt.as_ref(), &receipt)?;
     let tag = receipt.version.version;
     // 并行下载同一个版本时保留首个已提交结果，不覆盖既有目录。
     match renameat_with(staging, "ready", parent, tag, RenameFlags::NOREPLACE) {
@@ -279,6 +307,9 @@ fn publish_ready(parent: &File, (staging, ready): (&File, &File), receipt: Recei
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server::migoto::sources::RESHADE_ADDON;
+    // 历史安装器夹具必须保留原来的正文名称。
+    const RESHADE_LIBRARY: &str = "ReShade64.dll";
     use sha2::{Digest, Sha256};
     use std::io::Write;
     use zip::{ZipWriter, write::SimpleFileOptions};
@@ -311,15 +342,15 @@ mod tests {
         let stage = child(&parent, ".download-test".as_ref())?;
         let ready = child(&stage, "ready".as_ref())?;
         let path = descriptor(&ready);
-        let error = stage_payload(&path.join("rejected"), (body()?, None), Some(&[0; 32])).unwrap_err();
+        let error = stage_payload(&path.join("rejected"), (body()?, None), Some((RESHADE_LIBRARY, &[0; 32]))).unwrap_err();
         assert!(error.to_string().contains("ReShade64.dll SHA-256 不匹配"));
         assert!(list(data.path(), RESHADE_ADDON)?.is_empty());
         fs::remove_dir_all(path.join("rejected"))?;
 
-        stage_payload(&path.join(FILES), (body()?, None), Some(&runtime_digest))?;
+        stage_payload(&path.join("files"), (body()?, None), Some((RESHADE_LIBRARY, &runtime_digest)))?;
         let receipt = Receipt { source: RESHADE_ADDON, version: Version { version: tag, size, published_at }, sha256: Some(digest) };
         publish_ready(&parent, (&stage, &ready), receipt)?;
-        let library = data.path().join("3DMigoto/packages/reshade-addon").join(tag).join(FILES).join(RESHADE_LIBRARY);
+        let library = data.path().join("3DMigoto/packages/reshade-addon").join(tag).join("files").join(RESHADE_LIBRARY);
         let runtime = fs::read(&library)?;
         assert_eq!(runtime, b"64-bit");
         assert_eq!(fs::read_dir(library.parent().unwrap())?.count(), 1);
@@ -337,7 +368,7 @@ mod tests {
         let data = tempfile::tempdir()?;
         let parent = source_dir(&open_existing(data.path())?, RESHADE_ADDON, child)?;
         // 使用随包发行身份构造旧收据，而不把伪造的 DLL 摘要存到本地。
-        let policy: toml::Value = crate::distribution::bundled_sources("3dmigoto-releases-v1.toml")?;
+        let policy: toml::Value = crate::server::migoto::catalog_fixture()?;
         let source = policy["sources"].as_array().unwrap().iter().find(|row| row["id"].as_str() == Some(RESHADE_ADDON)).unwrap();
         let pin = &source["pinned"];
         let tag = pin["version"].as_str().unwrap();
@@ -347,7 +378,7 @@ mod tests {
         let receipt = || Receipt { source: RESHADE_ADDON, version: Version { version: tag, size, published_at }, sha256: Some(digest) };
         let stage = child(&parent, ".download-test".as_ref())?;
         let ready = child(&stage, "ready".as_ref())?;
-        let files = child(&ready, FILES.as_ref())?;
+        let files = child(&ready, "files".as_ref())?;
         // 描述符跨原子改名保持有效，后续改动作用于同一个已发布正文。
         let library = descriptor(&files).join(RESHADE_LIBRARY);
         let mut runtime = File::create_new(&library)?;
@@ -381,7 +412,7 @@ mod tests {
         // 模拟外部创建的同名目录：没有收据就不是可部署版本。
         let _unowned = child(&parent, "v1.0".as_ref())?;
         let ready = child(&stage, "ready".as_ref())?;
-        let files = child(&ready, FILES.as_ref())?;
+        let files = child(&ready, "files".as_ref())?;
         let mut ini = File::create_new(descriptor(&files).join("d3dx.ini"))?;
         ini.write_all(b"ini")?;
         assert!(list(data.path(), source)?.is_empty());

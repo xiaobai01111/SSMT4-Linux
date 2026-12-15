@@ -78,6 +78,8 @@ fn download(source: &impl Source, stage: &Disk) -> io::Result<()> {
 }
 
 fn publish((mut old, db): (Disk, Database), source: &impl Source, commit: &str) -> io::Result<Value> {
+    // 先核对同一固定提交中的 Runtime 批次。无效候选不能发布半份恢复树。
+    let pending = super::runtime::prepare(source, commit, super::runtime::Approval::Direct)?;
     let stage = staging::Stage::begin(&old)?;
     download(source, &stage.disk)?;
     let (tree, packages) = if old.data().is_ok() && metadata::initialized()? {
@@ -102,5 +104,7 @@ fn publish((mut old, db): (Disk, Database), source: &impl Source, commit: &str) 
             .map_err(metadata::unprotected)?;
     }
     game::finish_tree_packages(&store.disk, packages).map_err(metadata::unprotected)?;
-    Ok(json!({"commit": commit, "changed": true, "package": store.ledger}))
+    let runtime_changed = super::runtime::publish(pending)
+        .map_err(|error| io::Error::new(error.kind(), format!("普通资源已恢复，Runtime 未应用：{error}")))?;
+    Ok(json!({"commit": commit, "changed": true, "restartRequired": runtime_changed, "package": store.package()?}))
 }

@@ -29,8 +29,8 @@ fn release_in_user() -> io::Result<()> {
     let found = scan(&cache, &config)?;
     let setup = found.entries.iter().find(|item| item.path.ends_with("setup.exe")).expect("已核验的原始安装器");
     let request = CacheRelease::for_test(&cache, setup, false)?;
-    let games = Service::for_user()?;
     let manager = DownloadManager::new().map_err(io::Error::other)?;
+    let games = Service::for_user(&manager)?;
     let release = || release_receipt((&games, &manager), (&cache, &request));
     // 旧流程已退役，持久凭据仍要约束正在执行的独立向导。
     let wizard_lock = installer::cache_lease(&wizard.task, true)?.expect("安装器锁已登记");

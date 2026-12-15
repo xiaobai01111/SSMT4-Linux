@@ -2,9 +2,9 @@
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
-import { observeOperation } from '../../../../electron/shared/business-ipc.mjs'
-import { executeNative, helperEnv, helperFailure } from '../../../../electron/shared/helper-error.mjs'
-import { attachDiagnostics } from '../../../../electron/shared/operation.mjs'
+import { observeOperation } from '../../../../electron/ipc/request.mjs'
+import { executeNative, helperEnv, helperFailure } from '../../../../electron/transport/native.mjs'
+import { attachDiagnostics } from '../../../../electron/transport/log/operation.mjs'
 
 const [binary, testName, source] = process.argv.slice(2)
 // Rust 测试框架的捕获会重定向默认 hook；关闭它以观测真实子进程 stderr。
@@ -29,7 +29,8 @@ async function checkDelivery(mode, cause) {
     },
   })
   assert.equal(reply.operationId, id)
-  assert.equal(reply.error, `桌面操作失败。 [诊断 ${id}]`)
+  // 回执只给独立编号与失败标识，原始崩溃原因仅交给日志写者。
+  assert.equal(reply.error, 'IPC_REQUEST_FAILED')
   assert.deepEqual(electron, [])
   assert.equal(native.length, 1)
   const [event] = native

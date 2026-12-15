@@ -11,7 +11,7 @@ runs:
         GIT_CONFIG_NOSYSTEM: '1'
       run: |
         # 资源是公开的；新仓库不继承主仓库的 GitHub 凭据。
-        source scripts/linux/release-resource.sh
+        source scripts/build/release/release-resource.sh
         revision=$(release_resource_revision)
         git init --quiet resource
         fetch_release_resource resource/.git "$revision"

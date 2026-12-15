@@ -137,6 +137,49 @@ fn desktop_status_lists_only_registered_game_versions() -> io::Result<()> {
     Ok(())
 }
 
+// 使用真实助手的私有票据输入，固定提交来自隔离 Git 仓库，失效时不能访问网络。
+fn desktop(app: &App, action: &str, ticket: &str) -> io::Result<Value> {
+    use std::{io::Write, process::Stdio};
+    let mut child = app.command().args(["resource-update", action]).stdin(Stdio::piped()).spawn()?;
+    child.stdin.take().unwrap().write_all(ticket.as_bytes())?;
+    super::receipt(child.wait_with_output())
+}
+
+#[test]
+fn desktop_ticket_tracks_game_contents_when_all_versions_stay_equal() -> io::Result<()> {
+    let app = App::new()?;
+    let old = seed(&app, false)?;
+    app.apply(&old)?;
+    // 两个提交都使用版本 7，交付摘要不同，普通清单一个也没有变。
+    let next = seed_config(&app, false, &CONFIG.replace("示例游戏", "新名称"))?;
+    let mut preview = app.check()?;
+    let status = resource(&app, "desktop-status")?;
+    preview["origin"] = status["sources"][0]["key"].clone();
+    assert_eq!(preview["remote"][FOLDER], 7);
+    assert_eq!(preview["statuses"][FOLDER], "pending");
+    let saved = desktop(&app, "desktop-read", &preview.to_string())?;
+    assert_eq!(saved["value"]["localGames"]["Example Game"], 7);
+    assert_eq!(saved["value"]["preview"]["available"], true);
+    assert!(saved["value"]["preview"]["gameStamp"].is_null());
+    let ticket = saved["ticket"].as_str().unwrap();
+    // 另一入口已完成发布，读取和更新都应丢弃旧预览，不能重新提交旧操作。
+    app.apply(&next)?;
+    for action in ["desktop-read", "desktop-apply"] {
+        let reply = desktop(&app, action, ticket)?;
+        assert_eq!(reply["value"]["localGames"]["Example Game"], 7);
+        assert!(reply["value"]["preview"].is_null());
+        assert!(reply["value"]["selected"].is_null());
+        assert_eq!(reply["ticket"], "null");
+        if action == "desktop-apply" {
+            assert_eq!(reply["value"]["errorCode"], "RESOURCE_CHECK_REQUIRED");
+        }
+    }
+    let fresh = app.check()?;
+    assert_eq!(fresh["statuses"][FOLDER], "synced");
+    assert_eq!(fresh["available"], false);
+    Ok(())
+}
+
 #[test]
 fn updates_data_only_even_when_root_version_is_unchanged() -> io::Result<()> {
     let app = App::new()?;

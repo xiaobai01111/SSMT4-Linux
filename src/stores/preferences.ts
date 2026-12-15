@@ -3,7 +3,7 @@ import { defineStore } from 'pinia'
 import { computed, ref, shallowReactive, shallowRef } from 'vue'
 import { accessPreferences, applyChange, defaults, type Change, type Preferences, type RangeKey } from '@/desktop/preferences'
 import { showNotification } from '@/features/feedback/notifications'
-import { uiText } from '@/shared/ui-text'
+import { uiText } from '@/shared/uiText'
 
 export type { Language, Theme } from '@/desktop/preferences'
 

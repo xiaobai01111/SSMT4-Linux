@@ -23,6 +23,8 @@ use std::{fmt, fs::File, io};
 
 // 状态目录是游戏目录的同级条目，资源声明无法寻址备份。
 const STORE: &str = ".ssmt4-rules";
+// 启动与安装预览用同一个旧回执标志选择资源中的变量组。
+pub(in crate::server) const LAUNCH_ENVIRONMENT_FLAG: &str = "steamDeck";
 
 fn invalid(message: impl fmt::Display) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.to_string())
@@ -155,15 +157,28 @@ pub(crate) fn preview(game: &str, id: i64) -> io::Result<Value> {
     // 即使来源已离线，仍显示已绑定的状态，
     // 并允许用户按本地回执还原。
     if let Some(state) = Applied::load(&root, &row)? {
-        return Ok(state.preview());
+        return Ok(launch_environment(game, state.preview(), state.saved.steam_deck));
     }
     let (revision, rules) = selection(&row)?;
     // IPC 用十进制字符串显示下载总长，
     // 避免 JS 无法精确表示大整数。
     let bytes: u128 = rules.iter().filter_map(|r| if let Action::Install { size, .. } = r { Some(u128::from(*size)) } else { None }).sum();
     let blocked = rules.iter().any(|a| matches!(a, Action::Middleware { required: true }));
-    Ok(json!({"phase":"ready","revision":revision,"bytes":bytes.to_string(),"blocked":blocked,
-        "launcher":rules.iter().find_map(Action::launcher),"rules":rules,"paths":[]}))
+    let has_environment = rules.iter().any(|action| matches!(action, Action::SteamDeck {}));
+    let snapshot = json!({"phase":"ready","revision":revision,"bytes":bytes.to_string(),"blocked":blocked,
+        "launcher":rules.iter().find_map(Action::launcher),"rules":rules,"paths":[]});
+    Ok(launch_environment(game, snapshot, has_environment))
+}
+
+// 环境声明的问题单独显示，避免已应用的文件回执无法查看或还原。
+fn launch_environment(game: &str, mut snapshot: Value, requested: bool) -> Value {
+    if requested {
+        match crate::server::game_launch::runtime::preview_install_environment(game, LAUNCH_ENVIRONMENT_FLAG) {
+            Ok(vars) => snapshot["launchEnvironment"] = vars,
+            Err(error) => snapshot["launchEnvironmentError"] = json!(error.to_string()),
+        }
+    }
+    snapshot
 }
 
 // 校验整套可执行性，再分配用于备份和暂存的目录。

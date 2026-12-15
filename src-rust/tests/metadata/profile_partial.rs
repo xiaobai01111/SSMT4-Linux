@@ -34,7 +34,7 @@ fn reject_invalid_selections(home: &Home, report: &Value, draft: &Value) -> Resu
 
 fn active_records(home: &Home) -> Result<Value> {
     // 直接读出已发布的档案，不拿待办里的目标或回执替代实际读回。
-    let bytes = read_fixture(home.root().join("electron/IndexedDB/record.json"))?;
+    let bytes = read_fixture(home.profile().join("IndexedDB/record.json"))?;
     Ok(serde_json::from_slice(&bytes)?)
 }
 

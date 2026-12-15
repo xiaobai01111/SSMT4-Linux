@@ -15,7 +15,7 @@ async function mountVersion(local?: () => Promise<ProtonReply<ProtonLibrary>>, m
   const mode = ref(model)
   const surface = await mountSurface({ render: () => h(GameRuntimeVersion, {
     kind: 'proton', label: 'Proton', modelValue: mode.value, 'onUpdate:modelValue': (value: string) => { mode.value = value },
-  }) }, { globals: { ssmt4Desktop: local ? { proton: { local }, downloads: list && { list } } : undefined } })
+  }) }, { globals: { ssmt4Desktop: local ? { versions: { local }, downloads: list && { list } } : undefined } })
   return { ...surface, mode, select: surface.root.querySelector('select')! }
 }
 
@@ -76,4 +76,16 @@ test('浏览器仍提供预设，但不显示本地管理入口', async () => {
   expect(root.querySelector('a')).toBeNull()
   await enter(select, 'ge')
   expect(mode.value).toBe('ge')
+})
+
+test('桌面可回读旧发行偏好，重新选择时固定安装身份', async () => {
+  const local = async () => ({ value: { directory: '/library', warnings: [], versions: [managed] } })
+  const { select, mode } = await mountVersion(local, 'experimental')
+  await vi.waitFor(() => expect(select.querySelectorAll('optgroup option')).toHaveLength(1))
+  expect(select.value).toBe('experimental')
+  // 在用户明确选择之前，已有档案不会随本机版本列表的加载而变化。
+  expect(mode.value).toBe('experimental')
+  await enter(select, 'local:' + managed.id)
+  expect(mode.value).toBe('local:' + managed.id)
+  expect([...select.options].map(option => option.value)).toEqual(['default', 'custom', 'local:' + managed.id])
 })

@@ -79,7 +79,7 @@ fn record_archive(workspace: &Private) -> io::Result<PathBuf> {
 fn frozen_job(kind: Kind, phase: &str) -> io::Result<Job> {
     // 固定摘要可以区分原归档与同名替代；三种类别只改变业务标识。
     let checksum: String = Sha256::digest(BODY).iter().map(|byte| format!("{byte:02x}")).collect();
-    let release_id = format!("{}.fixture", kind.directory());
+    let release_id = format!("{}.fixture", kind.id());
     let object = json!({"id":ID,"kind":kind,"phase":phase,"release_id":release_id,"work_name":ID.to_string(),
         "error":(phase == "failed").then_some(ERROR),
         "release":{"id":release_id,"size":BODY.len(),"url":"https://example.test/archive","checksum":checksum,
@@ -95,7 +95,11 @@ fn usage(out: &Inventory, name: &str) -> Option<Usage> {
 fn settled_archives_have_proof_but_incidental_files_and_imports_do_not() -> io::Result<()> {
     // 三种安装类型必须认领各自路径，
     // 不能只有 Proton 识别阶段凭据。
-    for kind in [Kind::Proton, Kind::Dxvk, Kind::Vkd3d] {
+    for kind in [
+        Kind::resolve("proton").expect("测试组件声明"),
+        Kind::resolve("dxvk").expect("测试组件声明"),
+        Kind::resolve("vkd3d").expect("测试组件声明"),
+    ] {
         let fixture = Fixture::new(kind, "failed")?;
         let tree = fixture.stage()?;
         let external = fixture.base.path().join("imported.dll");
@@ -119,7 +123,7 @@ fn settled_archives_have_proof_but_incidental_files_and_imports_do_not() -> io::
 
 #[test]
 fn unfinished_publish_and_a_replaced_archive_remain_protected() -> io::Result<()> {
-    let fixture = Fixture::new(Kind::Dxvk, "publishing")?;
+    let fixture = Fixture::new(Kind::resolve("dxvk").expect("测试组件声明"), "publishing")?;
     let tree = fixture.stage()?;
     let write_candidate = fs::write(tree.join("unpacked.dll"), b"future final body");
     write_candidate?;
@@ -169,7 +173,7 @@ fn cleanup_uses_both_component_locks_and_keeps_the_verified_archive_role() -> io
 fn release_in_user() -> io::Result<()> {
     let dirs = UserDirs::current()?;
     let data = dirs.open_data_dir()?;
-    let kind = Kind::Dxvk;
+    let kind = Kind::resolve("dxvk").expect("测试组件声明");
     task_cache::child(&data, kind.label().as_ref())?;
     let (workspace, job) = recorded_at((&data, &dirs.data_dir()), kind, "failed")?;
     record_archive(&workspace)?;

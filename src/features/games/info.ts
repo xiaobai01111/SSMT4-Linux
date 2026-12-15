@@ -1,3 +1,7 @@
+import { gameProfileDefaults as bundled } from '../../shared/runtimeDeclarations.ts'
+import { runtimeResource } from '../../shared/runtimeResource.ts'
+
+const template = runtimeResource('gameProfileDefaults', bundled)
 export interface GameInfo {
   configName: string
   displayName: string
@@ -21,10 +25,7 @@ export interface GameBackground {
 
 // 名称初始值来自资源库；编辑配置名称不会改变用于存储配置的游戏 ID。
 export function infoDefaults(id: string, name: string): GameInfo {
-  return {
-    configName: id, displayName: name, icon: '', cover: '',
-    backgroundType: 'image', image: '', video: '', fit: 'cover', loop: true, muted: true,
-  }
+  return { ...template.info, configName: id, displayName: name } as GameInfo
 }
 
 function localPath(path: string) {
@@ -36,7 +37,7 @@ function localPath(path: string) {
 }
 
 function localMediaUrl(path: string) {
-  // 桌面开发和静态窗口都由 Electron 读取文件。网页预览没有本地媒体协议。
+  // 桌面开发和静态窗口都经媒体协议由 Rust 读取文件。网页预览没有本地媒体协议。
   if (typeof window === 'undefined' || !window.ssmt4Desktop) return undefined
   const file = localPath(path)
   // 将整个文件名放入查询参数，避免 #、?、% 或空格被当作 URL 语法。

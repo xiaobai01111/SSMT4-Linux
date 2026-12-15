@@ -7,14 +7,14 @@ use uuid::Uuid;
 pub(super) fn allowed(args: &[&str]) -> Option<Operation> {
     // 便携设置和报告都不通过位置参数选择文件；窗口桥只给指定正文限额。
     let bytes = match args {
-        ["status" | "check" | "safe-repair" | "cancel" | "history" | "diagnostic-report" | "portable-export"]
+        ["status" | "check" | "safe-repair" | "cancel" | "history" | "diagnostic-preview" | "restart"]
         | ["check-browser-offline"]
         | ["check", "--browser-unavailable"] => 0,
         ["check-interactive"] | ["check-interactive", "--browser-unavailable"] => {
             return Some(Operation { check: true, ..Operation::input(0) });
         }
-        ["export-report"] => DIAGNOSTIC_EXPORT_INPUT_LIMIT,
-        ["portable-inspect" | "portable-preview" | "portable-restore"] => PORTABLE_SETTINGS_INPUT_LIMIT,
+        ["diagnostic-save"] => DIAGNOSTIC_EXPORT_INPUT_LIMIT,
+        ["portable-select" | "portable-save" | "portable-verify" | "portable-queue"] => PORTABLE_SETTINGS_INPUT_LIMIT,
         _ => return recovery(args),
     };
     Some(Operation::input(bytes))
@@ -44,8 +44,8 @@ fn browser(args: &[&str]) -> Option<Operation> {
         [action @ ("browser-source-target" | "browser-source-result"), session, digest, report] => {
             browser_archive(action, (session, digest, report))
         }
-        ["browser-prepare" | "browser-finish", session, origin]
-        | ["browser-observe", session, origin, "start" | "check" | "sample" | "close"]
+        ["browser-data" | "browser-prepare" | "browser-finish", session, origin]
+        | ["browser-window", session, origin, "start" | "check" | "sample" | "close"]
             if Uuid::parse_str(session).is_ok() && browser_origin(origin) =>
         {
             Some(Operation::input(16 * MIB))

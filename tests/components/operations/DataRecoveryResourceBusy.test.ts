@@ -5,6 +5,7 @@ import App from '@/App.vue'
 import type { MetadataItem, MetadataStatus, ProtonReply } from '@/desktop/bridge'
 import { defaults } from '@/desktop/preferences'
 import { usePreferencesStore } from '@/stores/preferences'
+import { withStartupNotices } from '@/shared/metadataStatus'
 import { mountSurface } from '../support/mount'
 import { notice } from './dom'
 import { control, mountRecovery, option, recoveryHost, row } from './recoveryFixtures'
@@ -17,14 +18,14 @@ const resourcePending: MetadataItem = {
 }
 const waitingReport: MetadataStatus = {
   reportId: 'waiting', directory: '/test/Metadata', startedAt: null, closedAt: null, interrupted: null,
-  mode: 'normal', pending: false, items: [resourcePending],
+  mode: 'normal', pending: false, resourcePending: true, items: [resourcePending],
 }
 const healthyReport: MetadataStatus = {
-  ...waitingReport, reportId: 'healthy',
+  ...waitingReport, reportId: 'healthy', resourcePending: false,
   items: [{ ...resourcePending, state: 'consistent', reason: null }],
 }
 const faultyReport: MetadataStatus = {
-  ...waitingReport, reportId: 'faulty', mode: 'recovery',
+  ...waitingReport, reportId: 'faulty', mode: 'recovery', resourcePending: false,
   items: [{ ...resourcePending, state: 'unavailable', reason: '交付清单摘要不匹配' }],
 }
 
@@ -83,6 +84,44 @@ test('后台资源复查不能被手工取消控件停止', async () => {
   await vi.advanceTimersByTimeAsync(0)
   expect(root.textContent).toContain('全部一致')
   expect(metadata.cancelCheck).not.toHaveBeenCalled()
+})
+
+test('临时档案提示与资源锁同时出现，复查释放等待并保留档案警告', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const session = { profileIssue: 'dataRecovery.reason.profileInUse' }
+  const metadata = recoveryHost(withStartupNotices(waitingReport, session))
+  metadata.check.mockResolvedValueOnce({ value: withStartupNotices(waitingReport, session) })
+    .mockResolvedValue({ value: withStartupNotices(healthyReport, session) })
+  // 临时档案不能读取 Chromium 原件，直接使用宿主的复查许可。
+  const { root, router } = await mountSurface(App, { path: '/about', globals: {
+    ssmt4Desktop: { metadata, recovery: true, startupIssue: true },
+  } })
+  await vi.advanceTimersByTimeAsync(1000)
+  expect(metadata.check).toHaveBeenCalledExactlyOnceWith()
+  await router.push({ name: 'settings', query: { section: 'data-recovery' } })
+  await vi.advanceTimersByTimeAsync(0)
+  expect(root.textContent).toContain('资源忙，稍后复查。')
+  expect(root.textContent).toContain('另一个启动器窗口正在使用个人档案')
+  // 进入设置页后仍共用同一个计时器，终态只清除资源等待。
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(metadata.check).toHaveBeenCalledTimes(2)
+  expect(root.textContent).not.toContain('资源忙，稍后复查。')
+  expect(root.textContent).toContain('另一个启动器窗口正在使用个人档案')
+  expect(row(root, 'metadata').querySelector('fieldset')).toBeNull()
+})
+
+test('普通窗口保留启动提示时也能按首次观测回执复查资源', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+  const metadata = recoveryHost(waitingReport)
+  const request = vi.fn().mockResolvedValue({ mode: 'normal', resourcePending: true })
+  // 启动原因不属于业务报告，解除资源锁后启动警告仍然存在。
+  metadata.check.mockResolvedValue({ value: withStartupNotices(healthyReport, { reason: '启动提示' }) })
+  await mountSurface(App, { path: '/about', globals: {
+    ssmt4Desktop: { metadata, startupIssue: true }, ssmt4BrowserStorage: { request, onClose: vi.fn() }, indexedDB: new IDBFactory(),
+  } })
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(metadata.check).toHaveBeenCalledExactlyOnceWith()
+  expect(notice('部分数据需要处理')).toBeDefined()
 })
 
 test('浏览器来源不计入资源等待；资源锁释放后不会自动复查浏览器', async () => {

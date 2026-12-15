@@ -1,4 +1,4 @@
-//! 一个资源包任务持有 ZIP 与可选签名清单；进度和断点分别由下载中心与传输器管理。
+//! 一个资源包任务持有固定顺序的发行附件；进度和断点分别由下载中心与传输器管理。
 
 use super::{
     invalid,
@@ -22,7 +22,6 @@ use std::{
 // 正式包与任务缓存分开；固定叶名从不取自 GitHub 附件的下载地址。
 const RECORD: &str = "migoto.json";
 const ASSETS: &str = "migoto-assets";
-const LEAVES: [&str; 2] = ["archive.zip", "Manifest.json"];
 
 // 摘要同时绑定附件元数据和编号闭区间的起点，不绑定随后可变的控制意图。
 #[derive(Deserialize, Serialize)]
@@ -248,13 +247,13 @@ impl Frozen {
     // 校验和发布沿用同一个普通文件句柄，后续不按文件名重新打开。
     pub(crate) fn open_asset(&self, index: usize) -> io::Result<File> {
         let parent = self.destination(index, false)?;
-        cache::open_record(&parent, LEAVES[index].as_ref())?.ok_or_else(damaged)
+        cache::open_record(&parent, self.asset(index)?.1.as_ref())?.ok_or_else(damaged)
     }
 
-    // 附件顺序恒为 ZIP、可选清单；同源镜像不另占一个成员号。
+    // 叶名和顺序只由宿主协议指定，不采信计划中的路径。
     fn asset(&self, index: usize) -> io::Result<(&Plan, &str)> {
         let plan = self.record.plan.as_ref().ok_or_else(damaged)?;
-        let leaf = LEAVES.get(index).filter(|_| index < plan.package.members()).ok_or_else(damaged)?;
+        let leaf = plan.package.leaf(index)?;
         Ok((plan, leaf))
     }
 }

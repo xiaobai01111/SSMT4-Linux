@@ -5,11 +5,12 @@ import 'daisyui/components/loading.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import SettingsForm from '@/components/settings/shared/SettingsForm.vue'
 import SettingsPageSkeleton from '@/components/settings/shared/SettingsPageSkeleton.vue'
-import { shouldRetryResourceCheck, useRecoveryCheck } from '@/composables/settings/useRecoveryCheck'
+import { useRecoveryCheck } from '@/composables/settings/useRecoveryCheck'
 import type { IpcFailure, MetadataAction, MetadataHistoryPage, MetadataItem, MetadataSelection, MetadataStatus, ProtonReply } from '@/desktop/bridge'
 import type { MetadataSafeRepairResult } from '@/desktop/metadata'
 import { usePreferencesStore } from '@/stores/preferences'
-import { isResourceBusy } from '@/shared/metadata-status'
+import { versionLibraryForStorage } from '@/features/runtime/versionLibraries'
+import { isResourceBusy } from '@/shared/metadataStatus'
 import PortableSettings from './PortableSettings.vue'
 import SafeRepairReceipt from './SafeRepairReceipt.vue'
 import RecoveryAdvancedDiagnostics from './recovery/RecoveryAdvancedDiagnostics.vue'
@@ -20,7 +21,7 @@ import RecoveryHealthOverview from './recovery/RecoveryHealthOverview.vue'
 import RecoveryHistorySection from './recovery/RecoveryHistorySection.vue'
 import RecoveryProtectedItems from './recovery/RecoveryProtectedItems.vue'
 import RecoveryRebuildSection from './recovery/RecoveryRebuildSection.vue'
-import { browserSourceDigest, isBrowserSourceWaiting } from './recoveryBrowserSource'
+import { isBrowserSourceWaiting } from './recoveryBrowserSource'
 import {
   browserCheckReceipt,
   type BrowserCheckReceipt,
@@ -80,7 +81,11 @@ const history = shallowRef<MetadataHistoryPage>()
 const historyIndex = ref(0)
 const cursors: (string | undefined)[] = [undefined]
 
-const inventory = computed(() => buildRecoveryGroups(report.value?.items ?? []))
+// 启动提示只进入显示分组，操作选择和恢复计划始终读取原始报告。
+const inventory = computed(() => {
+  const { items = [], startupNotices = [] } = report.value ?? {}
+  return buildRecoveryGroups([...items, ...startupNotices])
+})
 const groups = computed(() => inventory.value.groups)
 const showBrowserSourceCheck = computed(() => !temporaryProfile && !!bridge?.checkBrowserSource && !report.value?.browserProfileRebuild)
 const canCheckBrowserSource = computed(() => showBrowserSourceCheck.value && !!report.value?.reportId && !needsRefresh.value && !occupied.value)
@@ -88,7 +93,7 @@ const retryableBrowserSources = computed(() => {
   const sources = new Set<string>()
   if (showBrowserSourceCheck.value && browserSourceResults.size) {
     for (const item of report.value?.items ?? []) {
-      const digest = browserSourceDigest(item)
+      const digest = item.browserSource
       const result = digest && browserSourceResults.get(digest)
       if (digest && result && result.outcome !== 'checked') sources.add(digest)
     }
@@ -99,10 +104,7 @@ const issues = computed(() => {
   const entries = [], offlineItems = []
   for (const entry of collectAttentionEntries(groups.value)) {
     const { item } = entry
-    if (item.reason === 'dataRecovery.reason.browserOfflineRequired'
-      && ['browser-bookmarks', 'browser-mod-preferences', 'browser-draft'].includes(item.kind)
-      && ['unavailable', 'runtime-pending'].includes(item.state)
-      && !item.actions.length && !item.receiptState && !item.receiptGroup) offlineItems.push(item)
+    if (item.browserOffline) offlineItems.push(item)
     else entries.push(entry)
   }
   return { entries, offlineItems }
@@ -110,7 +112,7 @@ const issues = computed(() => {
 const settledWithUnverifiedPrivateFields = computed(() => report.value?.planProgress?.phase === 'settled'
   && report.value.planProgress.items.some(item => item.privateFieldsUnverified))
 const healthSummary = computed(() => report.value
-  ? summarizeRecoveryHealth(report.value, inventory.value, settledWithUnverifiedPrivateFields.value)
+  ? summarizeRecoveryHealth(report.value, inventory.value)
   : undefined)
 
 const receipts = computed(() => {
@@ -232,9 +234,9 @@ function receiptLabel(item: MetadataItem) {
 
 function componentSection(item: MetadataItem) {
   if (item.kind !== 'installed-component' || item.receiptState || passiveStates.includes(item.state)) return
-  if (item.key.startsWith('proton/')) return 'proton'
-  if (item.key.startsWith('dxvk/')) return 'dxvk'
-  if (item.key.startsWith('vkd3d/')) return 'vkd3d'
+  const separator = item.key.indexOf('/')
+  if (separator < 1) return
+  return versionLibraryForStorage(item.key.slice(0, separator))
 }
 
 function directionLabel(item: MetadataItem, action: Action) {
@@ -406,7 +408,7 @@ function readReport(value: MetadataStatus, sourceCheck = false) {
 }
 
 observe({
-  pending: () => !!report.value && !needsRefresh.value && shouldRetryResourceCheck(report.value),
+  pending: () => report.value && report.value.resourcePending === true && !needsRefresh.value,
   blocked: () => !!busy.value || !!confirmation.value || selected.size + rebuildSelected.size + profileSelected.size > 0,
   onResult(reply, automatic) {
     failure.value = undefined
@@ -460,7 +462,7 @@ async function readBrowserSource(digest: string) {
   const before = report.value
   const request = bridge?.checkBrowserSource
   if (!request || !before?.reportId || !showBrowserSourceCheck.value) return
-  const targets = before.items.filter(item => browserSourceDigest(item) === digest)
+  const targets = before.items.filter(item => item.browserSource === digest)
   if (!targets.length) return
   const reply = await request(digest, before.reportId).catch(() => undefined)
   if (!reply || !('value' in reply)) {
@@ -573,8 +575,14 @@ useInitialPageLoad(() => busy.value === 'status' || (!report.value && checking.v
 onMounted(() => {
   // status 可能重查等待中的资源；重新打开不是用户要求启动另一笔检查。
   const saved = retained.value
-  if (!saved) refresh('status')
-  else if (saved.report) readReport(saved.report)
+  if (saved) {
+    if (saved.report) readReport(saved.report)
+    return
+  }
+  // 启动观察会发布新报告。首次状态应等观察结算，不能启用仍绑定旧编号的来源操作。
+  if (checking.value) {
+    watch(checking, () => { if (!report.value) refresh('status') }, { once: true })
+  } else refresh('status')
 })
 </script>
 

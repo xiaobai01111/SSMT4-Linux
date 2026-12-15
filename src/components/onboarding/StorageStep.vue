@@ -94,8 +94,8 @@ onMounted(refresh)
   </div>
 </template>
 
-<style scoped src="./document-step.css"></style>
-<style scoped src="./setup-form.css"></style>
+<style scoped src="./documentStep.css"></style>
+<style scoped src="./setupForm.css"></style>
 <style scoped>
 /* 路径过长时，两个目录按钮可以在窄屏上一起移到下一行。 */
 .setup-actions { display: flex; flex-wrap: wrap; gap: 0.375rem; }

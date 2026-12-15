@@ -19,7 +19,7 @@ impl Site<'_> {
         let sql = "SELECT family_dir FROM managed_installations WHERE kind=?1 AND family_id=?2 LIMIT 1";
         let name: Option<String> = self
             .db
-            .query_row(sql, params![self.kind.directory(), source], crate::server::database::first_column)
+            .query_row(sql, params![self.kind.id(), source], crate::server::database::first_column)
             .optional()
             .map_err(io::Error::other)?;
         if name.as_deref().is_some_and(|value| !layout::frozen(value)) {
@@ -33,7 +33,7 @@ impl Site<'_> {
     // 查询只考虑同一组件类别，其他库的目录名互不占用。
     fn occupied_by_other_source(&self, name: &str, source: &str) -> io::Result<bool> {
         let sql = "SELECT EXISTS(SELECT 1 FROM managed_installations WHERE kind=?1 AND family_dir=?2 AND family_id!=?3)";
-        let found = self.db.query_row(sql, params![self.kind.directory(), name, source], crate::server::database::first_column);
+        let found = self.db.query_row(sql, params![self.kind.id(), name, source], crate::server::database::first_column);
         found.map_err(io::Error::other)
     }
 
@@ -59,7 +59,7 @@ impl Site<'_> {
     // 显示名可以重复，实际占用关系由类别和冻结的两级目录确定。
     fn occupant(&self, family: &str, version: &str) -> io::Result<Option<Row>> {
         let sql = projection!("SELECT ", " FROM managed_installations WHERE kind=?1 AND family_dir=?2 AND version_dir=?3");
-        self.db.query_row(sql, params![self.kind.directory(), family, version], installation).optional().map_err(io::Error::other)
+        self.db.query_row(sql, params![self.kind.id(), family, version], installation).optional().map_err(io::Error::other)
     }
 
     pub(super) fn version(&self, family: (&File, &str), release: (&str, &str)) -> io::Result<String> {

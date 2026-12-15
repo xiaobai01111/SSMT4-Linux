@@ -31,7 +31,7 @@ fn main() -> io::Result<()> {
         println!("cargo:rustc-env=SSMT4_VERSION=0.0.0-dev");
     }
     // 构建号与版本比较分开编入程序；运行时查询不读工作树、用户数据或系统标识。
-    if !Command::new("bash").arg("scripts/linux/build-fingerprint.sh").status()?.success() {
+    if !Command::new("bash").arg("scripts/build/linux/common/build-fingerprint.sh").status()?.success() {
         return Err(io::Error::other("无法计算本次构建的指纹"));
     }
     build_vulkan_probe(out);

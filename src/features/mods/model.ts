@@ -1,8 +1,17 @@
-import { browserStorageBridge, writeModPreferenceStorage } from '../storage/browser.ts'
+import { modWorkspaces as bundled, modPreferences as bundledPreferences } from '../../shared/runtimeDeclarations.ts'
 import type { GameResource, IpcFailure } from '../../desktop/bridge'
 import type { GameProfile } from '../games/profile'
 import type { MigotoSnapshot } from './migoto'
-import { webAddress } from '../../shared/web-address.ts'
+import { hasMessage } from '../../shared/translate.ts'
+import { runtimeResource } from '../../shared/runtimeResource.ts'
+
+// 目录提示、示例和工作区统计共用宿主启动时固定的声明。
+export const workspaceLayouts = runtimeResource('modWorkspaces', bundled)
+
+// 已删除的工作区不能指向默认任务，也不能通过原型属性构造路径。
+export function workspaceLayout(id: string) {
+  return Object.hasOwn(workspaceLayouts, id) ? workspaceLayouts[id] : undefined
+}
 
 /** Mod 管理页面的侧边栏分区标识。 */
 export type ModSection = 'local' | 'remote' | 'settings'
@@ -13,27 +22,25 @@ export type LocalModFilter = 'all' | 'enabled' | 'disabled'
 /** 本地 Mod 列表排序方式。 */
 export type LocalModSort = 'name' | 'status'
 
-/** 远程 Mod 来源标识。 */
-export type RemoteModSource = 'gamebanana' | 'github'
+/** 已保存的来源标识由运行声明提供。 */
+export type RemoteModSource = string
 
 /** 远程 Mod 列表排序方式。 */
 export type RemoteModSort = 'latest' | 'downloads' | 'likes'
 
-/** 远程 Mod 列表检索与排序条件。 */
-export interface RemoteModQuery {
-  query: string
-  category: string
-  sort: RemoteModSort
-  source?: RemoteModSource | 'all'
-}
+export type RemoteModProvider = string
 
-export type RemoteModProvider = 'gamebanana' | 'nexus'
+export interface RemoteModSite {
+  id: RemoteModProvider
+  name: string
+  account: { configured: boolean | null, url: string } | null
+  grantScheme: string | null
+}
 
 export interface RemoteModSites {
   available: boolean
-  providers: RemoteModProvider[]
+  providers: RemoteModSite[]
   websites: Record<string, string>
-  nexus: { configured: boolean | null, accountUrl: string } | null
 }
 
 export interface RemoteModImage { thumbnail: string, preview?: string }
@@ -57,7 +64,7 @@ export interface RemoteModBridge {
   /** 图片来自站点媒体字段；作者正文可能含标记，不得直接作为 HTML 渲染。 */
   description(game: string, provider: RemoteModProvider, item: number): Promise<{ description: string, images: RemoteModImage[] } | IpcFailure>
   details(game: string, provider: RemoteModProvider, item: number): Promise<RemoteModDetails | IpcFailure>
-  nexusToken(game: string, token: string | null): Promise<boolean | IpcFailure>
+  credential(game: string, provider: RemoteModProvider, token: string | null): Promise<boolean | IpcFailure>
 }
 
 /** 本地 Mod 列表检索与排序条件。 */
@@ -95,116 +102,35 @@ export interface LocalModEntry {
   size?: number
 }
 
-/** 单个远程 Mod 条目的前端展示结构。 */
-export interface RemoteModEntry {
-  id: string
-  name: string
-  summary: string
-  author: string
-  category: string
-  source: RemoteModSource | string
-  downloads: number
-  likes: number
-  updatedAt: string
-  version?: string
-  websiteUrl?: string
-  downloadUrl?: string
-  size?: number
-  downloaded?: boolean
-  installed?: boolean
-}
-
 /** 单款游戏在 Mod 管理页的汇总视图模型。 */
 export interface GameModSummary {
   game: GameResource
   displayName: string
   importer?: MigotoSnapshot['importers'][number]
   migotoEnabled: boolean
-  runtimeMode: 'proton' | 'native'
-  profileLoaded: boolean
 }
 
 const validSections = new Set<ModSection>(['local', 'remote', 'settings'])
-const validFilters = new Set<LocalModFilter>(['all', 'enabled', 'disabled'])
-const validLocalSorts = new Set<LocalModSort>(['name', 'status'])
-const validRemoteSources = new Set<RemoteModSource>(['gamebanana', 'github'])
-const validRemoteSorts = new Set<RemoteModSort>(['latest', 'downloads', 'likes'])
-const modPrefsStorageKey = 'ssmt4.mod-preferences.v1'
+const preferencePolicy = runtimeResource('modPreferences', bundledPreferences)
+export const modPreferenceOptions = preferencePolicy.options
 
 /** 返回 Mod 管理页面偏好的默认值副本。 */
 export function modPreferenceDefaults(): ModPreferences {
-  return {
-    defaultFilter: 'all',
-    localSort: 'status',
-    showModDetails: true,
-    autoEnableOnImport: true,
-    confirmBatchDisable: true,
-    defaultRemoteSource: 'gamebanana',
-    defaultRemoteSort: 'latest',
-    autoEnableRemoteInstall: false,
-    organizeByCategory: true,
-  }
+  return { ...preferencePolicy.defaults } as unknown as ModPreferences
 }
 
-/** 按白名单校验外部 JSON 中的枚举字段，未知值一律回退到默认偏好。 */
-function pickAllowed<T extends string>(value: unknown, allowed: ReadonlySet<T>, fallback: T): T {
-  return typeof value === 'string' && allowed.has(value as T) ? (value as T) : fallback
-}
-
-/** 规范化任意输入为合法的 Mod 管理偏好对象，缺省或异常字段自动回退。 */
+/** 浏览器预览允许缺省字段，保留配置中已登记的用户值。 */
 export function parseModPreferences(raw: unknown): ModPreferences {
   const defaults = modPreferenceDefaults()
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return defaults
-  const input = raw as Record<string, unknown>
-  return {
-    defaultFilter: pickAllowed(input.defaultFilter, validFilters, defaults.defaultFilter),
-    localSort: pickAllowed(input.localSort, validLocalSorts, defaults.localSort),
-    showModDetails: typeof input.showModDetails === 'boolean' ? input.showModDetails : defaults.showModDetails,
-    autoEnableOnImport: typeof input.autoEnableOnImport === 'boolean'
-      ? input.autoEnableOnImport
-      : defaults.autoEnableOnImport,
-    confirmBatchDisable: typeof input.confirmBatchDisable === 'boolean'
-      ? input.confirmBatchDisable
-      : defaults.confirmBatchDisable,
-    defaultRemoteSource: pickAllowed(input.defaultRemoteSource, validRemoteSources, defaults.defaultRemoteSource),
-    defaultRemoteSort: pickAllowed(input.defaultRemoteSort, validRemoteSorts, defaults.defaultRemoteSort),
-    autoEnableRemoteInstall: typeof input.autoEnableRemoteInstall === 'boolean'
-      ? input.autoEnableRemoteInstall
-      : defaults.autoEnableRemoteInstall,
-    organizeByCategory: typeof input.organizeByCategory === 'boolean'
-      ? input.organizeByCategory
-      : defaults.organizeByCategory,
-  }
-}
-
-/** 从浏览器本地存储读取 Mod 管理偏好，解析失败时安全回退默认值。 */
-export function readModPreferences(storage?: Pick<Storage, 'getItem'>): ModPreferences {
-  const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined)
-  if (!store) return modPreferenceDefaults()
-  try {
-    const text = store.getItem(modPrefsStorageKey)
-    if (!text) return modPreferenceDefaults()
-    return parseModPreferences(JSON.parse(text))
-  } catch {
-    return modPreferenceDefaults()
-  }
-}
-
-/** 把 Mod 管理偏好序列化写入浏览器本地存储。 */
-export function writeModPreferences(prefs: ModPreferences, storage: Pick<Storage, 'setItem'>): ModPreferences
-export function writeModPreferences(prefs: ModPreferences): ModPreferences | Promise<ModPreferences>
-export function writeModPreferences(prefs: ModPreferences, storage?: Pick<Storage, 'setItem'>) {
-  const normalized = parseModPreferences(prefs)
-  const encoded = JSON.stringify(normalized)
-  if (!storage && browserStorageBridge(true)) return writeModPreferenceStorage(modPrefsStorageKey, encoded, normalized)
-  const store = storage ?? (typeof window !== 'undefined' ? window.localStorage : undefined)
-  if (!store) return normalized
-  try {
-    store.setItem(modPrefsStorageKey, encoded)
-  } catch (error) {
-    if (storage) throw error
-  }
-  return normalized
+  const entries = Object.entries(preferencePolicy.defaults).map(([key, fallback]) => {
+    const value = Object.hasOwn(raw, key) ? (raw as Record<string, unknown>)[key] : undefined
+    const options = modPreferenceOptions[key]
+    const valid = typeof fallback === 'boolean' ? typeof value === 'boolean'
+      : typeof value === 'string' && options?.includes(value)
+    return [key, valid ? value : fallback]
+  })
+  return Object.fromEntries(entries) as ModPreferences
 }
 
 /** 解析路由查询中的侧边栏分区，非法或缺失参数统一回退到本地 Mod 管理。 */
@@ -225,7 +151,7 @@ export function isGameMigotoEnabled(profile: GameProfile | null | undefined): bo
 export function formatGameDataSubdir(
   dataDir: string,
   taskId: string | undefined,
-  folder: 'Mod' | '.Mod' | 'ModDX12' | 'ShaderFixes',
+  folder: string,
 ): string {
   const base = dataDir.replace(/\/$/, '')
   if (!base || !taskId) return ''
@@ -238,7 +164,7 @@ export function filterLocalMods(
   options: LocalModQuery,
 ): LocalModEntry[] {
   const term = options.query.trim().toLowerCase()
-  const sort = options.sort ?? 'status'
+  const sort = options.sort ?? modPreferenceDefaults().localSort
   const filtered = mods.filter(entry => {
     if (options.filter === 'enabled' && !entry.enabled) return false
     if (options.filter === 'disabled' && entry.enabled) return false
@@ -252,23 +178,10 @@ export function filterLocalMods(
   })
 }
 
-const knownCategories = new Set(['character', 'ui', 'shader'])
-
-/** 解析已知 Mod 分类对应的语言键；未知分类直接回显原始标签。 */
+/** 按界面已有的翻译键展示分类，未翻译的分类保留资源原名。 */
 export function resolveModCategoryLabel(category: string, t: (key: string) => string): string {
-  return knownCategories.has(category) ? t(`mods.remote.categories.${category}`) : category
-}
-
-/** 规范化并校验远程 Mod 对应网站链接，仅允许安全的 HTTP(S) 地址。 */
-export function modWebsiteUrl(entry: Pick<RemoteModEntry, 'websiteUrl'>): string | null {
-  return webAddress(entry.websiteUrl)
-}
-
-/** 格式化下载数或点赞数，便于列表窄行紧凑展示。 */
-export function formatCompactCount(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return '0'
-  if (value >= 1000) return `${(value / 1000).toFixed(value >= 10000 ? 0 : 1)}k`
-  return String(Math.round(value))
+  const key = `mods.remote.categories.${category}`
+  return hasMessage(key) ? t(key) : category
 }
 
 /** 仅用于界面路径提示；真正打开的目录由宿主重新扫描确定。 */
@@ -277,11 +190,12 @@ export function resolveModFolderPath(modsDirectory: string, relativePath?: strin
   if (!cleanRoot) return ''
   const cleanRel = (relativePath ?? '').replace(/^\/+/, '')
   if (!cleanRel) return cleanRoot
-  const gameRoot = cleanRoot.replace(/\/(?:Mod|Mods)$/i, '')
-  return `${gameRoot}/${cleanRel}`
+  const layout = Object.values(workspaceLayouts).find(item => cleanRoot.endsWith('/' + item.mods))
+  if (!layout || !cleanRel.startsWith(layout.mods + '/')) return cleanRoot
+  return cleanRoot.slice(0, -layout.mods.length) + cleanRel
 }
 
-/** 在界面示例预览模式下不可变地切换条目的启停状态与 Mod/.Mod 目录前缀。 */
+/** 在界面示例预览模式下不可变地切换条目的启停状态与禁用包后缀。 */
 export function applyLocalModFolderState(
   mods: readonly LocalModEntry[],
   modIds: readonly string[],
@@ -290,31 +204,15 @@ export function applyLocalModFolderState(
   const targets = new Set(modIds)
   return mods.map(entry => {
     if (!targets.has(entry.id) || entry.actionable === false || entry.enabled === enabled) return entry
-    const leaf = entry.relativePath.replace(/^(?:\.Mod|Mods|Mod)\//i, '')
+    const parts = entry.relativePath.split('/')
+    const leaf = parts.pop()?.replace(/\.disable$/, '')
+    const directory = parts.join('/')
+    const layout = Object.values(workspaceLayouts).find(item => item.mods === directory || item.disabled === directory)
+    if (!layout || !leaf) return entry
     return {
       ...entry,
       enabled,
-      relativePath: `${enabled ? 'Mod' : '.Mod'}/${leaf}`,
+      relativePath: enabled ? `${layout.mods}/${leaf}` : `${layout.disabled}/${leaf}.disable`,
     }
-  })
-}
-
-/** 按关键词、来源、分类与排序规则过滤远程 Mod 列表，避免直接修改原数组。 */
-export function sortAndFilterRemoteMods(
-  mods: readonly RemoteModEntry[],
-  filters: RemoteModQuery,
-): RemoteModEntry[] {
-  const term = filters.query.trim().toLowerCase()
-  const filtered = mods.filter(entry => {
-    if (filters.source && filters.source !== 'all' && entry.source !== filters.source) return false
-    if (filters.category !== 'all' && entry.category !== filters.category) return false
-    if (!term) return true
-    const fields = [entry.name, entry.summary, entry.author, entry.category]
-    return fields.some(field => field.toLowerCase().includes(term))
-  })
-  return [...filtered].sort((left, right) => {
-    if (filters.sort === 'downloads') return right.downloads - left.downloads
-    if (filters.sort === 'likes') return right.likes - left.likes
-    return right.updatedAt.localeCompare(left.updatedAt)
   })
 }

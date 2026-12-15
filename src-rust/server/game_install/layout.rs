@@ -9,12 +9,18 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
 };
 
 pub(crate) const MEDIA: &str = "游戏资源";
 pub(crate) const PREFIX: &str = "Prefix";
 pub(crate) const RECEIPT: &str = ".ssmt4-game.json";
+// 正式安装、外部导入和 Mod 工作区使用相同的任务容器。
+pub(crate) const TASK_DIRECTORY: &str = "Game";
+
+pub(crate) fn task_path(data: &Path, task: &str) -> PathBuf {
+    data.join(TASK_DIRECTORY).join(task)
+}
 
 #[derive(serde::Serialize)]
 pub(crate) struct Paths {
@@ -34,13 +40,13 @@ pub(crate) fn paths(job_id: i64, folder: &str) -> io::Result<Paths> {
     let dirs = UserDirs::current()?;
     let id = job_id.to_string();
     let data = dirs.data_dir();
-    let parent = data.join("Game").join(&id);
+    let parent = task_path(&data, &id);
     Ok(Paths { game: parent.join(folder), prefix: parent.join(PREFIX) })
 }
 
 // Game 必须是本活动根中的真实私有目录，不允许通过链接或子挂载重定向。
 pub(crate) fn game_root() -> io::Result<File> {
-    task_cache::child(&UserDirs::current()?.open_data_dir()?, OsStr::new("Game"))
+    task_cache::child(&UserDirs::current()?.open_data_dir()?, OsStr::new(TASK_DIRECTORY))
 }
 
 pub(crate) fn allocate(root: &std::path::Path, db: &rusqlite::Connection) -> io::Result<i64> {

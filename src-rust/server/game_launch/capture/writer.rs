@@ -54,7 +54,7 @@ fn relay_failure(error: io::Error) -> Kind {
 }
 
 fn desktop_stream() -> Option<UnixStream> {
-    // 固定的私有 socket 不得被 Node、游戏进程或前置脚本继承。
+    // 固定的私有 socket 不得被执行器、游戏进程或前置脚本继承。
     let flags = unsafe { libc::fcntl(3, libc::F_GETFD) };
     if flags < 0 || unsafe { libc::fcntl(3, libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
         return None;

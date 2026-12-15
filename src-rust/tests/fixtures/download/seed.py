@@ -24,7 +24,7 @@ def environment(home):
     env['PATH'] = str(home / 'bin') + os.pathsep + os.environ['PATH']
     # 强杀不会运行宿主的析构；残余会话 socket 随临时 HOME 一起清理。
     env['TMPDIR'] = str(home / '.tmp')
-    for name in ('SSMT4_PROTON_SOCKET', 'SSMT4_DESKTOP_PORT', 'SSMT4_WORKTREE_RESOURCES'):
+    for name in ('SSMT4_DOWNLOAD_SOCKET', 'SSMT4_DESKTOP_PORT', 'SSMT4_WORKTREE_RESOURCES'):
         env.pop(name, None)
     return env
 
@@ -96,17 +96,18 @@ def write_source(home, kind):
     resources.mkdir(parents=True)
     # 首次启动会扫描整个资源根；须在第一个助手运行前写完三种来源。
     # 只给旧 WineHQ 家族显式标记 source，其余省略字段以覆盖旧版 binary 默认值。
-    sections = ['version=1']
+    # 空附件列表避免联网；真正的下载仍由有效期内的缓存指向回环 HTTP 夹具。
+    sections = ['version=1', '[api]', "github_releases='https://component.invalid/repos'"]
     for family in families(kind):
         policy = "package_type='source'\n" if family == 'fixture-winehq' else ''
-        sections.append(f"[[sources]]\nid='{family}'\nname='{SOURCES[family]}'\n{policy}[sources.assets]")
+        sections.append(f"[[sources]]\nid='{family}'\nname='{SOURCES[family]}'\nprovider='github_releases'\nrepo='fixture/{family}'\n{policy}[sources.assets]")
     (resources / 'sources.toml').write_text('\n'.join(sections) + '\n')
 
 
 def seed_kind(binary, home, catalog):
     kind, items = catalog
     root = home / '.SSMT4-Linux'
-    # 让真实助手先读取活动清单并发布带指纹的空目录；清单不配置远端仓库。
+    # 让真实助手先读取活动清单并发布带指纹的空目录；空附件列表不请求上游。
     subprocess.run([binary, 'ui-' + kind, 'remote'], cwd=home, env=environment(home),
                    stdout=subprocess.PIPE, check=True, timeout=15)
     snapshot = read_snapshot(root, kind)

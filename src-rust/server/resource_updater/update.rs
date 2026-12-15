@@ -21,17 +21,17 @@ pub(super) trait Publisher {
 
 /// 本地总索引缺失属于账本异常。新登记的子项可以在本轮首次发布。
 /// 总索引最后提交，未完成的子清单不能因此被标为已更新。
-pub(super) fn apply(source: &impl Source, store: &mut impl Publisher) -> io::Result<()> {
+pub(super) fn apply(source: &impl Source, store: &mut impl Publisher, extra: usize) -> io::Result<()> {
     progress::current("resource");
     let local = store.version(INDEX)?.ok_or_else(|| invalid("本地账本缺少总索引版本"))?;
-    // 低版总索引和同版显式列表不会触碰任何子项。
+    // 只有较旧的总索引不再提供可用路径。
     let Some(snapshot) = fetch_index(source, local)? else {
-        progress::manifests(1);
+        progress::manifests(1 + extra);
         progress::finished("resource", Some(local));
         return Ok(());
     };
     let index = &snapshot.index;
-    progress::manifests(1 + index.files.len());
+    progress::manifests(1 + extra + index.files.len());
     // 每项分别提交。中途失败时，下次仍能以原总索引版本继续比较剩余项。
     for path in &index.files {
         let name = child_id(path)?;
@@ -184,7 +184,7 @@ mod tests {
             Reply::header(VKD3D, 4),
         ]);
         let mut local = Local::new(&[(INDEX, 2), (PROTON, 1), (DXVK, 3), (VKD3D, 5)]);
-        apply(&source, &mut local)?;
+        apply(&source, &mut local, 0)?;
         source.assert_consumed();
         assert_eq!(local.published, [(PROTON.to_owned(), CHILD_FOUR.to_vec()), (INDEX.to_owned(), THROUGH_VKD3D.to_vec())]);
         assert_eq!(local.version(PROTON)?, Some(Legacy(4)));
@@ -209,7 +209,7 @@ mod tests {
         ]);
         let mut local = Local::new(&[]);
         local.versions.extend([INDEX, PROTON, DXVK].map(|path| (path.to_owned(), SemVer([1, 9, 0]))));
-        apply(&source, &mut local)?;
+        apply(&source, &mut local, 0)?;
         source.assert_consumed();
         assert_eq!(local.published, [(PROTON.to_owned(), proton.to_vec()), (INDEX.to_owned(), index.to_vec())]);
         assert_eq!(local.version(PROTON)?, Some(SemVer([1, 10, 0])));
@@ -223,7 +223,7 @@ mod tests {
         let source =
             Remote::new([Reply::header(INDEX, 3), Reply::body(INDEX, NEW_INDEX), Reply::header(NEW, 0), Reply::body(NEW, CHILD_ZERO)]);
         let mut local = Local::new(&[(INDEX, 2)]);
-        apply(&source, &mut local)?;
+        apply(&source, &mut local, 0)?;
         source.assert_consumed();
         let child_version = local.version(NEW)?;
         assert_eq!(child_version, Some(Legacy(0)));
@@ -243,7 +243,7 @@ mod tests {
         ]);
         let mut local = Local::new(&[(INDEX, 2), (PROTON, 1), (DXVK, 3)]);
         // 两个候选都可解析，后者正文版本不同会保留先前独立提交。
-        let error = apply(&source, &mut local).unwrap_err();
+        let error = apply(&source, &mut local, 0).unwrap_err();
         assert!(error.to_string().contains(DXVK));
         source.assert_consumed();
         assert_eq!(local.published, [(PROTON.to_owned(), CHILD_FOUR.to_vec())]);
@@ -261,7 +261,7 @@ mod tests {
         let source =
             Remote::new([Reply::header(INDEX, 3), Reply::body(INDEX, NEW_INDEX), Reply::header(NEW, 1), Reply::body(NEW, malformed)]);
         let mut local = Local::new(&[(INDEX, 2)]);
-        assert!(apply(&source, &mut local).is_err());
+        assert!(apply(&source, &mut local, 0).is_err());
         source.assert_consumed();
         assert!(local.published.is_empty());
         assert_eq!(local.version(NEW)?, None);
@@ -270,13 +270,19 @@ mod tests {
     }
 
     #[test]
-    fn unchanged_index_skips_all_children() -> io::Result<()> {
-        // 子项可能高于本地，但未升级的总索引没有打开检查它们的门禁。
-        let source = Remote::new([Reply::header(INDEX, 2)]);
-        let mut local = Local::new(&[(INDEX, 2), (PROTON, 1)]);
-        apply(&source, &mut local)?;
+    fn unchanged_explicit_index_allows_registered_upgrades_only() -> io::Result<()> {
+        // 来源没有树接口，显式列表中的老条目仍能升级，新条目必须等待索引升版。
+        let source = Remote::new([
+            Reply::header(INDEX, 3),
+            Reply::body(INDEX, THROUGH_DXVK),
+            Reply::header(PROTON, 4),
+            Reply::body(PROTON, CHILD_FOUR),
+        ]);
+        let mut local = Local::new(&[(INDEX, 3), (PROTON, 1)]);
+        apply(&source, &mut local, 0)?;
         source.assert_consumed();
-        assert!(local.published.is_empty());
+        assert_eq!(local.published, [(PROTON.to_owned(), CHILD_FOUR.to_vec())]);
+        assert_eq!(local.version(INDEX)?, Some(Legacy(3)));
         Ok(())
     }
 }

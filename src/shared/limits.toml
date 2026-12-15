@@ -1,0 +1,10 @@
+[ranges]
+activeTasks = { min = 1, max = 64, default = 3 }
+connections = { min = 1, max = 64, default = 8 }
+perFile = { min = 1, max = 8, default = 4 }
+networkTimeoutSeconds = { min = 1, max = 120, default = 12 }
+
+# 带宽按十进制字符串跨进程传递，避免 JavaScript 丢失 u64 精度。
+[globalBytesPerSecond]
+max = "18446744073709551615"
+default = "0"

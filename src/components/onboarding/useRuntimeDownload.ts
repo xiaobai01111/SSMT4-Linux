@@ -12,7 +12,8 @@ const failures = {
 } as const
 type TaskAction = keyof typeof failures
 
-export function useRuntimeDownload(bridge: Downloads | undefined, rescanProton: () => Promise<void>, t: UiTranslator) {
+export function useRuntimeDownload(source: { bridge?: Downloads, component?: string }, rescan: () => Promise<void>, t: UiTranslator) {
+  const { bridge, component } = source
   const task = shallowRef<DownloadJob>()
   const error = ref('')
   const pending = ref(false)
@@ -42,7 +43,7 @@ export function useRuntimeDownload(bridge: Downloads | undefined, rescanProton: 
       task.value = result
       error.value = ''
       // 直接重扫本机版本库，不走受 pending 限制的“重新检查本机”按钮。
-      if (result.phase === 'complete') await rescanProton()
+      if (result.phase === 'complete') await rescan()
       if (running.value) timer = window.setTimeout(refresh, 1_000)
     } catch (cause) {
       if (!closed) recordFailure(action, cause, fallback)
@@ -60,11 +61,11 @@ export function useRuntimeDownload(bridge: Downloads | undefined, rescanProton: 
   function resume() {
     // 暂停不会自动恢复传输；只有用户明确选择继续才会走这个入口。
     const current = task.value
-    if (bridge && current?.phase === 'paused') return command('change', () => bridge.resume(current.jobId))
+    if (bridge && current?.actions?.includes('resume')) return command('change', () => bridge.resume(current.jobId))
   }
 
   function enqueue(releaseId: string) {
-    if (bridge && !tracked.value) return command('change', () => bridge.enqueue('proton', releaseId))
+    if (bridge && component && !tracked.value) return command('change', () => bridge.enqueue(component, releaseId))
   }
 
   return { task, error, pending, tracked, running, enqueue, refresh, resume }

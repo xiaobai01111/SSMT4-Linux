@@ -223,8 +223,8 @@ fn release_in_user() -> io::Result<()> {
     let found = scan(&cache, &config)?;
     let setup = found.entries.iter().find(|item| item.path.ends_with("setup.exe")).expect("已核验的原始安装器");
     let request = CacheRelease::for_test(&cache, setup, true)?;
-    let games = Service::for_user()?;
     let manager = DownloadManager::new().map_err(io::Error::other)?;
+    let games = Service::for_user(&manager)?;
     let release = || games.cache_release(&manager, &cache, &request);
     // 独立向导持有同一 flock 时，
     // 宿主即使看到父任务终态也不能回收正文。

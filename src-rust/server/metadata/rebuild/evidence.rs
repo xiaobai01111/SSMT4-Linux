@@ -27,6 +27,7 @@ impl<'a> Evidence<'a> {
         self.originals.contains_key(&(kind, key))
     }
 
+    // 恢复行为只验证此项目所属的数据领域。
     pub fn verify(&self, row: &Row, action: &str) -> io::Result<Proof> {
         match row.kind.as_str() {
             PROFILE => self.profile(row, action),
@@ -38,11 +39,11 @@ impl<'a> Evidence<'a> {
 
     fn profile(&self, row: &Row, action: &str) -> io::Result<Proof> {
         if action == "restore" {
-            return self.trusted(row).map(|value| profile(&value));
+            return self.trusted(row).and_then(|value| profile(&value));
         }
         // 无可信代次时只展示同一行的已核验源配置，不借相似游戏的版本填空。
         let original = self.originals.get(&(PROFILE, row.key.as_str()));
-        Ok(original.map(|item| profile(&item.value)).unwrap_or_default())
+        Ok(original.map(|item| profile(&item.value)).transpose()?.unwrap_or_default())
     }
 
     fn binding(&self, row: &Row, action: &str) -> io::Result<Proof> {
@@ -85,27 +86,31 @@ fn import(item: &Item) -> io::Result<Proof> {
     Ok(Proof { installation: directory_imports::required_installation(item)?, runtime_refs: Vec::new() })
 }
 
-fn profile(value: &Value) -> Proof {
-    let runtime = &value["profile"]["runtime"];
-    // 原生启动忽略全部兼容组件设置，即使旧配置还保存以前用过的版本。
-    if runtime["mode"] == "native" {
-        return Proof::default();
+fn profile(value: &Value) -> io::Result<Proof> {
+    use crate::server::{game_launch::profile::RuntimeMode, proton::Kind};
+    let saved = &value["profile"];
+    let runtime = &saved["runtime"];
+    if RuntimeMode::from_profile(saved) == RuntimeMode::Native {
+        return Ok(Proof::default());
     }
-    let runtime_refs = [("proton", "Proton"), ("dxvk", "DXVK"), ("vkd3d", "VKD3D")]
-        .into_iter()
-        .filter_map(|(kind, label)| runtime_version(kind, runtime[kind]["version"].as_str()?).map(|version| format!("{label}: {version}")))
+    let runtime_refs = Kind::all()?
+        .filter_map(|kind| {
+            let version = runtime[kind.id()]["version"].as_str()?;
+            runtime_version(kind, version).map(|version| format!("{}: {version}", kind.label()))
+        })
         .collect();
-    Proof { installation: None, runtime_refs }
+    Ok(Proof { installation: None, runtime_refs })
 }
 
-fn runtime_version<'a>(kind: &str, version: &'a str) -> Option<&'a str> {
+fn runtime_version(kind: crate::server::proton::Kind, version: &str) -> Option<&str> {
     // 仅展示显式选择；默认、内置和禁用不表示另外安装一个依赖。
-    match version {
-        "ge" | "experimental" if kind == "proton" => Some(version),
-        "custom" if kind == "proton" => Some("自定义目录"),
-        mode if mode.starts_with("path:") => Some("外部登记"),
-        mode => mode.strip_prefix("local:").filter(|id| public_version(id)),
+    if let Some(choice) = kind.legacy_choices().get(version) {
+        return Some(&choice.label);
     }
+    if version.starts_with("path:") {
+        return Some("外部登记");
+    }
+    version.strip_prefix("local:").filter(|id| public_version(id))
 }
 
 fn public_version(id: &str) -> bool {

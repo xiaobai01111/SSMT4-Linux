@@ -23,12 +23,8 @@ struct Record<T> {
     row: T,
 }
 
-pub(super) fn name(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Proton => "proton-installation.json",
-        Kind::Dxvk => "dxvk-installation.json",
-        Kind::Vkd3d => "vkd3d-installation.json",
-    }
+pub(super) fn name(kind: Kind) -> String {
+    format!("{}-installation.json", kind.id())
 }
 
 fn removal_token(name: &str) -> bool {
@@ -83,9 +79,9 @@ pub(crate) fn check_relocation(data: &Path) -> io::Result<()> {
     let Some(dir) = optional(existing(data))? else {
         return Ok(());
     };
-    for kind in [Kind::Proton, Kind::Dxvk, Kind::Vkd3d] {
+    for kind in Kind::all()? {
         if let Some(row) = read_intent(&dir, kind)? {
-            return Err(io::Error::other(format!("请先在原主目录恢复组件操作：{}/{}", kind.directory(), row.id)));
+            return Err(io::Error::other(format!("请先在原主目录恢复组件操作：{}/{}", kind.id(), row.id)));
         }
     }
     Ok(())
@@ -164,7 +160,7 @@ impl Journal {
     /// 后续同步失败仍可根据持久行安全重放。
     pub(super) fn clear(&self, row: &Row) -> io::Result<()> {
         self.require(Some(row))?;
-        task_cache::remove_at(&self.dir, name(self.kind))?;
+        task_cache::remove_at(&self.dir, &name(self.kind))?;
         self.attached()
     }
 }

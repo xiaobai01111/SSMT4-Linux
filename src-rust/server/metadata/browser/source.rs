@@ -4,15 +4,15 @@
 use super::{
     PROFILE_PLAN, RECOVERY_ORIGIN, SOURCE_RECHECK, UNAVAILABLE, UNOBSERVED, capture,
     command::check_session,
-    identity::{Endpoint, Live, Origin, Profile, store},
+    identity::{Endpoint, Live, Origin, Profile, indexed_source, store},
     observation::{self, SourceStatus, SourceUpdate},
-    payload::{Records, bad_record, read_json, role_read_failed},
+    payload::{Records, bad_record, read_failure, read_json},
     projection::Projection,
     rebuild, unavailable,
 };
 use crate::server::{
-    filesystem::{UserDirs, locations},
-    metadata::{fixed::Store, scan, session, sql, witness::ObjectDirectory},
+    filesystem::locations,
+    metadata::{fixed::Store, objects, scan, session, sql, witness::ObjectDirectory},
 };
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -32,14 +32,13 @@ pub(in crate::server::metadata) fn command(args: &[&str], input: impl Read) -> V
 
 fn run(args: &[&str], input: impl Read) -> io::Result<Value> {
     let [action, id, digest, report_id] = args else { return Err(bad_record()) };
-    if uuid::Uuid::parse_str(id).is_err() || ![digest, report_id].into_iter().all(|value| valid_digest(value)) {
+    if uuid::Uuid::parse_str(id).is_err() || ![digest, report_id].into_iter().all(|value| objects::valid(value)) {
         return Err(bad_record());
     }
     // 共享租约固定本轮布局，不尝试夺取正在使用的 Chromium 档案。
     let _lease = locations::storage_session(false)?;
     let mut store = store()?;
-    let dirs = UserDirs::current()?;
-    let profile = Profile::active(&dirs.data_dir(), &dirs.open_data_dir()?)?;
+    let profile = Profile::current(&store)?;
     // 公开摘要不是 URL：只反查实际登记、经过规范校验的地址。
     let catalog = observation::origins(&store.db)?;
     let origin =
@@ -48,9 +47,21 @@ fn run(args: &[&str], input: impl Read) -> io::Result<Value> {
     Target { live, report_id }.reply(&mut store, action, input)
 }
 
-// 页面参数只允许规范的小写摘要；不能把任意字符串带入来源或报告查找。
-fn valid_digest(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+// 展示复查入口与执行核验使用同一条规则。旧原因只在此处解释，不根据界面文案推断资格。
+pub(in crate::server::metadata) fn review_source(row: &Value) -> Option<(&str, &'static str)> {
+    // 已有回执的行仍可参与同一来源的只读核对。展示层另行排除其独立按钮，核对不结算回执。
+    if row["source"] != "trusted" || row["generation"].as_i64()? < 1 {
+        return None;
+    }
+    let (digest, _) = indexed_source(row["kind"].as_str()?, row["key"].as_str()?).ok()?;
+    let reason = match (row["state"].as_str()?, row["reason"].as_str()?) {
+        ("runtime-pending", UNOBSERVED) => UNOBSERVED,
+        ("runtime-pending", SOURCE_RECHECK) => SOURCE_RECHECK,
+        ("runtime-pending", UNAVAILABLE) => "dataRecovery.reason.browserSourceNeedsRecheck",
+        ("unavailable", reason) => read_failure(reason)?,
+        _ => return None,
+    };
+    Some((digest, reason))
 }
 
 struct Target<'a> {
@@ -124,25 +135,18 @@ impl Target<'_> {
     }
 
     fn matches(&self, row: &Value, status: &SourceStatus) -> bool {
-        // 兼容升级前使用的通用缺测文案，仍要求本轮确实未观测。
-        let origin = self.live.endpoint.origin;
-        let (Some(kind), Some(key), Some(generation), Some(reason)) =
-            (row["kind"].as_str(), row["key"].as_str(), row["generation"].as_i64(), row["reason"].as_str())
-        else {
-            return false;
-        };
-        if row["source"] != "trusted" || generation < 1 || origin.indexed_role(kind, key).is_err() {
-            return false;
-        }
-        match status {
-            SourceStatus::Unobserved => row["state"] == "runtime-pending" && matches!(reason, UNOBSERVED | SOURCE_RECHECK | UNAVAILABLE),
-            SourceStatus::Partial => row["state"] == "unavailable" && role_read_failed(reason),
-            SourceStatus::Ineligible => false,
-        }
+        let Some((digest, _)) = review_source(row) else { return false };
+        // 入口标记本身不能授权读取，仍须匹配实时观测状态及本次已登记的来源。
+        digest == self.live.endpoint.origin.digest
+            && matches!(
+                (status, row["state"].as_str()),
+                (SourceStatus::Unobserved, Some("runtime-pending")) | (SourceStatus::Partial, Some("unavailable"))
+            )
     }
 
     fn publish(&self, store: &mut Store, cached: &Value, mut records: Records) -> io::Result<Value> {
         records.validate()?;
+        super::native::overlay(self.live.endpoint, &mut records)?;
         let Endpoint { origin, profile } = self.live.endpoint;
         // 在线读到整个来源为空时，不能将档案重置解释为全部已确认删除。
         let reset = rebuild::empty_records(&records) && rebuild::has_lost_values(&store.db, profile, Some(origin.address))?;

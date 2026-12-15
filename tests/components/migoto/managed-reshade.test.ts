@@ -2,15 +2,14 @@ import { expect, test, vi } from 'vitest'
 import MigotoPackages from '@/components/settings/migoto/MigotoPackages.vue'
 import MigotoSettings from '@/components/settings/migoto/MigotoSettings.vue'
 import type { DownloadJob } from '@/desktop/bridge'
-import { reshadeAddonSource as reshadeId } from '@/features/mods/migoto'
 import { mountSurface } from '../support/mount'
 import { installed, installStatus } from '../games/fixtures'
-import { action, at, core, desktopDownloads, desktopMigoto, expectFailure, failure, field, job, originalRelease, panel, restoreJobs, row, setValue, snapshot, t, taskId, version, wwmi, wwmiDx12 } from './fixtures'
+import { action, at, hostImporter, reshadeId, core, desktopDownloads, desktopMigoto, expectFailure, failure, field, job, originalRelease, panel, restoreJobs, row, setValue, snapshot, t, taskId, version, wwmi, wwmiDx12 } from './fixtures'
 
 // 固定两个不同摘要：发行清单记录安装器，宿主另行校验从中提取的 DLL。
 const reshade = { version: '6.8.0', size: 4_318_424, sha256: 'e'.repeat(64), runtimeSha256: 'f'.repeat(64) }
 const reshadeRelease = version(reshade.version, reshade)
-const managedWwmi = { ...wwmi, wwmiDx12: { ...wwmiDx12, reshade } }
+const managedWwmi = hostImporter({ ...wwmi, wwmiDx12: { ...wwmiDx12, reshade } })
 
 // 只读部署区内当前资源的状态，避免误匹配上方下载表或其他资源的反馈。
 function resourceStatus(root: ParentNode, label: string) {
@@ -26,7 +25,7 @@ test.each([true, false])('原版部署逐项显示清单冲突、缺件或手动
   // 已下载但摘要不符的包与根本不存在的包是两种不同的部署阻碍。
   migoto.local.mockImplementation(async source => source === wwmiDx12.package ? [{ ...originalRelease, sha256: '0'.repeat(64) }] : [])
   const { root } = await mountSurface(MigotoPackages, { props: { bridge: migoto, mode: 'wwmi-dx12',
-    importer: { ...managedWwmi, taskId, wwmiDx12: managed ? managedWwmi.wwmiDx12 : wwmiDx12 }, bridgeConfigured: true, bridgeModified: false } })
+    importer: hostImporter({ ...managedWwmi, taskId, wwmiDx12: managed ? managedWwmi.wwmiDx12 : wwmiDx12 }), bridgeConfigured: true, bridgeModified: false } })
   await vi.waitFor(() => expect(resourceStatus(root, originalLabel)).toBe(t('migoto.download.componentConflict')))
   expect(resourceStatus(root, reshadeLabel)).toBe(t(managed ? 'migoto.deployment.notDownloaded' : 'migoto.deployment.manualReShade'))
   expect(resourceStatus(root, coreLabel)).toBe(t('migoto.deployment.notDownloaded'))
@@ -38,7 +37,7 @@ test.each([false, true])('WWMI-DX12 下载 ReShade 但不部署（已有原版�
   const migoto = desktopMigoto()
   migoto.local.mockImplementation(async source => originalInstalled && source === wwmiDx12.package ? [originalRelease] : [])
   migoto.releases.mockImplementation(async source => source === wwmiDx12.package ? [originalRelease] : [reshadeRelease])
-  downloads.enqueueMigoto.mockImplementation(async (source, tag) => {
+  downloads.enqueueLoaderRelease.mockImplementation(async (source, tag) => {
     const queued = job(source === reshadeId ? '32' : '31', source, tag)
     rows.active.push(queued)
     return { value: queued }
@@ -50,7 +49,7 @@ test.each([false, true])('WWMI-DX12 下载 ReShade 但不部署（已有原版�
   })
   restoreJobs(pinia)
   const releases = panel(root, 'releases')
-  expect(downloads.enqueueMigoto).not.toHaveBeenCalled()
+  expect(downloads.enqueueLoaderRelease).not.toHaveBeenCalled()
   // 只有原版已有本地收据时，才走单独补装 ReShade 的路径。
   if (originalInstalled) {
     await vi.waitFor(() => expect(row(releases, wwmiDx12.version).textContent).toContain(t('migoto.download.supplementReShadeHint')))
@@ -64,7 +63,7 @@ test.each([false, true])('WWMI-DX12 下载 ReShade 但不部署（已有原版�
   if (!originalInstalled) at<HTMLInputElement>(root, `input[value="${reshadeId}"]`).click()
   await vi.waitFor(() => expect(at(row(releases, reshade.version), 'a').getAttribute('href')).toBe('/downloads?job=32'))
   const expected = originalInstalled ? [] : [[wwmiDx12.package, wwmiDx12.version]]
-  expect(downloads.enqueueMigoto.mock.calls).toEqual([...expected, [reshadeId, reshade.version]])
+  expect(downloads.enqueueLoaderRelease.mock.calls).toEqual([...expected, [reshadeId, reshade.version]])
   expect(migoto.deploy).not.toHaveBeenCalled()
 })
 
@@ -73,7 +72,7 @@ test.each([true, false])('双提交刷新已结算的第二项，只采信本地
   const { rows, downloads } = desktopDownloads([], [complete])
   const migoto = desktopMigoto()
   migoto.releases.mockImplementation(async source => source === reshadeId ? [reshadeRelease] : [originalRelease])
-  downloads.enqueueMigoto.mockImplementation(async (source, tag) => {
+  downloads.enqueueLoaderRelease.mockImplementation(async (source, tag) => {
     if (source === reshadeId) {
       // 历史完成记录不会因 DLL 内容破坏而消失，只有本地 IPC 能识别损坏。
       migoto.local.mockImplementation(async key => key === reshadeId ? (valid ? [reshadeRelease] : failure) : [])
@@ -113,14 +112,14 @@ test('ReShade 校验失败后可查看并重试，发布后需要手动复检', 
   const queued = job('37', reshadeId, reshade.version)
   const failed: DownloadJob = { ...queued, jobId: '36', phase: 'failed', error: 'ReShade64.dll SHA-256 mismatch' }
   const { rows, downloads } = desktopDownloads([], [failed])
-  const migotoCheck = vi.fn().mockResolvedValueOnce({ value: { ready: false, checks: [{ id: 'reshade', status: 'missing' }] } })
+  const loaderCheck = vi.fn().mockResolvedValueOnce({ value: { ready: false, checks: [{ id: 'reshade', status: 'missing' }] } })
     .mockResolvedValueOnce({ value: { ready: true, checks: [] } })
   const read = vi.fn().mockResolvedValue({ value: { launch: { migotoMode: 'wwmi-dx12' } } })
   migoto.releases.mockImplementation(async source => source === reshadeId ? [reshadeRelease] : [originalRelease])
   migoto.local.mockImplementation(async source => source === wwmiDx12.package ? [originalRelease] : [])
-  downloads.enqueueMigoto.mockImplementationOnce(async () => { rows.active = [queued]; return { value: queued } })
+  downloads.enqueueLoaderRelease.mockImplementationOnce(async () => { rows.active = [queued]; return { value: queued } })
   const { root, pinia } = await mountSurface(MigotoSettings, {
-    globals: { ssmt4Desktop: { migoto, downloads, gameProfiles: { read, migotoCheck } } },
+    globals: { ssmt4Desktop: { modManagement: migoto, downloads, gameProfiles: { read, loaderCheck } } },
   })
   const jobs = restoreJobs(pinia)
   const recheck = await vi.waitFor(() => action(root, 'migoto.check.recheck'))
@@ -156,10 +155,11 @@ test('ReShade 校验失败后可查看并重试，发布后需要手动复检', 
   await vi.waitFor(() => expect(release().textContent).toContain(t('migoto.download.downloaded')))
   expect(resourceStatus(root, reshadeLabel)).toBe(t('migoto.download.downloaded'))
   expect(root.textContent).toContain(t('migoto.check.componentPublished'))
+  expect(at(root, '.more-options').textContent).toContain(t('migoto.panel.recheck'))
   expect(root.textContent).not.toContain(t('migoto.check.notReady'))
   expect(root.textContent).not.toContain(t('migoto.check.ready'))
-  expect(migotoCheck).toHaveBeenCalledOnce()
-  expect(downloads.enqueueMigoto).toHaveBeenCalledExactlyOnceWith(reshadeId, reshade.version)
+  expect(loaderCheck).toHaveBeenCalledOnce()
+  expect(downloads.enqueueLoaderRelease).toHaveBeenCalledExactlyOnceWith(reshadeId, reshade.version)
 
   // 只有用户主动复检后，才允许显示新的就绪结论。
   recheck.click()
@@ -187,7 +187,7 @@ test('已下载的原版只在明确部署后启用取消，取消后保留缓�
   const gameStatus = vi.fn().mockResolvedValue({ value: status })
   const read = vi.fn().mockResolvedValue({ value: { launch: { migotoMode: 'wwmi-dx12' } } })
   const { root } = await mountSurface(MigotoSettings, {
-    globals: { ssmt4Desktop: { migoto, downloads: { ...downloads, gameStatus }, gameProfiles: { read } } },
+    globals: { ssmt4Desktop: { modManagement: migoto, downloads: { ...downloads, gameStatus }, gameProfiles: { read } } },
   })
   const panelEl = await vi.waitFor(() => at(root, '.deploy-panel'))
   const pick = await vi.waitFor(() => field<HTMLSelectElement>(panelEl, 'migoto.download.package', { importer: wwmi.name }))
@@ -217,5 +217,5 @@ test('已下载的原版只在明确部署后启用取消，取消后保留缓�
     task: taskId, library: dx11.library, importer: wwmi.name, version: dx11.importer,
   })))
   expect(resourceStatus(panelEl, reshadeLabel)).toBeUndefined()
-  expect(downloads.enqueueMigoto).not.toHaveBeenCalled()
+  expect(downloads.enqueueLoaderRelease).not.toHaveBeenCalled()
 })

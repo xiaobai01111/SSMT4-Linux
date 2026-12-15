@@ -1,15 +1,19 @@
 import type { UiTranslator } from '@/composables/useUiText'
 import { handledFailure } from '@/diagnostics/operations'
 import type { IpcFailure, ProtonFamily, ProtonImport, ProtonLibrary, ProtonReply, VersionKind } from '@/desktop/bridge'
-import { errorText, replyValue, versionKindLabel } from '@/desktop/bridge'
+import { errorText, replyValue } from '@/desktop/bridge'
 import { showNotification } from '@/features/feedback/notifications'
+import { versionLibrary } from '@/features/runtime/versionLibraries'
 import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
 
-function runtimeFailureText(reason: unknown, fallback: string, t: UiTranslator) {
+// Rust 返回声明中的显示名和稳定错误码，界面只负责选择提示。
+export function runtimeFailureText(reason: unknown, fallback: string, t: UiTranslator) {
   const reply = (reason instanceof Error ? reason.cause : undefined) as IpcFailure | undefined
   if (reply?.errorCode === 'VERSION_LIBRARY_OPERATION_FAILED') return fallback
   const kind = reply?.errorParams?.kind
-  if (reply?.errorCode === 'VERSION_LIBRARY_BUSY' && typeof kind === 'string') return t('proton.manager.busy', { kind })
+  if (reply?.errorCode === 'VERSION_LIBRARY_BUSY' && typeof kind === 'string') {
+    return t('proton.manager.busy', { kind })
+  }
   return errorText(reason, fallback)
 }
 
@@ -43,16 +47,17 @@ export function useVersionList<T>(read: ((force?: boolean) => Promise<ProtonRepl
 export function useProtonManager(kind: VersionKind) {
   const t = useUiText()
   const desktop = import.meta.client ? window.ssmt4Desktop : undefined
-  const bridge = desktop?.[kind]
-  const proton = kind === 'proton' ? desktop?.proton : undefined
-  const label = versionKindLabel(kind)
+  const bridge = desktop?.versions
+  const component = versionLibrary(kind)
+  const label = component?.label ?? kind
+  const can = (action: NonNullable<typeof component>['actions'][number]) => component?.actions.includes(action) === true
   const unavailable = () => t('proton.manager.operationFailed', { kind: label })
   // 桌面桥仅在 Electron 内存在。浏览器预览不会尝试读写本地目录。
-  const remote = useVersionList<ProtonFamily[]>(bridge?.remote, [], unavailable)
-  const local = useVersionList<ProtonLibrary | null>(bridge?.local, null, unavailable)
+  const remote = useVersionList<ProtonFamily[]>(bridge && can('remote') ? force => bridge.remote(kind, force) : undefined, [], unavailable)
+  const local = useVersionList<ProtonLibrary | null>(bridge && can('local') ? () => bridge.local(kind) : undefined, null, unavailable)
   const tracker = useVersionJobsStore()
-  const jobs = computed(() => tracker.active.filter(job => job.kind === kind))
-  const isSubmitted = (releaseId: string) => tracker.isSubmitted(kind, releaseId)
+  const jobs = computed(() => tracker.active.filter(job => job.kind === component?.storage))
+  const isSubmitted = (releaseId: string) => Boolean(component && tracker.isSubmitted(component.storage, releaseId))
   const errors = computed(() => ({ remote: remote.error.value, local: local.error.value }))
   const loading = computed(() => ({ remote: remote.loading.value, local: local.loading.value }))
   const changing = ref(false)
@@ -77,7 +82,7 @@ export function useProtonManager(kind: VersionKind) {
   }
 
   async function change(action: 'install' | 'remove' | 'forget', target: string) {
-    if (!bridge) return
+    if (!bridge || !can(action)) return
     // 入队不占用本地操作锁；由共享队列按发行版排除正在提交和未结束的任务。
     if (action === 'install') {
       if (changing.value || isSubmitted(target)) return
@@ -87,17 +92,16 @@ export function useProtonManager(kind: VersionKind) {
     }
     // 卸载只改变本地目录，不能删除曾经完成的历史回执。
     return mutate(async () => {
-      const operation = action === 'forget' ? proton?.forget : bridge.remove
-      if (!operation) return
-      await replyValue(operation(target), unavailable())
+      const operation = action === 'forget' ? bridge.forget : bridge.remove
+      await replyValue(operation(kind, target), unavailable())
       await local.refresh()
     })
   }
 
   function importInstalled() {
-    if (!proton) return
+    if (!bridge || !can('import')) return
     return mutate<ProtonImport | null>(async () => {
-      const result = await replyValue(proton.importInstalled(), unavailable())
+      const result = await replyValue(bridge.importInstalled(kind), unavailable())
       if (result) await local.refresh()
       return result
     })
@@ -105,9 +109,9 @@ export function useProtonManager(kind: VersionKind) {
 
   onMounted(() => refresh())
   // 页面在场时才重扫安装目录；离开后由下次挂载读取最终列表。
-  watch(() => tracker.completed[kind], () => void local.refresh())
+  watch(() => component && tracker.completed[component.storage], () => void local.refresh())
   return {
-    available: Boolean(bridge), families: remote.data, library: local.data, jobs,
+    available: Boolean(bridge && component), label, can, families: remote.data, library: local.data, jobs,
     errors, loading, changing, working, refresh, change, importInstalled, isSubmitted,
   }
 }

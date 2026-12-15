@@ -4,6 +4,7 @@
 use super::{Record, Service, State, layout, manifest, registry};
 use crate::server::game_install::prefix_launcher::{self, PrefixLauncher};
 use crate::server::game_install::{container_logs, imports};
+use crate::server::game_launch::profile::RuntimeMode;
 use crate::server::proton::DownloadJob;
 use crate::server::resource_updater::game::{InstallRegistration, InstallSource};
 use rusqlite::Connection;
@@ -95,7 +96,7 @@ impl Service {
 // 释放后才计算路径、碰磁盘或读取日志目录。
 struct Known {
     installed: Option<registry::Installed>,
-    imported: Option<imports::Binding>,
+    imported: Option<(imports::Binding, RuntimeMode)>,
     external_update: Option<super::external_update::Summary>,
     repair: Option<super::external_update::repair::Summary>,
     activity: Activity,
@@ -110,6 +111,14 @@ impl Known {
         let registered_id = registered_task(installed.as_ref(), imported.as_ref());
         let activity = Activity::capture((state, db), game, registered_id)?;
         let external_update = state.external_updates.summary(db, game, imported.as_ref())?;
+        // 捕获配置和登记后再释放锁；离线检查与执行权限探测留到锁外。
+        let imported = match imported {
+            Some(row) => {
+                let mode = row.saved_mode(db, game)?;
+                Some((row, mode))
+            }
+            None => None,
+        };
         let repair =
             installed.as_ref().map(|row| super::external_update::repair::summary(db, row, &state.external_updates)).transpose()?.flatten();
         Ok(Self { installed, imported, activity, external_update, repair, maintenance: state.maintenance.report(game) })
@@ -168,7 +177,7 @@ impl Service {
         let container_logs = log_location(activity.log_job, &mut error);
         let (job, pending_location) = activity.pending_location()?.unzip();
         let installed = installed.map(|record| self.install_location(record, &source, &mut error)).transpose()?;
-        let imported = imported.map(|record| record.status()).transpose()?;
+        let imported = imported.map(|(record, mode)| record.status(mode)).transpose()?;
         let (options, import_channels) = source_options(source, game, &mut error);
         Ok(GameStatus {
             game_id: game.into(),

@@ -1,4 +1,4 @@
-//! v1 和 v2 共用归属头。v1 的全局 locale 和游戏 directory 分别改名，其余键保持原值。
+//! v3 改用 TOML，v2 的字段名与取值保持不变。v1 的全局 locale 和游戏 directory 分别改名，其余键保持原值。
 
 use super::{INSTALL_DIR, LANGUAGE, Scope, Settings, VERSION, invalid};
 use std::{collections::btree_map::Entry, io};
@@ -23,7 +23,8 @@ fn rename_key(fields: &mut Settings, old: &str, new: &str) -> io::Result<()> {
 pub(super) fn upgrade(scope: Scope<'_>, fields: &mut Settings) -> io::Result<bool> {
     let version = fields.remove("version");
     match version.as_deref() {
-        Some(VERSION) => Ok(false),
+        // 读取现有 v2 文件不能触发写入。下次保存实际编辑时统一写为 TOML。
+        Some(VERSION | "2") => Ok(false),
         Some("1") => {
             let (old, new) = match scope {
                 Scope::Global => ("locale", LANGUAGE),

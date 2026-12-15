@@ -35,8 +35,6 @@ use std::{
 };
 use store::Store;
 
-const KINDS: [Kind; 3] = [Kind::Proton, Kind::Dxvk, Kind::Vkd3d];
-
 // 执行器独占每类的槽，只有它需要工作路径与未公开的附件信息。
 #[derive(Serialize, serde::Deserialize)]
 struct Job {
@@ -79,7 +77,7 @@ pub(super) struct Center<'a> {
     closing: AtomicBool,
     wake: Condvar,
     progress: Mutex<HashMap<i64, worker::LocalProgress>>,
-    replayed: [bool; 3],
+    replayed: Vec<(Kind, bool)>,
 }
 
 /// 截断到有效 UTF-8 边界，单个诊断或上游名称不会耗尽协议帧。
@@ -91,16 +89,13 @@ impl<'a> Center<'a> {
     pub(super) fn attach(manager: &'a DownloadManager) -> io::Result<Self> {
         // 启动重放不能持任务账本锁。遭遇独立 CLI 持锁时，
         // 交给相应 worker 延迟到领单前完成。
-        let mut replayed = [false; 3];
-        for (ready, kind) in replayed.iter_mut().zip(KINDS) {
-            *ready = scheduling::try_replay(kind)?;
-        }
+        let replayed = Kind::all()?.map(|kind| scheduling::try_replay(kind).map(|ready| (kind, ready))).collect::<io::Result<_>>()?;
         let mut store = Store::for_user()?;
         store.recover_remote_mods(remote_mod::INTERRUPTED)?;
         Ok(Self {
             manager,
             cache: crate::server::cache_management::Host::configured(),
-            games: Service::for_user()?,
+            games: Service::for_user(manager)?,
             replayed,
             store: Mutex::new(store),
             closing: AtomicBool::new(false),
@@ -112,10 +107,6 @@ impl<'a> Center<'a> {
     // 锁异常不能当作空账本，否则接单方可能重复提交已有意图。
     fn ledger(&self) -> io::Result<MutexGuard<'_, Store>> {
         self.store.lock().map_err(|_| io::Error::other("任务账本状态锁异常"))
-    }
-
-    fn component_worker(&self, index: usize) -> impl FnOnce() -> io::Result<()> + '_ {
-        move || self.run_worker(KINDS[index], self.replayed[index])
     }
 
     // 这些执行槽不参与兼容层类别锁；向导等待、缓存清理和资源包下载互不阻塞。
@@ -131,7 +122,7 @@ impl<'a> Center<'a> {
     pub(super) fn serve<T>(&self, run: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
         thread::scope(|scope| {
             // 线程数只依赖组件类别，与连接数或队列长度无关。
-            let workers = std::array::from_fn::<_, 3, _>(|i| scope.spawn(self.component_worker(i)));
+            let workers: Vec<_> = self.replayed.iter().map(|&(kind, ready)| scope.spawn(move || self.run_worker(kind, ready))).collect();
             let business = self.business_workers(scope);
             let games = self.game_workers(scope);
             // 回调停止接单并唤醒空闲线程；这里等待所有不可取消的安装发布。
@@ -169,10 +160,10 @@ impl<'a> Center<'a> {
 
     pub(super) fn lookup(&self, id: i64) -> io::Result<DownloadJob> {
         // 活动记录各自维护；封存后都从同一历史表读取。
-        let mut row = match self.games.active_job(id)? {
-            Some(game) => game,
-            None => self.other_job(id)?,
-        };
+        if let Some(game) = self.games.active_job(id)? {
+            return Ok(game);
+        }
+        let mut row = self.other_job(id)?;
         self.ledger()?.history(&mut row)?;
         Ok(row)
     }

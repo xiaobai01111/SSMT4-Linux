@@ -1,12 +1,13 @@
 import { fileURLToPath } from 'node:url'
 import vue from '@vitejs/plugin-vue'
 import { defineConfig } from 'vitest/config'
+import { runtimeBuildData } from './src/shared/toml.ts'
 
 export default defineConfig({
   plugins: [vue()],
   resolve: { alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) } },
   // 组件用例模拟 Electron 客户端；这里不会改变 Nuxt 构建的客户端标记。
-  define: { 'import.meta.client': 'true' },
+  define: { 'import.meta.client': 'true', __SSMT4_RUNTIME__: runtimeBuildData() },
   test: {
     // 保留 Electron 的 Node 测试入口，只在 DOM 环境执行组件用例。
     include: ['tests/components/**/*.test.ts'],

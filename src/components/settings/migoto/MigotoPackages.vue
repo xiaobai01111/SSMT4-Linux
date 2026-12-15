@@ -6,13 +6,14 @@ import 'daisyui/components/loading.css'
 import 'daisyui/components/select.css'
 import 'daisyui/components/status.css'
 import 'daisyui/components/table.css'
+import MigotoDialog from './MigotoDialog.vue'
 import AppIcon from '@/components/icons/AppIcon.vue'
 import { handledFailure } from '@/diagnostics/operations'
 import type { DownloadJob } from '@/desktop/bridge'
-import { reshadeAddonSource, type MigotoBridge, type MigotoDeployment, type MigotoSnapshot, type MigotoVersion } from '@/features/mods/migoto'
+import type { MigotoBridge, MigotoDependency, MigotoDeployment, MigotoSnapshot, MigotoVersion } from '@/features/mods/migoto'
 import { formatBytes, jobPhaseKey } from '@/features/downloads/jobs'
-import type { MigotoMode } from '@/features/games/launch'
-import { isMigotoModeAvailable } from '@/features/games/migoto'
+import { loaderFor, loaderIds, loaderPolicy, type MigotoMode } from '@/features/games/launch'
+import { migotoCapability, migotoDeployed } from '@/features/games/migoto'
 import { protonReleaseDate as releaseDate } from '@/features/runtime/proton'
 import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
 
@@ -28,60 +29,61 @@ const props = defineProps<{
   localPathsModified?: boolean
   deployTargetIssue?: string
   allowLocate?: boolean
+  locked?: boolean
+  gameDirectory?: string
 }>()
 const emit = defineEmits<{
   deploy: [mode: MigotoMode, packages: MigotoDeployment]
   undeploy: [mode: MigotoMode]
+  install: []
   locate: [target: LocateTarget]
 }>()
 
 const t = useUiText()
 const jobs = useVersionJobsStore()
 const id = useId()
-const core = 'xxmi-libs'
 const kinds = ['local', 'releases'] as const
 type Kind = typeof kinds[number]
 type List = { rows?: MigotoVersion[], error?: string }
 
 const states = shallowReactive(new Map<string, Record<Kind, List>>())
 const panelOpen = reactive<Record<Kind, boolean>>({ local: false, releases: false })
-const sourceBox = useTemplateRef<HTMLElement>('sourceBox')
+const versionDialog = useTemplateRef<InstanceType<typeof MigotoDialog>>('versionDialog')
+const deploymentDialog = useTemplateRef<InstanceType<typeof MigotoDialog>>('deploymentDialog')
 
 const tasks = computed(() => {
   const rows = new Map<string, DownloadJob>()
-  for (const job of jobs.active) if (job.kind === 'migoto') rows.set(job.releaseId, job)
+  for (const job of jobs.active) if (job.kind === 'migoto' && 'releaseId' in job) rows.set(job.releaseId, job)
   return rows
 })
 
-const adapter = computed(() => props.importer.dx12?.adapter)
-const component = computed(() => props.importer.dx12?.package)
-const original = computed(() => props.importer.wwmiDx12)
-const reshade = computed(() => original.value?.reshade)
-const managedWwmi = computed(() => props.mode === 'wwmi-dx12' && reshade.value ? original.value : undefined)
-const dx11 = computed(() => props.mode === 'dx11')
-const modeAvailable = computed(() => isMigotoModeAvailable(props.mode, props.importer))
+const capability = computed(() => migotoCapability(props.mode, props.importer))
+const dependencies = computed(() => capability.value?.dependencies ?? [])
+const presentation = (role: string) => loaderPolicy.roles[role] ?? {}
+const dx11 = computed(() => loaderFor(props.mode).protocol === 'importer')
+const modeAvailable = computed(() => !!capability.value)
 const game = computed(() => `${props.importer.gameId}:${props.importer.id}`)
 const selection = shallowRef<{ game: string, id: string }>()
 
-const importerLabel = computed(() => t('migoto.download.package', { importer: props.importer.name }))
-const sourceOptions = computed(() => {
-  const mode = props.mode
-  if (mode === 'dx11') return [
-    { id: core, label: t('migoto.download.libraries') },
-    { id: props.importer.id, label: importerLabel.value },
-  ]
-  if (mode === 'wwmi-dx12') return original.value ? [
-    { id: original.value.package, label: t('migoto.download.wwmiDx12Original') },
-    ...(reshade.value ? [{ id: reshadeAddonSource, label: t('migoto.download.reshadeAddon') }] : []),
-    { id: props.importer.id, label: importerLabel.value },
-  ] : []
-  const registeredAdapter = adapter.value
-  if (mode === 'zzmidx12' && registeredAdapter?.id !== mode) return []
-  const options: { id: string, label: string }[] = component.value ? [{ id: component.value, label: 'ProjectBunny' }] : []
-  if (mode === 'zzmidx12' && registeredAdapter)
-    options.push({ id: registeredAdapter.id, label: t('migoto.download.package', { importer: 'ZZMIDX12' }) })
-  return options
-})
+// 名称和手动来源来自依赖声明。来源仍由后端核对，界面只展示凭据与操作。
+function resourceName({ role, source }: MigotoDependency) {
+  const { label, labelFrom, literal } = presentation(role)
+  if (literal) return literal
+  if (labelFrom === 'source') {
+    const id = loaderIds.find(item => loaderFor(item).source === source)
+    if (id) return loaderFor(id).tool
+  }
+  const name = labelFrom === 'loader' ? loaderFor(props.mode).tool : props.importer.name
+  return label ? t(label, { importer: name }) : name
+}
+
+function localPath(role: string) {
+  const option = presentation(role).option
+  return option ? props.importer.options[option]?.trim() : undefined
+}
+
+const sourceOptions = computed(() => dependencies.value.flatMap(dependency => dependency.source
+  ? [{ id: dependency.source, label: resourceName(dependency), dependency }] : []))
 
 const sourceOption = computed(() => {
   const options = sourceOptions.value
@@ -89,55 +91,56 @@ const sourceOption = computed(() => {
   return (selected?.game === game.value ? options.find(option => option.id === selected.id) : undefined) ?? options[0]
 })
 const source = computed(() => sourceOption.value?.id)
-const activeAdapter = computed(() => source.value === adapter.value?.id ? adapter.value : undefined)
-const activeOriginal = computed(() => source.value === original.value?.package ? original.value : undefined)
-const activePin = computed(() => activeOriginal.value ?? (source.value === reshadeAddonSource ? reshade.value : undefined))
-const activeComponent = computed(() => !!source.value && source.value === component.value)
-const managed = computed(() => activeComponent.value || !!activePin.value)
-const pinnedVersion = computed(() => activePin.value?.version ?? (activeComponent.value ? props.importer.dx12?.version : activeAdapter.value?.version))
+const selected = computed(() => sourceOption.value?.dependency)
+const selectedInfo = computed(() => selected.value ? presentation(selected.value.role) : {})
+const releaseHint = computed(() => selectedInfo.value.releaseHint)
+const activePin = computed(() => selected.value?.sha256 ? selected.value : undefined)
+const managed = computed(() => selectedInfo.value.pinned || !!activePin.value)
+const pinnedVersion = computed(() => selected.value?.version)
 const active = computed(() => source.value ? states.get(source.value) : undefined)
 const downloaded = computed(() => new Map(active.value?.local.rows?.map(item => [item.version, item])))
 const taskFor = (version: string) => tasks.value.get(`${source.value}:${version}`)
-const managedWwmiPin = computed(() => Boolean(managedWwmi.value && activePin.value))
+const showTaskDetails = computed(() => Boolean(activePin.value && dependencies.value.some(item => item.source && presentation(item.role).activity)))
 
 function latestFailure(matches: (releaseId: string) => boolean) {
   // 账本按任务号倒序；新尝试取消后，不应重新冒出更早的失败。
-  const latest = jobs.history.find(job => job.kind === 'migoto' && matches(job.releaseId))
+  const latest = jobs.history.find(job => job.kind === 'migoto' && 'releaseId' in job && matches(job.releaseId))
   if (latest?.phase === 'failed') return latest
 }
 
-const failedTask = computed(() => managedWwmiPin.value && latestFailure(id => id === `${source.value}:${pinnedVersion.value}`))
+const failedTask = computed(() => showTaskDetails.value && latestFailure(id => id === `${source.value}:${pinnedVersion.value}`))
 let alive = true
 const selections = ref<MigotoDeployment>({ library: '', importer: '' })
 const manual = '@local'
 
 const localSources = computed(() => sourceOptions.value.map(option => option.id))
-const deployed = computed(() => props.mode === 'dx11' ? Boolean(props.importer.deployment) : Boolean(props.importer.dx12Deployments?.includes(props.mode)))
-const choices = computed(() => {
-  const rows = []
-  const { options, id } = props.importer
-  if (dx11.value) rows.push({
-    key: 'library' as const, source: core, name: t('migoto.download.libraries'), rows: states.get(core)?.local.rows, local: !!options.libraryDirectory.trim(),
-  })
-  if (dx11.value || props.mode === 'wwmi-dx12') rows.push({
-    key: 'importer' as const, source: id, name: importerLabel.value, rows: states.get(id)?.local.rows, local: !!options.packageDirectory.trim(),
-  })
-  return rows
-})
+const deployed = computed(() => migotoDeployed(props.mode, props.importer))
+const stale = computed(() => props.importer.staleDeployments?.includes(props.mode))
 
-function cached(sourceId: string, pin: { version: string, size?: number, sha256?: string }) {
+// 可选版本与固定包分开。没有来源的依赖只能使用对应的手动路径。
+const choices = computed(() => dependencies.value.flatMap(item => {
+  const { role, source } = item
+  const key = presentation(role).choice
+  if (!source || !key) return []
+  return [{ key, source, name: resourceName(item), rows: states.get(source)?.local.rows, local: !!localPath(role) }]
+}))
+
+function cached(sourceId: string, pin: MigotoDependency) {
   return states.get(sourceId)?.local.rows?.some(row => row.version === pin.version
     && (pin.size === undefined || (row.size === pin.size && row.sha256 === pin.sha256)))
 }
 
-// 两个固定来源与下载页共用本地收据和任务阶段；旧清单的手动 DLL 没有下载收据。
-const wwmiFixed = computed(() => props.mode === 'wwmi-dx12' && original.value ? [
-  { source: original.value.package, label: 'migoto.download.wwmiDx12Original', pin: original.value },
-  { source: reshadeAddonSource, label: 'migoto.download.reshadeAddon', pin: reshade.value },
-] : [])
+// 已下载与已部署是不同状态；所有固定来源都使用当前模式的同一份收据。
+const fixedDownloads = computed(() => dependencies.value.filter(item => presentation(item.role).card))
 
-function pinnedSourceStatus(sourceId: string, pin?: { version: string, size?: number, sha256?: string }, missingManualKey = 'migoto.deployment.manualReShade') {
-  if (!pin) return missingManualKey
+function fixedStatus(pin: MigotoDependency) {
+  const sourceId = pin.source
+  if (!sourceId) {
+    const role = presentation(pin.role)
+    if (role.manualStatus) return role.manualStatus
+    if (!localPath(pin.role)) return 'migoto.download.localDllMissing'
+    return props.localPathsModified ? 'migoto.deployment.localUnsaved' : 'migoto.download.localDllReady'
+  }
   const local = states.get(sourceId)?.local
   if (!local?.rows) return local?.error ?? 'migoto.download.loading'
   if (cached(sourceId, pin)) return 'migoto.download.downloaded'
@@ -147,13 +150,9 @@ function pinnedSourceStatus(sourceId: string, pin?: { version: string, size?: nu
   return job ? jobPhaseKey(job) : 'migoto.deployment.notDownloaded'
 }
 
-function fixedStatus({ source: sourceId, pin }: (typeof wwmiFixed.value)[number]) {
-  return pinnedSourceStatus(sourceId, pin)
-}
-
 // 状态文字只表达严重程度，不代替文案本身：就绪用成功色，阻塞部署用警告色。
 const readyKeys = new Set([
-  'migoto.download.downloaded', 'migoto.download.complete', 'migoto.deployment.inDeployment',
+  'migoto.panel.deployed', 'migoto.panel.cached', 'migoto.download.downloaded', 'migoto.download.complete', 'migoto.deployment.inDeployment',
   'migoto.deployment.sourceSelected', 'migoto.download.localVersionsCount', 'migoto.download.localFolderReady',
   'migoto.download.localDllReady',
 ])
@@ -169,18 +168,6 @@ function resourceTone(key: string) {
   return 'neutral'
 }
 
-function statusDotClass(tone: 'ready' | 'blocked' | 'neutral') {
-  if (tone === 'ready') return 'status-success'
-  if (tone === 'blocked') return 'status-warning'
-  return 'status-info'
-}
-
-function statusBadgeClass(tone: 'ready' | 'blocked' | 'neutral') {
-  if (tone === 'ready') return 'badge-soft badge-success'
-  if (tone === 'blocked') return 'badge-soft badge-warning'
-  return 'badge-ghost'
-}
-
 function choiceReady({ key, rows, local }: (typeof choices.value)[number]) {
   return selections.value[key] === manual ? local && !props.localPathsModified : rows?.some(row => row.version === selections.value[key])
 }
@@ -191,11 +178,11 @@ const coreStatus = computed(() => {
   const choice = choices.value[0]
   if (choice && choiceReady(choice)) return 'migoto.deployment.sourceSelected'
   if (choice?.local && selections.value.importer === manual) return 'migoto.deployment.localUnsaved'
-  const local = states.get(props.importer.id)?.local
+  const local = choice && states.get(choice.source)?.local
   if (!local?.rows) return local?.error ?? 'migoto.download.loading'
   if (choice?.local || local.rows.length) return 'migoto.deployment.awaitingSelection'
-  const matches = (releaseId: string) => releaseId.startsWith(`${props.importer.id}:`)
-  const job = jobs.active.find(job => job.kind === 'migoto' && matches(job.releaseId)) ?? latestFailure(matches)
+  const matches = (releaseId: string) => releaseId.startsWith(`${choice?.source}:`)
+  const job = jobs.active.find(job => job.kind === 'migoto' && 'releaseId' in job && matches(job.releaseId)) ?? latestFailure(matches)
   return job ? jobPhaseKey(job) : 'migoto.deployment.notDownloaded'
 })
 
@@ -205,7 +192,7 @@ function variableSourceSummary(sourceId: string, hasLocalDir: boolean) {
   if (local.rows.length) return { key: 'migoto.download.localVersionsCount', params: { count: local.rows.length } }
   if (hasLocalDir) return { key: props.localPathsModified ? 'migoto.deployment.localUnsaved' : 'migoto.download.localFolderReady', params: undefined }
   const matches = (releaseId: string) => releaseId.startsWith(`${sourceId}:`)
-  const job = jobs.active.find(job => job.kind === 'migoto' && matches(job.releaseId)) ?? latestFailure(matches)
+  const job = jobs.active.find(job => job.kind === 'migoto' && 'releaseId' in job && matches(job.releaseId)) ?? latestFailure(matches)
   return { key: job ? jobPhaseKey(job) : 'migoto.deployment.notDownloaded', params: undefined }
 }
 
@@ -220,94 +207,39 @@ type ReadinessRow = {
   locate?: LocateTarget
 }
 
-const readinessItems = computed<ReadinessRow[]>(() => {
-  if (!modeAvailable.value) return []
-  const { options } = props.importer
-  if (dx11.value) {
-    const lib = variableSourceSummary(core, !!options.libraryDirectory.trim())
-    const pkg = variableSourceSummary(props.importer.id, !!options.packageDirectory.trim())
-    return [
-      { id: core, label: t('migoto.download.libraries'), fixed: false, statusKey: lib.key, statusParams: lib.params, sourceId: core },
-      { id: props.importer.id, label: importerLabel.value, fixed: false, statusKey: pkg.key, statusParams: pkg.params, sourceId: props.importer.id },
-    ]
+const readinessItems = computed<ReadinessRow[]>(() => dependencies.value.map(item => {
+  const id = item.source ?? item.role
+  const label = resourceName(item)
+  const choice = choices.value.find(row => row.key === presentation(item.role).choice)
+  if (choice) {
+    const summary = variableSourceSummary(choice.source, choice.local)
+    // 部署收据优先。只在未部署且缓存唯一时展示缓存版本，不能把缓存当成正在使用的版本。
+    const version = deployed.value ? (dx11.value ? props.importer.deployment?.[choice.key] : undefined)
+      : choice.rows?.length === 1 ? choice.rows[0]?.version : undefined
+    const statusKey = deployed.value && version ? 'migoto.panel.deployed'
+      : summary.params?.count === 1 ? 'migoto.panel.cached' : summary.key
+    return { id, label, version, fixed: false, statusKey, statusParams: summary.params, sourceId: item.source }
   }
-  if (props.mode === 'wwmi-dx12' && original.value) {
-    const pkg = variableSourceSummary(props.importer.id, !!options.packageDirectory.trim())
-    return [
-      {
-        id: original.value.package,
-        label: t('migoto.download.wwmiDx12Original'),
-        version: original.value.version,
-        fixed: true,
-        statusKey: pinnedSourceStatus(original.value.package, original.value),
-        sourceId: original.value.package,
-      },
-      {
-        id: reshadeAddonSource,
-        label: t('migoto.download.reshadeAddon'),
-        version: reshade.value?.version,
-        fixed: true,
-        statusKey: pinnedSourceStatus(reshadeAddonSource, reshade.value),
-        sourceId: reshade.value ? reshadeAddonSource : undefined,
-      },
-      { id: props.importer.id, label: importerLabel.value, fixed: false, statusKey: pkg.key, statusParams: pkg.params, sourceId: props.importer.id },
-    ]
-  }
-  const dx12 = props.importer.dx12
-  if (!dx12) return []
-  const rows: ReadinessRow[] = []
-  if (component.value) {
-    rows.push({
-      id: component.value,
-      label: 'ProjectBunny',
-      version: dx12.version,
-      fixed: true,
-      statusKey: pinnedSourceStatus(component.value, { version: dx12.version }),
-      sourceId: component.value,
-    })
-  } else {
-    const hasDll = Boolean(options.dx12Library?.trim())
-    rows.push({
-      id: 'legacy-dx12-dll',
-      label: t('migoto.mode.dx12Library'),
-      version: dx12.version,
-      fixed: true,
-      statusKey: !hasDll ? 'migoto.download.localDllMissing' : props.localPathsModified ? 'migoto.deployment.localUnsaved' : 'migoto.download.localDllReady',
-      locate: 'dx12-library',
-    })
-  }
-  if (props.mode === 'zzmidx12' && adapter.value) {
-    rows.push({
-      id: adapter.value.id,
-      label: t('migoto.download.package', { importer: 'ZZMIDX12' }),
-      version: adapter.value.version,
-      fixed: true,
-      statusKey: pinnedSourceStatus(adapter.value.id, adapter.value),
-      sourceId: adapter.value.id,
-    })
-  }
-  return rows
-})
+  return { id, label, fixed: true, version: item.version, statusKey: fixedStatus(item), sourceId: item.source,
+    locate: !item.source && presentation(item.role).manual === 'file' ? 'dx12-library' : undefined }
+}))
 
 const firstMissingSource = computed(() => {
   const missing = readinessItems.value.find(item => item.sourceId && resourceTone(item.statusKey) === 'blocked')
   return missing?.sourceId ?? sourceOptions.value[0]?.id
 })
 
-const fixedResourcesReady = computed(() => {
-  if (dx11.value) return true
-  if (props.mode === 'wwmi-dx12') {
-    const pin = original.value
-    return pin && cached(pin.package, pin) && (!pin.reshade || cached(reshadeAddonSource, pin.reshade))
-  }
-  const { dx12, options } = props.importer
-  const pin = adapter.value
-  return dx12 && (component.value ? cached(component.value, { version: dx12.version }) : !!options.dx12Library?.trim() && !props.localPathsModified)
-    && (props.mode !== 'zzmidx12' || (pin && cached(pin.id, pin)))
-})
+// 部署依据是缓存回执与已保存的路径，显示文案和任务队列都不授予部署资格。
+const fixedResourcesReady = computed(() => dependencies.value.every(item => {
+  const role = presentation(item.role)
+  if (role.choice) return true
+  if (item.source) return !!item.version && cached(item.source, item)
+  if (role.manual === 'external') return true
+  return role.manual === 'file' && !!localPath(item.role) && !props.localPathsModified
+}))
 
 const choicesAllReady = computed(() => choices.value.every(choiceReady))
-const deployable = computed(() => !deployed.value && !props.requestAction && !!props.importer.taskId && !props.deployTargetIssue
+const deployable = computed(() => modeAvailable.value && !deployed.value && !props.locked && !props.requestAction && !!props.importer.taskId && !props.deployTargetIssue
   && props.bridgeConfigured && !props.bridgeModified && fixedResourcesReady.value
   && choicesAllReady.value)
 
@@ -317,11 +249,13 @@ function deploy() {
   for (const { key } of choices.value) {
     if (selections.value[key] !== manual) packages[key] = selections.value[key]
   }
+  deploymentDialog.value?.close()
   emit('deploy', props.mode, packages)
 }
 
 const deployStatusDot = computed(() => {
   if (props.requestAction === 'deploy' || props.requestAction === 'undeploy') return 'status-info'
+  if (stale.value) return 'status-warning'
   if (deployed.value) return 'status-success'
   return props.importer.taskId ? 'status-warning' : 'status-neutral'
 })
@@ -332,19 +266,26 @@ const deploymentStatus = computed(() => {
   const { taskId, deployment, name } = props.importer
   if (!taskId) return t('migoto.deployment.noGameInstall')
   if (!deployed.value) return t('migoto.deployment.notDeployed', { task: taskId })
+  if (stale.value) return t('migoto.deployment.stale')
   if (!dx11.value || !deployment) return t('migoto.deployment.modeDeployed', { task: taskId })
   if (!deployment.library || !deployment.importer) return t('migoto.deployment.legacy', { task: taskId })
   return t('migoto.deployment.deployed', { task: taskId, library: deployment.library, importer: name, version: deployment.importer })
 })
 
-const missingLegacyDll = computed(() => !dx11.value && props.mode !== 'wwmi-dx12' && !!props.importer.dx12 && !component.value && !props.importer.options.dx12Library?.trim())
+const missingLegacyDll = computed(() => readinessItems.value.some(item => item.statusKey === 'migoto.download.localDllMissing'))
 
 const unmetChoiceNeedsDownload = computed(() => choices.value.find(choice => !choiceReady(choice) && !choice.rows?.length && !choice.local))
 
 function inspectSource(sourceId: string) {
   selection.value = { game: game.value, id: sourceId }
   panelOpen.releases = true
-  void nextTick(() => sourceBox.value?.scrollIntoView?.({ block: 'nearest' }))
+  deploymentDialog.value?.close()
+  versionDialog.value?.open()
+}
+
+function locate(target: LocateTarget) {
+  deploymentDialog.value?.close()
+  emit('locate', target)
 }
 
 function onTogglePanel(kind: Kind, event: Event) {
@@ -400,15 +341,16 @@ async function download(row: MigotoVersion) {
   const key = source.value
   if (!key || !active.value?.local.rows || !canDownload(row) || downloaded.value.has(row.version)) return
   // 在提交前冻结附属组件，切换来源或游戏不能改变这次明确选择的下载。
-  const dependency = activeOriginal.value?.reshade
+  const companion = selectedInfo.value.companion
+  const dependency = dependencies.value.find(item => item.role === companion)
   const job = await enqueue(key, row.version)
-  if (job && dependency) await enqueue(reshadeAddonSource, dependency.version)
+  if (job && dependency?.source && dependency.version) await enqueue(dependency.source, dependency.version)
 }
 
 async function enqueue(key: string, version: string) {
   const before = states.get(key)?.local
-  const job = await jobs.enqueueMigoto(key, version)
-  // 原版和 ReShade 都可能返回已结算的任务；完成计数没有变化时也要查本地收据。
+  const job = await jobs.enqueueLoaderRelease(key, version)
+  // 固定包及附属组件都可能返回已结算的任务；完成计数没有变化时也要查本地收据。
   if (job && job.phase === 'complete' && states.get(key)?.local === before) void load(key, 'local')
   return job
 }
@@ -437,55 +379,45 @@ onScopeDispose(() => { alive = false; states.clear() })
 
 <template>
   <section v-if="modeAvailable || deployed" class="migoto-packages" :aria-labelledby="`${id}-title`">
-    <div class="packages-section">
-      <header class="section-head">
-        <div class="section-head__title">
-          <AppIcon name="box" class="section-icon" />
-          <h3 :id="`${id}-title`" class="section-title">{{ t('migoto.download.importerPackages') }}</h3>
-        </div>
-        <span v-if="source" class="badge badge-sm badge-soft badge-info technical">
-          <bdi>{{ managed ? `${sourceOption?.label} · ${pinnedVersion}` : activeAdapter ? t('migoto.download.pinnedAdapter', { version: activeAdapter.version }) : importer.repo }}</bdi>
-        </span>
-      </header>
+    <h3 :id="`${id}-title`">{{ t('migoto.panel.components') }}</h3>
+    <table class="component-table" :aria-labelledby="`${id}-title`">
+      <colgroup><col class="name-col" /><col class="version-col" /><col /><col class="action-column" /></colgroup>
+      <thead>
+        <tr>
+          <th scope="col">{{ t('migoto.panel.component') }}</th>
+          <th scope="col">{{ t('migoto.panel.version') }}</th>
+          <th scope="col">{{ t('migoto.panel.status') }}</th>
+          <th scope="col">{{ t('migoto.panel.action') }}</th>
+        </tr>
+      </thead>
+      <tbody class="readiness-list">
+        <tr v-for="item in readinessItems" :key="item.id" class="readiness-row">
+          <td>
+            {{ item.label }}
+            <bdi v-if="item.version" class="mobile-version" dir="ltr">{{ item.version }}</bdi>
+          </td>
+          <td class="version">
+            <bdi dir="ltr">{{ item.version || '—' }}</bdi>
+            <small v-if="item.fixed && item.version">{{ t('migoto.download.fixedVersionTag') }}</small>
+          </td>
+          <td :class="{ warning: resourceTone(item.statusKey) === 'blocked' }">
+            {{ t(item.statusKey === 'download.progress.failed' ? 'migoto.panel.failed' : item.statusKey, item.statusParams) }}
+          </td>
+          <td>
+            <button v-if="item.sourceId" type="button" class="text-action" @click="inspectSource(item.sourceId)">
+              {{ t(resourceTone(item.statusKey) === 'ready' ? 'migoto.panel.manage' : 'migoto.download.manageSource') }}
+            </button>
+            <button v-else-if="item.locate && allowLocate" type="button" class="text-action" @click="locate(item.locate)">
+              {{ t('migoto.panel.choose') }}
+            </button>
+          </td>
+        </tr>
+      </tbody>
+    </table>
 
-      <div v-if="readinessItems.length" class="readiness-block">
-        <span class="block-label">{{ t('migoto.download.readinessTitle') }}</span>
-        <ul class="readiness-list">
-          <li v-for="item in readinessItems" :key="item.id" class="readiness-row">
-            <div class="readiness-row__main">
-              <span class="status readiness-dot" :class="statusDotClass(resourceTone(item.statusKey))" aria-hidden="true" />
-              <span class="readiness-row__name">{{ item.label }}</span>
-              <span v-if="item.version" class="badge badge-xs badge-ghost technical">
-                <bdi dir="ltr">{{ item.version }}</bdi>
-              </span>
-              <span v-if="item.fixed" class="badge badge-xs badge-ghost">{{ t('migoto.download.fixedVersionTag') }}</span>
-            </div>
-            <div class="readiness-row__actions">
-              <span class="badge badge-sm" :class="statusBadgeClass(resourceTone(item.statusKey))">
-                {{ t(item.statusKey, item.statusParams) }}
-              </span>
-              <button
-                v-if="item.sourceId"
-                type="button"
-                class="btn btn-xs btn-ghost"
-                @click="inspectSource(item.sourceId)"
-              >
-                {{ t('migoto.download.manageSource') }}
-              </button>
-              <button
-                v-else-if="item.locate && allowLocate"
-                type="button"
-                class="btn btn-xs btn-ghost"
-                @click="emit('locate', item.locate)"
-              >
-                {{ t('migoto.deployment.goDx12Library') }}
-              </button>
-            </div>
-          </li>
-        </ul>
-      </div>
-
-      <div v-if="source" ref="sourceBox" class="source-browser">
+    <MigotoDialog ref="versionDialog" :title="t('migoto.download.importerPackages')">
+      <div v-if="source" class="source-browser">
+        <bdi class="technical">{{ managed ? `${sourceOption?.label} · ${pinnedVersion}` : releaseHint && pinnedVersion ? t(releaseHint, { version: pinnedVersion }) : importer.repo }}</bdi>
         <div class="source-bar">
           <span class="block-label">{{ t('migoto.download.source') }}</span>
           <div class="segmented-group" role="radiogroup" :aria-label="t('migoto.download.source')">
@@ -573,7 +505,7 @@ onScopeDispose(() => { alive = false; states.clear() })
                           <span class="badge badge-sm badge-soft badge-success">
                             {{ t('migoto.download.downloaded') }}
                           </span>
-                          <p v-if="managedWwmiPin && activeOriginal" class="field-hint package-row-hint">{{ t('migoto.download.supplementReShadeHint') }}</p>
+                          <p v-if="showTaskDetails && selectedInfo.supplementHint" class="field-hint package-row-hint">{{ t(selectedInfo.supplementHint) }}</p>
                         </template>
                         <span v-else-if="!canDownload(row)" class="badge badge-sm badge-ghost">
                           {{ t('migoto.download.unavailable') }}
@@ -582,7 +514,7 @@ onScopeDispose(() => { alive = false; states.clear() })
                           {{ t('migoto.download.componentConflict') }}
                         </span>
                         <template v-else-if="taskFor(row.version)">
-                          <p v-if="managedWwmiPin" class="field-hint package-row-hint">{{ t(jobPhaseKey(taskFor(row.version)!)) }}</p>
+                          <p v-if="showTaskDetails" class="field-hint package-row-hint">{{ t(jobPhaseKey(taskFor(row.version)!)) }}</p>
                           <NuxtLink class="btn btn-xs" :to="{ name: 'downloads', query: { job: taskFor(row.version)!.jobId } }">
                             {{ t('migoto.download.viewTask') }}
                           </NuxtLink>
@@ -617,138 +549,291 @@ onScopeDispose(() => { alive = false; states.clear() })
           </details>
         </div>
       </div>
-    </div>
+    </MigotoDialog>
 
-    <section class="deploy-panel" :aria-labelledby="`${id}-deploy`">
-      <header class="deploy-panel__head">
-        <div class="section-head__title">
-          <AppIcon name="layers" class="section-icon" />
-          <h4 :id="`${id}-deploy`" class="section-title">{{ t('migoto.deployment.title') }}</h4>
-        </div>
-        <span v-if="importer.taskId" class="badge badge-xs badge-ghost technical">#{{ importer.taskId }}</span>
-      </header>
-
-      <div class="deploy-status" role="status">
-        <span class="status deploy-dot" :class="deployStatusDot" aria-hidden="true" />
-        <span class="deploy-status__text">{{ deploymentStatus }}</span>
+    <section class="installation" :aria-labelledby="`${id}-deploy`">
+      <div class="deployment-summary">
+        <h3 :id="`${id}-deploy`">{{ t('migoto.panel.deployment') }}</h3>
+        <span role="status" :class="{ deployed: deployed && !stale }">
+          {{ t(!importer.taskId ? 'migoto.workspace.uninstalledShort' : stale ? 'migoto.panel.stale'
+            : deployed ? 'migoto.panel.deployed' : 'migoto.workspace.notDeployedShort') }}
+        </span>
+        <button v-if="importer.taskId" class="btn btn-sm" type="button" :disabled="locked || !!requestAction"
+          @click="deploymentDialog?.open()">
+          {{ t(deployed ? 'migoto.panel.remove' : 'migoto.panel.deploy') }}
+        </button>
+        <button v-else-if="allowLocate && importer.gameName" class="btn btn-sm" type="button" :disabled="locked" @click="emit('install')">
+          {{ t('migoto.panel.install') }}
+        </button>
       </div>
-
-      <p class="semantics-hint">{{ t('migoto.deployment.semanticsHint') }}</p>
-
-      <p v-if="deployed && !modeAvailable" class="alert alert-soft alert-warning">
-        {{ t('migoto.deployment.unavailableNotice') }}
-      </p>
-
-      <div
-        v-if="importer.taskId && !deployed && (deployTargetIssue || bridgeModified || !bridgeConfigured || localPathsModified || (!wwmiFixed.length && !fixedResourcesReady) || (choices.length && !choicesAllReady))"
-        class="prerequisites-box"
-      >
-        <span class="block-label">{{ t('migoto.deployment.prerequisitesTitle') }}</span>
-        <ul class="prerequisites-list">
-          <li v-if="deployTargetIssue" class="prerequisite-row">
-            <span class="prerequisite-text">{{ t(deployTargetIssue) }}</span>
-          </li>
-          <li v-if="bridgeModified || !bridgeConfigured" class="prerequisite-row">
-            <span class="prerequisite-text">{{ t(bridgeModified ? 'migoto.deployment.bridgeUnsaved' : 'migoto.deployment.bridgeMissing') }}</span>
-            <button
-              v-if="allowLocate"
-              type="button"
-              class="btn btn-xs"
-              @click="emit('locate', bridgeModified ? 'save' : 'bridge')"
-            >
-              {{ t(bridgeModified ? 'migoto.deployment.goSaveDraft' : 'migoto.deployment.goBridge') }}
-            </button>
-          </li>
-          <li v-if="localPathsModified" class="prerequisite-row">
-            <span class="prerequisite-text">{{ t('migoto.deployment.localUnsaved') }}</span>
-            <button v-if="allowLocate" type="button" class="btn btn-xs" @click="emit('locate', 'save')">
-              {{ t('migoto.deployment.goSaveDraft') }}
-            </button>
-          </li>
-          <li v-if="!wwmiFixed.length && !fixedResourcesReady" class="prerequisite-row">
-            <span class="prerequisite-text">{{ t('migoto.deployment.resourcesMissing') }}</span>
-            <button
-              v-if="missingLegacyDll && allowLocate"
-              type="button"
-              class="btn btn-xs"
-              @click="emit('locate', 'dx12-library')"
-            >
-              {{ t('migoto.deployment.goDx12Library') }}
-            </button>
-            <button
-              v-else-if="firstMissingSource"
-              type="button"
-              class="btn btn-xs"
-              @click="inspectSource(firstMissingSource)"
-            >
-              {{ t('migoto.deployment.goPackages') }}
-            </button>
-          </li>
-          <li v-if="choices.length && !choicesAllReady" class="prerequisite-row">
-            <span class="prerequisite-text">{{ t('migoto.deployment.selectChoicesMissing') }}</span>
-            <button
-              v-if="unmetChoiceNeedsDownload"
-              type="button"
-              class="btn btn-xs"
-              @click="inspectSource(unmetChoiceNeedsDownload.source)"
-            >
-              {{ t('migoto.deployment.goPackages') }}
-            </button>
-          </li>
-        </ul>
-      </div>
-
-      <!-- 字段与动作同一行：按钮紧邻它控制的版本选择，不再掉到下一行。
-           已部署时没有可选字段，但取消部署仍须可见，所以这一行按任务号而非字段渲染。 -->
-      <div v-if="wwmiFixed.length || importer.taskId" class="deploy-row">
-        <div
-          v-if="wwmiFixed.length || (importer.taskId && choices.length && !deployed)"
-          class="deploy-choices"
-          :class="{ 'deploy-resources': wwmiFixed.length }"
-        >
-          <div v-for="item in wwmiFixed" :key="item.source" class="deploy-field">
-            <span class="field-caption">{{ t(item.label) }} <bdi v-if="item.pin" class="technical">{{ item.pin.version }}</bdi></span>
-            <span class="resource-status" :data-tone="resourceTone(fixedStatus(item))" role="status">{{ t(fixedStatus(item)) }}</span>
-          </div>
-          <div v-for="{ key, name, rows, local } in choices" :key="key" class="deploy-field">
-            <label v-if="importer.taskId && !deployed" :for="`${id}-${key}`" class="field-caption">{{ name }}</label>
-            <span v-else class="field-caption">{{ name }}</span>
-            <span v-if="wwmiFixed.length" class="resource-status" :data-tone="resourceTone(coreStatus)" role="status">{{ t(coreStatus) }}</span>
-            <select
-              v-if="importer.taskId && !deployed"
-              :id="`${id}-${key}`"
-              v-model="selections[key]"
-              class="select select-sm"
-              :disabled="!!requestAction || (!rows?.length && !local)"
-            >
-              <option value="" disabled>{{ t('migoto.deployment.chooseVersion') }}</option>
-              <option v-if="local" :value="manual" :disabled="localPathsModified">{{ t('migoto.deployment.useLocal') }}</option>
-              <option v-for="row in rows" :key="row.version" :value="row.version">{{ row.version }}</option>
-            </select>
-          </div>
-        </div>
-
-        <div v-if="importer.taskId" class="deploy-actions">
-          <button v-if="!deployed" class="btn btn-sm btn-primary" type="button" :disabled="!deployable" @click="deploy">
-            <span v-if="requestAction === 'deploy'" class="loading loading-spinner loading-xs" aria-hidden="true" />
-            {{ t('migoto.deployment.deploy') }}
-          </button>
-          <button v-else class="btn btn-sm btn-soft btn-error" type="button" :disabled="!!requestAction" @click="emit('undeploy', mode)">
-            <span v-if="requestAction === 'undeploy'" class="loading loading-spinner loading-xs" aria-hidden="true" />
-            {{ t('migoto.deployment.undeploy') }}
-          </button>
-        </div>
-      </div>
+      <p v-if="gameDirectory" class="game-path">{{ t('migoto.panel.location') }}<bdi dir="ltr">{{ gameDirectory }}</bdi></p>
+      <p v-else-if="deployTargetIssue && importer.taskId" class="game-path">{{ t(deployTargetIssue) }}</p>
     </section>
+
+    <MigotoDialog ref="deploymentDialog" :title="t(deployed ? 'migoto.panel.remove' : 'migoto.deployment.title')">
+      <div class="deploy-panel">
+        <div class="deploy-status" role="status">
+          <span class="status deploy-dot" :class="deployStatusDot" aria-hidden="true" />
+          <span class="deploy-status__text">{{ deploymentStatus }}</span>
+        </div>
+
+        <p class="semantics-hint">{{ t(deployed ? 'migoto.panel.disableHint' : 'migoto.deployment.semanticsHint') }}</p>
+
+        <p v-if="deployed && !modeAvailable" class="alert alert-soft alert-warning">
+          {{ t('migoto.deployment.unavailableNotice') }}
+        </p>
+
+        <div
+          v-if="importer.taskId && !deployed && (deployTargetIssue || bridgeModified || !bridgeConfigured || localPathsModified || (!fixedDownloads.length && !fixedResourcesReady) || (choices.length && !choicesAllReady))"
+          class="prerequisites-box"
+        >
+          <span class="block-label">{{ t('migoto.deployment.prerequisitesTitle') }}</span>
+          <ul class="prerequisites-list">
+            <li v-if="deployTargetIssue" class="prerequisite-row">
+              <span class="prerequisite-text">{{ t(deployTargetIssue) }}</span>
+            </li>
+            <li v-if="bridgeModified || !bridgeConfigured" class="prerequisite-row">
+              <span class="prerequisite-text">{{ t(bridgeModified ? 'migoto.deployment.bridgeUnsaved' : 'migoto.deployment.bridgeMissing') }}</span>
+              <button
+                v-if="allowLocate"
+                type="button"
+                class="btn btn-xs"
+                @click="locate(bridgeModified ? 'save' : 'bridge')"
+              >
+                {{ t(bridgeModified ? 'migoto.deployment.goSaveDraft' : 'migoto.deployment.goBridge') }}
+              </button>
+            </li>
+            <li v-if="localPathsModified" class="prerequisite-row">
+              <span class="prerequisite-text">{{ t('migoto.deployment.localUnsaved') }}</span>
+              <button v-if="allowLocate" type="button" class="btn btn-xs" @click="locate('save')">
+                {{ t('migoto.deployment.goSaveDraft') }}
+              </button>
+            </li>
+            <li v-if="!fixedDownloads.length && !fixedResourcesReady" class="prerequisite-row">
+              <span class="prerequisite-text">{{ t('migoto.deployment.resourcesMissing') }}</span>
+              <button
+                v-if="missingLegacyDll && allowLocate"
+                type="button"
+                class="btn btn-xs"
+                @click="locate('dx12-library')"
+              >
+                {{ t('migoto.deployment.goDx12Library') }}
+              </button>
+              <button
+                v-else-if="firstMissingSource"
+                type="button"
+                class="btn btn-xs"
+                @click="inspectSource(firstMissingSource)"
+              >
+                {{ t('migoto.deployment.goPackages') }}
+              </button>
+            </li>
+            <li v-if="choices.length && !choicesAllReady" class="prerequisite-row">
+              <span class="prerequisite-text">{{ t('migoto.deployment.selectChoicesMissing') }}</span>
+              <button
+                v-if="unmetChoiceNeedsDownload"
+                type="button"
+                class="btn btn-xs"
+                @click="inspectSource(unmetChoiceNeedsDownload.source)"
+              >
+                {{ t('migoto.deployment.goPackages') }}
+              </button>
+            </li>
+          </ul>
+        </div>
+
+        <!-- 已失效的模式可能没有版本字段，仍须保留同一任务的撤销入口。 -->
+        <div v-if="fixedDownloads.length || importer.taskId" class="deploy-row">
+          <div
+            v-if="fixedDownloads.length || (importer.taskId && choices.length && !deployed)"
+            class="deploy-choices"
+            :class="{ 'deploy-resources': fixedDownloads.length }"
+          >
+            <div v-for="item in fixedDownloads" :key="item.role" class="deploy-field">
+              <span class="field-caption">{{ resourceName(item) }} <bdi v-if="item.version" class="technical">{{ item.version }}</bdi></span>
+              <span class="resource-status" :data-tone="resourceTone(fixedStatus(item))" role="status">{{ t(fixedStatus(item)) }}</span>
+            </div>
+            <div v-for="{ key, name, rows, local } in choices" :key="key" class="deploy-field">
+              <label v-if="importer.taskId && !deployed" :for="`${id}-${key}`" class="field-caption">{{ name }}</label>
+              <span v-else class="field-caption">{{ name }}</span>
+              <span v-if="fixedDownloads.length" class="resource-status" :data-tone="resourceTone(coreStatus)" role="status">{{ t(coreStatus) }}</span>
+              <select
+                v-if="importer.taskId && !deployed"
+                :id="`${id}-${key}`"
+                v-model="selections[key]"
+                class="select select-sm"
+                :disabled="!!requestAction || (!rows?.length && !local)"
+              >
+                <option value="" disabled>{{ t('migoto.deployment.chooseVersion') }}</option>
+                <option v-if="local" :value="manual" :disabled="localPathsModified">{{ t('migoto.deployment.useLocal') }}</option>
+                <option v-for="row in rows" :key="row.version" :value="row.version">{{ row.version }}</option>
+              </select>
+            </div>
+          </div>
+
+          <div v-if="importer.taskId" class="deploy-actions">
+            <button v-if="!deployed" class="btn btn-sm btn-primary" type="button" :disabled="!deployable" @click="deploy">
+              <span v-if="requestAction === 'deploy'" class="loading loading-spinner loading-xs" aria-hidden="true" />
+              {{ t('migoto.deployment.deploy') }}
+            </button>
+            <button v-else class="btn btn-sm btn-soft btn-error" type="button" :disabled="locked || !!requestAction" @click="deploymentDialog?.close(); emit('undeploy', mode)">
+              <span v-if="requestAction === 'undeploy'" class="loading loading-spinner loading-xs" aria-hidden="true" />
+              {{ t('migoto.deployment.undeploy') }}
+            </button>
+          </div>
+        </div>
+      </div>
+    </MigotoDialog>
   </section>
 </template>
 
 <style scoped>
-.migoto-packages {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.875rem;
-  min-inline-size: 0;
+.migoto-packages, .installation {
+  margin-top: var(--section-gap, 23px);
+}
+
+.migoto-packages h3 {
+  margin: 0;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.component-table {
+  width: 100%;
+  margin-top: 11px;
+  table-layout: fixed;
+  border: 1px solid var(--appearance-border);
+  border-radius: 7px;
+  border-spacing: 0;
+  border-collapse: separate;
+  overflow: hidden;
+  line-height: 1.42;
+}
+
+.name-col { width: 34%; }
+.version-col { width: 21%; }
+.action-column { width: 7.5rem; }
+
+.component-table :is(th, td) {
+  text-align: start;
+  padding: 4px 10px;
+  overflow-wrap: anywhere;
+  font-size: 0.8125rem;
+  color: var(--appearance-muted);
+  font-weight: 400;
+}
+
+.component-table :is(th, td):first-child {
+  padding-inline-start: 16px;
+}
+
+.component-table :is(th, td):last-child {
+  padding-inline-end: 16px;
+  text-align: end;
+}
+
+.component-table th {
+  height: 32px;
+  background: var(--chrome);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.component-table td {
+  height: clamp(43px, 5.4dvh, 52px);
+  border-top: 1px solid var(--divider);
+}
+
+.component-table td:first-child {
+  color: var(--text);
+  font-size: 0.875rem;
+  font-weight: 500;
+}
+
+.component-table tr:hover td {
+  background: var(--hover-surface);
+}
+
+.component-table .warning {
+  color: var(--attention);
+}
+
+.version bdi, .mobile-version, .game-path bdi {
+  font-family: ui-monospace, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.version small {
+  margin-inline-start: 6px;
+}
+
+.mobile-version {
+  display: none;
+}
+
+.deployment-summary, .game-path {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 16px;
+  align-items: center;
+  font-size: 0.8125rem;
+}
+
+.deployment-summary > span, .game-path {
+  color: var(--appearance-muted);
+}
+
+.deployment-summary .deployed {
+  color: var(--appearance-accent);
+}
+
+.deployed::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-inline-end: 7px;
+  border-radius: 50%;
+  background: currentColor;
+  vertical-align: middle;
+}
+
+.deployment-summary button {
+  margin-inline-start: auto;
+}
+
+.game-path {
+  flex-wrap: nowrap;
+  align-items: baseline;
+  margin: 9px 0 0;
+}
+
+.game-path bdi {
+  flex: 1;
+  min-width: 0;
+  user-select: text;
+  overflow-wrap: anywhere;
+  color: var(--text);
+}
+
+@container (max-width: 36rem) {
+  .version-col, .component-table :is(th, td):nth-child(2) {
+    display: none;
+  }
+
+  .mobile-version {
+    display: block;
+    color: var(--appearance-muted);
+    font-size: 0.75rem;
+  }
+
+  .action-column {
+    width: 30%;
+  }
+
+  .component-table :is(th, td) {
+    padding-inline: 6px;
+  }
 }
 
 .migoto-packages :deep(.btn:enabled) {
@@ -769,47 +854,9 @@ onScopeDispose(() => { alive = false; states.clear() })
   background: color-mix(in srgb, var(--color-primary) 35%, var(--appearance-card));
 }
 
-.packages-section,
 .deploy-panel {
   display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: 0.75rem;
-  min-inline-size: 0;
-  padding: 0.9375rem var(--group-inset);
-  border: 1px solid var(--appearance-border);
-  border-radius: 0.75rem;
-  background: var(--appearance-card);
-}
-
-.section-head,
-.deploy-panel__head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem 0.75rem;
-  min-inline-size: 0;
-}
-
-.section-head__title {
-  display: flex;
-  align-items: center;
-  gap: 0.45rem;
-  min-inline-size: 0;
-}
-
-.section-icon {
-  inline-size: 1rem;
-  block-size: 1rem;
-  flex-shrink: 0;
-  color: var(--appearance-muted);
-}
-
-.section-title {
-  margin: 0;
-  font-size: 0.9375rem;
-  font-weight: 650;
-  line-height: 1.35;
+  gap: 0.875rem;
 }
 
 .block-label,
@@ -820,7 +867,6 @@ onScopeDispose(() => { alive = false; states.clear() })
   line-height: 1.4;
 }
 
-.readiness-block,
 .source-browser {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -828,47 +874,6 @@ onScopeDispose(() => { alive = false; states.clear() })
   min-inline-size: 0;
 }
 
-.readiness-list {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  margin: 0;
-  padding: 0;
-  list-style: none;
-  border: 1px solid var(--appearance-border);
-  border-radius: var(--radius-field);
-  background: var(--color-base-200);
-}
-
-.readiness-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.45rem 0.75rem;
-  min-inline-size: 0;
-  padding: 0.55rem 0.75rem;
-  border-block-end: 1px solid color-mix(in srgb, var(--appearance-border) 72%, transparent);
-}
-
-.readiness-row:last-child {
-  border-block-end: 0;
-}
-
-.readiness-row__main,
-.readiness-row__actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.45rem;
-  min-inline-size: 0;
-}
-
-.readiness-row__name {
-  font-size: 0.84375rem;
-  font-weight: 600;
-}
-
-.readiness-dot,
 .deploy-dot {
   inline-size: 0.5rem;
   block-size: 0.5rem;

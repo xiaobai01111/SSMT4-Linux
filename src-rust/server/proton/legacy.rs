@@ -34,12 +34,12 @@ fn needs_replay(kind: Kind, dirs: &UserDirs, rows: &[Row]) -> io::Result<bool> {
         return Ok(true);
     }
     // 业务库重建时没有意图可作线索，真实大写根仍须核对其已签发的版本收据。
-    match open_existing(&dirs.data_dir().join(kind.label())) {
+    match open_existing(&dirs.data_dir().join(kind.installed_directory())) {
         Ok(_) => return Ok(true),
         Err(error) if error.kind() == io::ErrorKind::NotFound => (),
         Err(error) => return Err(error),
     }
-    old_root_needs_lock(kind, &dirs.data_dir().join(kind.directory()))
+    old_root_needs_lock(kind, &dirs.data_dir().join(kind.id()))
 }
 
 fn refresh_pending(kind: Kind, rows: Vec<Row>) -> io::Result<(Vec<Row>, Vec<String>)> {
@@ -266,7 +266,7 @@ pub(super) fn disk_package(kind: Kind, directory: &File) -> &'static str {
     if wrapper.as_ref().is_some_and(|path| archive::payload_root(kind, path).is_ok()) {
         return "binary";
     }
-    if kind == Kind::Vkd3d && (headers(&root) || wrapper.as_deref().is_some_and(headers)) {
+    if headers(kind, &root) || wrapper.as_deref().is_some_and(|path| headers(kind, path)) {
         return "source";
     }
     "unknown"
@@ -288,9 +288,21 @@ fn wrapper(kind: Kind, root: &Path) -> Option<PathBuf> {
     result
 }
 
-fn headers(root: &Path) -> bool {
-    // WineHQ 源码的公开标识；不通过链接到包外的头文件认定源码身份。
-    let header = |path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file());
-    header(root.join("vkd3d.h"))
-        || (fs::symlink_metadata(root.join("include")).is_ok_and(|meta| meta.is_dir()) && header(root.join("include/vkd3d.h")))
+fn headers(kind: Kind, root: &Path) -> bool {
+    use super::kind::Archive;
+    let Archive::WindowsLibraries { legacy_headers, .. } = kind.archive() else { return false };
+    legacy_headers.iter().any(|path| has_header(root, path))
+}
+
+fn has_header(root: &Path, path: &[String]) -> bool {
+    let Some((file, parents)) = path.split_last() else { return false };
+    let mut entry = root.to_owned();
+    for segment in parents {
+        // 每一层都必须是实际目录，不能跟随用户链接到包外。
+        entry.push(segment);
+        if !fs::symlink_metadata(&entry).is_ok_and(|meta| meta.is_dir()) {
+            return false;
+        }
+    }
+    fs::symlink_metadata(entry.join(file)).is_ok_and(|meta| meta.is_file())
 }

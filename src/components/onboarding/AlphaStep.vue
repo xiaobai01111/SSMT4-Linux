@@ -47,7 +47,7 @@ const issues = ['launcher', 'linux', 'games', 'mods', 'downloads', 'data'] as co
   </div>
 </template>
 
-<style scoped src="./document-step.css"></style>
+<style scoped src="./documentStep.css"></style>
 
 <style scoped>
 h2 { margin: 1.5rem 0 0; font-size: 1rem; }

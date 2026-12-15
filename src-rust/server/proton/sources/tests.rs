@@ -84,30 +84,47 @@ fn fixture_endpoint(id: &str) -> (Option<&'static str>, Option<&'static str>) {
 }
 
 #[test]
-fn undeclared_api_keeps_legacy_provider_routes() -> io::Result<()> {
-    let data = br#"version = "1.0.0"
-[[sources]]
-id = "github"
-provider = "github_releases"
-repo = "owner/project"
-[[sources]]
-id = "forgejo"
-provider = "forgejo_releases"
-host = "old.example.test"
-repo = "owner/project"
-limit = 27
-[[sources]]
-id = "gitlab"
-provider = "gitlab_releases"
-repo = "owner/project"
-"#;
-    let config = Config::load(data)?;
-    for (source, expected) in config.sources.iter().zip([
-        "https://api.github.com/repos/owner/project/releases?per_page=100",
-        "https://old.example.test/api/v1/repos/owner/project/releases?limit=27",
-        "https://gitlab.com/api/v4/projects/owner%2Fproject/releases?per_page=100",
-    ]) {
-        assert_eq!(config.project(source)?.listing(source.limit()?)?.url.as_str(), expected);
+fn components_need_active_api_for_fresh_queries_and_cached_links() -> io::Result<()> {
+    let calls = AtomicUsize::new(0);
+    let fetch = |_: &Url, _| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        reply(&json!([]), true)
+    };
+    for (component, provider) in [("proton", "github_releases"), ("dxvk", "gitlab_releases"), ("vkd3d", "forgejo_releases")] {
+        let entry = format!(
+            "[[sources]]\nid='{component}'\nprovider='{provider}'\nhost='sample.test'\nrepo='org/tool'\nassets.x86_64=['{{tag}}.zip']"
+        );
+        let valid = format!("version=1\n[api]\n{provider}='https://sample.test/api'\n{entry}");
+        let config = Config::load(valid.as_bytes())?;
+        assert!(config.downloadable(component)?);
+        // 查询、按附件重新解析和从缓存签发下载三条路径都必须拒绝。
+        for api in
+            ["", "[api]", &format!("[api]\n{provider}='http://insecure.test'"), &format!("[api]\n{provider}='https://sample.test/{{tag}}'")]
+        {
+            let data = format!("version=1\n{api}\n{entry}");
+            let config = Config::load(data.as_bytes())?;
+            assert_eq!(config.listed_policy(component)?, Some(true));
+            let error = config.downloadable(component).unwrap_err().to_string();
+            assert!(error.contains(&format!("api.{provider}")));
+            assert_eq!(error.contains("[api]"), api.is_empty());
+            let sources = Sources::new(config, "x86_64", &fetch);
+            let rows = sources.list(&Default::default())?;
+            assert_eq!(rows[0].error.as_deref(), Some(error.as_str()));
+            assert!(sources.resolve(&format!("{component}.1.1"), unexpected_head).is_err_and(|e| e.to_string() == error));
+        }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    Ok(())
+}
+
+#[test]
+fn forgejo_rejects_wrong_host_slots() -> io::Result<()> {
+    let original = std::str::from_utf8(FIXTURE).unwrap();
+    // 错位和重复字段不可被 URL 归一化吞掉，也不能将其它服务当作发行 API。
+    for address in ["https://sample.test/{host}", "https://{host}/{host}", "https://{host}/x/../api", "https://sample.test/%7Bhost%7D"] {
+        let config = Config::load(original.replace("https://{host}/service/api/repos/", address).as_bytes())?;
+        assert!(config.downloadable("dw").is_err_and(|error| error.to_string().contains("api.forgejo_releases")));
+        assert!(config.downloadable("sarek")?);
     }
     Ok(())
 }
@@ -121,8 +138,10 @@ fn invalid_explicit_root_never_queries_a_legacy_or_untrusted_address() -> io::Re
         );
         // 不完整的新配置不能悄悄换回历史来源；非 HTTPS 或包含凭据的地址也不能进入请求。
         let fetch = |_: &Url, _| panic!("无效端点不得发起发行查询");
-        let rows = Sources::new(Config::load(data.as_bytes())?, "x86_64", &fetch).list(&Default::default())?;
+        let sources = Sources::new(Config::load(data.as_bytes())?, "x86_64", &fetch);
+        let rows = sources.list(&Default::default())?;
         assert!(rows[0].error.is_some());
+        assert!(sources.resolve("mirror.11.17", unexpected_head).is_err());
     }
     Ok(())
 }
@@ -288,7 +307,7 @@ fn source_only_policy_uses_repository_identity_and_fails_before_network() -> io:
         (format!("{legacy}package_type='binary'\n"), true),
         (legacy.to_owned(), false),
     ] {
-        assert_eq!(Config::load(manifest.as_bytes())?.installable("renamed")?, expected);
+        assert_eq!(Config::load(manifest.as_bytes())?.listed_policy("renamed")?, Some(expected));
     }
     let config = Config::load(legacy.as_bytes())?;
     let fetch = |_: &Url, _| panic!("源码安装不得请求发布或包体");

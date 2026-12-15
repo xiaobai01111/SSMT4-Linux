@@ -14,33 +14,48 @@ pub(crate) enum Control {
 
 impl Control {
     // 同一意图是幂等操作，不改编号、队列位置或上一条排空请求。
-    fn accepted_game(self, phase: &str) -> bool {
+    pub(crate) fn accepted(self, phase: &str) -> bool {
         match self {
             Self::Pause => matches!(phase, "pausing" | "paused"),
-            Self::Resume => matches!(phase, "queued" | "resolving" | "downloading"),
+            Self::Resume => matches!(phase, "queued" | "downloading"),
             Self::Cancel => matches!(phase, "cancelling" | "cancelled"),
         }
     }
     fn game_phase(self, r: &Record) -> io::Result<Option<&'static str>> {
-        use Control::*;
         let phase = r.phase.as_str();
-        if self.accepted_game(phase) {
+        if self.accepted(phase) || matches!((self, phase), (Self::Resume, "resolving")) {
             return Ok(None);
         }
+        self.game_transition(phase, r.first_transfer.is_some()).map(Some).ok_or_else(|| io::Error::other("当前游戏安装阶段不接受此操作"))
+    }
+
+    // 快照和实际控制共用同一组可变更阶段。幂等应答不代表可再次执行。
+    pub(crate) fn game_transition(self, phase: &str, bound: bool) -> Option<&'static str> {
         match (self, phase) {
-            (Resume, "paused") => Ok(Some("queued")),
-            (Pause, "queued" | "resolving" | "downloading") => Ok(Some(stopped(r, ("pausing", "paused")))),
-            // 解包和运行阶段不允许取消。等待确认已没有在途写者，可直接固化终态。
-            (Cancel, "awaiting_installer") => Ok(Some("cancelled")),
-            (Cancel, "queued" | "resolving" | "paused" | "pausing" | "downloading") => Ok(Some(stopped(r, ("cancelling", "cancelled")))),
-            _ => Err(io::Error::other("当前游戏安装阶段不接受此操作")),
+            // 解析清单时尚可停止，排空暂停写者时也可改为取消。
+            (Self::Pause | Self::Cancel, "resolving") | (Self::Cancel, "pausing") => self.transfer_transition("queued", bound),
+            // 等待确认已没有在途写者，可直接固化终态。
+            (Self::Cancel, Self::AWAITING_INSTALLER) => Some("cancelled"),
+            _ => self.transfer_transition(phase, bound),
         }
     }
+
+    // 游戏成员与普通下载共用阶段语义，各自判断当前是否持有写者。
+    pub(crate) fn transfer_transition(self, phase: &str, bound: bool) -> Option<&'static str> {
+        match (self, phase) {
+            (Self::Resume, "paused") => Some("queued"),
+            (Self::Pause, "queued" | "downloading") => Some(stopped(bound, ("pausing", "paused"))),
+            (Self::Cancel, "queued" | "paused" | "downloading") => Some(stopped(bound, ("cancelling", "cancelled"))),
+            _ => None,
+        }
+    }
+
+    pub(crate) const AWAITING_INSTALLER: &'static str = "awaiting_installer";
 }
 
 // 父日志尚无成员号时不可能有写者；已经授权的编号段则必须逐一核对停止。
-fn stopped(r: &Record, phases: (&'static str, &'static str)) -> &'static str {
-    if r.first_transfer.is_some() { phases.0 } else { phases.1 }
+fn stopped(bound: bool, phases: (&'static str, &'static str)) -> &'static str {
+    if bound { phases.0 } else { phases.1 }
 }
 
 impl Service {
@@ -89,7 +104,7 @@ impl Service {
 
     pub(super) fn finish_stop(&self, state: &mut State, id: i64) -> io::Result<DownloadJob> {
         let (slot, receipts) = state.editing(id)?;
-        slot.record.record_stop()?;
+        slot.record.record_stop(&slot.stages)?;
         slot.persist((&self.root, receipts), |r| r.settled = true)?;
         let row = slot.snapshot(receipts)?;
         state.retire(id)?;

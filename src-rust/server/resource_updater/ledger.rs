@@ -48,6 +48,15 @@ impl Ledger {
         Ok(ledger)
     }
 
+    // 报告使用独立副本，避免发布普通清单时把运行索引当作独立文件写进旧账本。
+    pub(super) fn with_runtime(&self, version: Option<ResourceVersion>) -> Self {
+        let mut report = self.clone();
+        if let Some(version) = version {
+            report.resources.insert(super::runtime::ID.into(), version);
+        }
+        report
+    }
+
     pub(super) fn resources(&self) -> &BTreeMap<String, ResourceVersion> {
         &self.resources
     }

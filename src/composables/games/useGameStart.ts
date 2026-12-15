@@ -2,7 +2,7 @@ import { handledFailure, pollRecovered } from '@/diagnostics/operations'
 import type { GameResource, GameSession } from '@/desktop/bridge'
 import { showNotification } from '@/features/feedback/notifications'
 import { gameErrorKey } from '@/features/games/error'
-import { formatGameCaptureWarning, type GameCaptureWarning } from '@/shared/diagnostics/game-capture-warning'
+import { formatGameCaptureWarning, type GameCaptureWarning } from '@/shared/diagnostics/gameCaptureWarning'
 const unavailable = 'game.launch.startFailed'
 type LaunchTarget = Pick<GameResource, 'id' | 'name'>
 

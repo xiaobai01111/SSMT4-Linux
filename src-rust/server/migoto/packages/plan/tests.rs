@@ -22,6 +22,7 @@ fn library(zip_size: u64) -> PackagePlan {
         manifest: Some(Attachment { name: MANIFEST.into(), size: 2, sha256: None }),
         download_url: None,
         runtime_sha256: None,
+        asset_pattern: None,
     }
 }
 
@@ -47,6 +48,10 @@ fn frozen_members_preserve_bounds_and_available_digests() -> anyhow::Result<()> 
     let plan: PackagePlan = serde_json::from_slice(&serde_json::to_vec(&plan)?)?;
     plan.validate(LIBRARY, "v1.0-beta+2")?;
     assert_eq!(plan.members(), 2);
+    // 传输日志的本地叶名独立于上游 ZIP 名，签名清单必须独占第二个编号。
+    assert_eq!(plan.leaf(0)?, "archive.zip");
+    assert_eq!(plan.leaf(1)?, MANIFEST);
+    assert!(plan.leaf(plan.members()).is_err());
     assert_eq!(plan.total(), 5);
     // 计划恢复后仍重建同一个精确标签的下载地址。
     let spec = plan.spec(0, "/tmp/archive.zip".into())?;
@@ -104,7 +109,7 @@ fn package_publish_requires_detached_manifest_and_never_clobbers_cache() -> anyh
     plan.verify(0, &mut zip)?;
     let files = temp.path().join("3DMigoto/packages/xxmi-libs/v1.0-beta+2/files");
     // 即使 ZIP 已复核，缺少独立清单也不能将暂存转为已下载版本。
-    assert!(publish(&data, &plan, (zip.try_clone()?, None)).is_err());
+    assert!(publish(&data, &plan, vec![zip.try_clone()?]).is_err());
     assert!(!files.exists());
 
     // 同名 ZIP 条目不能取代签名清单，也不能留下可部署的半成品。
@@ -113,18 +118,18 @@ fn package_publish_requires_detached_manifest_and_never_clobbers_cache() -> anyh
     collision_plan.verify(0, &mut collision)?;
     let mut manifest = body(b"{}")?;
     plan.verify(1, &mut manifest)?;
-    assert!(publish(&data, &collision_plan, (collision, Some(manifest.try_clone()?))).is_err());
+    assert!(publish(&data, &collision_plan, vec![collision, manifest.try_clone()?]).is_err());
     assert!(!files.exists());
 
     plan.verify(1, &mut manifest)?;
-    publish(&data, &plan, (zip, Some(manifest)))?;
+    publish(&data, &plan, vec![zip, manifest])?;
     assert!(contains_plan(temp.path(), &plan)?);
     // 第二次有效发布应复用第一个结果，不能混入替代 ZIP 或签名清单。
     let mut replacement = archive("d3dx.ini", b"other")?;
     let mut manifest = body(b"[]")?;
     plan.verify(0, &mut replacement)?;
     plan.verify(1, &mut manifest)?;
-    publish(&data, &plan, (replacement, Some(manifest)))?;
+    publish(&data, &plan, vec![replacement, manifest])?;
     let ini = fs::read(files.join("d3dx.ini"))?;
     assert_eq!(ini, b"first");
     let signature = fs::read(files.join(MANIFEST))?;

@@ -1,5 +1,6 @@
 //! 通过真实启动入口测试活动路径和数据库保护。HOME 和 XDG 只注入子进程，每个用例都有独立数据树。
 
+mod config_document;
 use rusqlite::Connection;
 use std::{
     error::Error,
@@ -94,7 +95,8 @@ fn desktop_preferences_preserve_unedited_fields() -> TestResult {
     let user = User::new()?;
     user.bind_roots()?;
     let file = user.current().join("global.conf");
-    let original = [GLOBAL, b"showPlugins=true\n"].concat();
+    // 旧格式中注释符、引号和反斜线都是用户数据，转换时不能吞掉这些字符。
+    let original = [GLOBAL, b"showPlugins=true\nliteral=  # \"x\" \\path=1  \n"].concat();
     seed(&file, &original)?;
     let invoke = |args: &[&str]| user.command().arg("ui-preferences").args(args).output();
     let snapshot = |args: &[&str]| -> Result<serde_json::Value, Box<dyn Error>> { Ok(serde_json::from_slice(&invoke(args)?.stdout)?) };
@@ -112,7 +114,11 @@ fn desktop_preferences_preserve_unedited_fields() -> TestResult {
     assert_file(&file, &original)?;
     assert!(invoke(&["theme", "light"])?.status.success());
     let changed = fs::read_to_string(&file)?;
-    assert!(changed.contains("language=it\n") && changed.contains("custom= a=b \n"));
+    let fields = config_document::parse(&changed)?;
+    assert_eq!(fields["language"].as_str(), Some("it"));
+    assert_eq!(fields["custom"].as_str(), Some(" a=b "));
+    assert_eq!(fields["literal"].as_str(), Some("  # \"x\" \\path=1  "));
+    assert_eq!(fields["showPlugins"].as_str(), Some("true"));
     assert!(!invoke(&["language", "unsupported"])?.status.success());
     assert_eq!(fs::read_to_string(&file)?, changed);
     // 语言写入后再读快照，证明两次独立调用没有用旧值相互覆盖。
@@ -138,7 +144,10 @@ fn desktop_preferences_preserve_unedited_fields() -> TestResult {
     assert_eq!(snapshot(&["appearance", "default"])?, saved);
     assert_eq!(snapshot(&["includePrereleases", "false"])?["includePrereleases"], false);
     assert_eq!(snapshot(&[])?["includePrereleases"], false);
-    assert!(fs::read_to_string(&file)?.contains("custom= a=b \n"));
+    // 反复读取、修改其他偏好之后，历史扩展值仍须完整保留。
+    let fields = config_document::parse(&fs::read_to_string(&file)?)?;
+    assert_eq!(fields["custom"].as_str(), Some(" a=b "));
+    assert_eq!(fields["literal"].as_str(), Some("  # \"x\" \\path=1  "));
     Ok(())
 }
 
@@ -201,29 +210,47 @@ fn github_token_persists_privately_until_cleared() -> TestResult {
 }
 
 #[test]
-fn nexus_token_saves_privately_beside_an_unrelated_directory() -> TestResult {
+fn declared_remote_account_keeps_existing_private_token() -> TestResult {
     use serde_json::{Value, json};
     let user = User::new()?;
     user.bind_roots()?;
     let file = user.current().join("nexus.token");
     let sidecar = file.with_added_extension("tmp");
+    let directory = user.0.path().join(".SSMT4-Linux/resource/Mods");
     fs::create_dir_all(&sidecar)?;
-    seed(&sidecar.join("keep"), b"unrelated Nexus sidecar")?;
-    let invoke = |operation: Value| -> TestResult {
-        let mut child = user.command().args(["ui-migoto", "remote-mods"]).stdin(Stdio::piped()).spawn()?;
-        serde_json::to_writer(child.stdin.take().expect("测试输入管道"), &json!({"game":"fixture","operation":operation}))?;
+    fs::create_dir_all(&directory)?;
+    // 使用真实发布清单核对名称、凭据路径、许可方案及旧密钥的读取。
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("resource/Mods/sources.toml");
+    fs::copy(manifest, directory.join("sources.toml"))?;
+    seed(&sidecar.join("keep"), b"unrelated credential sidecar")?;
+    seed(&file, b"existing-fixture-token")?;
+    let invoke = |operation: Value| -> Result<Value, Box<dyn Error>> {
+        let mut child = user.command().args(["ui-mod-management", "remote-mods"]).stdin(Stdio::piped()).spawn()?;
+        serde_json::to_writer(child.stdin.take().expect("测试输入管道"), &json!({"game":"genshin-impact","operation":operation}))?;
         let output = child.wait_with_output()?;
         assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
-        assert_eq!(output.stdout, b"true");
         assert!(output.stderr.is_empty());
-        Ok(())
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("fixture-token"));
+        Ok(serde_json::from_slice(&output.stdout)?)
     };
-    for sample in ["fixture-nexus-first", "fixture-nexus-replacement"] {
-        invoke(json!({"kind":"save-nexus-token","token":sample}))?;
+    let status = invoke(json!({"kind":"sources"}))?;
+    let sources = status["providers"].as_array().expect("发布清单来源列表");
+    assert_eq!(status["available"], true);
+    assert_eq!(sources[0]["id"], "gamebanana");
+    assert_eq!(sources[0]["name"], "GameBanana");
+    assert!(sources[0]["account"].is_null());
+    assert_eq!(sources[1]["id"], "nexus");
+    assert_eq!(sources[1]["name"], "Nexus Mods");
+    assert_eq!(sources[1]["grantScheme"], "nxm");
+    assert_eq!(sources[1]["account"]["configured"], true);
+    for sample in ["first-fixture-token", "replacement-fixture-token"] {
+        assert_eq!(invoke(json!({"kind":"save-credential","provider":"nexus","token":sample}))?, true);
         assert_file(&file, sample.as_bytes())?;
         assert_eq!(fs::metadata(&file)?.permissions().mode() & 0o777, 0o600);
     }
-    assert_file(&sidecar.join("keep"), b"unrelated Nexus sidecar")
+    assert_eq!(invoke(json!({"kind":"clear-credential","provider":"nexus"}))?, false);
+    assert!(!file.try_exists()?);
+    assert_file(&sidecar.join("keep"), b"unrelated credential sidecar")
 }
 
 /// 档案引导失败可能留下 Chromium 数据，再次启动仍使用活动配置。

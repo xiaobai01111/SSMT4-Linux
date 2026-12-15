@@ -15,12 +15,33 @@ fn draft(args: &[&str]) -> Request {
 }
 
 #[test]
+fn runtime_declarations_is_read_only_and_takes_no_arguments() {
+    // 窗口只能在打开页面前读取宿主快照，不能让校验进程执行候选。
+    assert_eq!(draft(&["runtime-declarations"]).validate().unwrap().max_input, 0);
+    assert!(draft(&["runtime-declarations", "other"]).validate().is_err());
+    assert!(draft(&["runtime-validate"]).validate().is_err());
+    assert!(draft(&["runtime-snapshot"]).validate().is_err());
+    // 只读投影被关闭时，用户仍可调用中央状态与回滚，不接受附加文件路径。
+    assert!(draft(&["resource-update", "runtime-status"]).validate().is_ok());
+    assert!(draft(&["resource-update", "runtime-rollback"]).validate().is_ok());
+    assert!(draft(&["resource-update", "runtime-rollback", "/tmp/other"]).validate().is_err());
+}
+
+#[test]
 fn only_electron_operations_and_flags_are_allowed() {
+    assert!(draft(&["ui-minidump"]).validate().is_ok());
+    assert!(draft(&["ui-minidump", "/tmp/other"]).validate().is_err());
     // 同一测试同时覆盖可用参数和明确不应由窗口启动的宿主操作。
     assert!(draft(&["ui-download-config", "set", "2", "20", "3", "0", "30"]).validate().is_ok());
-    assert!(draft(&["ui-game-profile", "preview", "game-id"]).validate().unwrap().runtime);
+    assert!(draft(&["ui-download-config", "set", "2", "20", "3", "0", "30", "system"]).validate().is_ok());
+    assert!(draft(&["ui-download-config", "set", "2", "20", "3", "0", "30", "direct", "extra"]).validate().is_err());
+    for action in ["patch", "preview", "paths", "loader-check", "migoto-check", "import-draft"] {
+        let operation = draft(&["ui-game-profile", action, "game-id"]).validate().unwrap();
+        assert!(!operation.game && operation.max_input == 8 * 1024 * 1024);
+    }
+    assert!(draft(&["game-runtime-worker", "launch", "/tmp"]).validate().is_err());
     let publisher = draft(&["ui-game-profile", "launch-publisher", "game-id", "9007199254740993"]).validate().unwrap();
-    assert!(publisher.game && publisher.runtime && publisher.max_input == 0);
+    assert!(publisher.game && publisher.max_input == 0);
     assert!(draft(&["ui-storage", "set", "data", "/media/games dir"]).validate().is_ok());
     assert_eq!(draft(&["ui-preferences", "github-token", "save"]).validate().unwrap().max_input, 256);
     assert!(draft(&["ui-preferences", "includePrereleases", "false"]).validate().is_ok());
@@ -34,6 +55,7 @@ fn only_electron_operations_and_flags_are_allowed() {
         &["resource-update", "check-local-git", "/tmp", "HEAD"],
         &["ui-metadata", "apply"],
         &["ui-metadata", "migrate-volume", "x"],
+        &["ui-game-profile", "save", "game-id"],
         &["ui-game-profile", "launch", "game", "/not/a/client-program"],
         &["ui-game-profile", "launch-publisher", "game", "/not/a/client-program"],
         &["ui-game-profile", "launch-publisher", "game", "01"],
@@ -53,20 +75,43 @@ fn only_electron_operations_and_flags_are_allowed() {
 }
 
 #[test]
+fn media_and_settings_accept_only_bounded_private_input() {
+    // 窗口只传正文，媒体路径与未验证的代理不能插入参数列表。
+    for (args, limit) in [
+        (&["ui-game-media"][..], ssmt4_linux::MEDIA_REQUEST_LIMIT),
+        (&["ui-game-profile", "edit", "game-id"][..], ssmt4_linux::PROFILE_EDIT_LIMIT),
+        (&["ui-download-config", "save"][..], ssmt4_linux::download::DOWNLOAD_SETTINGS_LIMIT),
+        (&["ui-migoto", "undeploy-retired"][..], 4096),
+        (&["ui-mod-management", "undeploy-retired"][..], 4096),
+    ] {
+        let mut request = draft(args);
+        request.input = limit;
+        assert!(request.validate().is_ok());
+        request.input += 1;
+        assert!(request.validate().is_err());
+        request.input = 0;
+        request.arguments.push("unexpected".into());
+        assert!(request.validate().is_err());
+    }
+}
+
+#[test]
 fn diagnostic_report_allows_only_the_exact_window_operations() {
     // 报告的路径来自受控调用；预览不使用正文，导出有独立字节上限。
-    let mut preview = draft(&["ui-metadata", "diagnostic-report"]);
+    assert!(draft(&["ui-metadata", "diagnostic-report"]).validate().is_err());
+    assert!(draft(&["ui-metadata", "export-report"]).validate().is_err());
+    let mut preview = draft(&["ui-metadata", "diagnostic-preview"]);
     assert!(preview.validate().is_ok());
     preview.input = 1;
     assert!(preview.validate().is_err());
 
-    let mut export = draft(&["ui-metadata", "export-report"]);
+    let mut export = draft(&["ui-metadata", "diagnostic-save"]);
     export.input = ssmt4_linux::metadata::DIAGNOSTIC_EXPORT_INPUT_LIMIT;
     assert!(export.validate().is_ok());
     export.input += 1;
     assert!(export.validate().is_err());
-    assert!(draft(&["ui-metadata", "export-report", "/tmp"]).validate().is_err());
-    assert!(draft(&["ui-metadata", "diagnostic-report", "--browser-unavailable"]).validate().is_err());
+    assert!(draft(&["ui-metadata", "diagnostic-save", "/tmp"]).validate().is_err());
+    assert!(draft(&["ui-metadata", "diagnostic-preview", "--browser-unavailable"]).validate().is_err());
 }
 
 #[test]
@@ -132,9 +177,26 @@ fn check_permits_belong_only_to_the_interactive_helper() {
 }
 
 #[test]
+fn desktop_records_require_the_current_origin_and_bounded_input() -> io::Result<()> {
+    let session = Uuid::new_v4().to_string();
+    // 正式书签和 Mod 偏好通过与启动观测相同的档案通道。窗口不能增加路径或选择其他来源。
+    let mut data = draft(&["ui-metadata", "browser-data", &session, "file://"]);
+    data.input = 16 * 1024 * 1024;
+    assert!(data.validate().is_ok());
+    verify_browser_request(&data, None, Some(&session))?;
+    assert!(verify_browser_request(&data, Some(3100), Some(&session)).is_err());
+    data.input += 1;
+    assert!(data.validate().is_err());
+    // 来源、会话和参数个数必须在接收正文之前完成匹配。
+    assert!(draft(&["ui-metadata", "browser-data", "missing", "file://"]).validate().is_err());
+    assert!(draft(&["ui-metadata", "browser-data", &session, "file://", "other"]).validate().is_err());
+    Ok(())
+}
+
+#[test]
 fn portable_settings_bridge_accepts_only_pathless_bounded_requests() {
-    // 三个便携输入动作用同一上限，但都不接受客户端选择的真实文件路径。
-    for action in ["portable-preview", "portable-inspect", "portable-restore"] {
+    // 便携桌面通道使用同一上限，但都不接受客户端选择的真实文件路径。
+    for action in ["portable-select", "portable-save", "portable-verify", "portable-queue"] {
         let mut operation = draft(&["ui-metadata", action]);
         operation.input = ssmt4_linux::metadata::PORTABLE_SETTINGS_INPUT_LIMIT;
         assert!(operation.validate().is_ok());
@@ -142,18 +204,24 @@ fn portable_settings_bridge_accepts_only_pathless_bounded_requests() {
         assert!(operation.validate().is_err());
         assert!(draft(&["ui-metadata", action, "unmanaged-path"]).validate().is_err());
     }
-    let mut export = draft(&["ui-metadata", "portable-export"]);
-    assert!(export.validate().is_ok());
-    export.input = 1;
-    assert!(export.validate().is_err());
+    // 原生 CLI 回执含有私有正文，不能从普通窗口通道取得。
+    for action in ["portable-preview", "portable-inspect", "portable-export", "portable-restore", "portable-readonly"] {
+        assert!(draft(&["ui-metadata", action]).validate().is_err());
+    }
 }
 
 #[test]
 fn stale_capability_and_invalid_inputs_fail_closed() -> io::Result<()> {
     assert!(connect_window(Path::new("")).is_err());
     // 故意不用生产运行时：被拒绝的请求不能触发任何程序。
-    let access = WindowAccess { port: None, database_ready: true, browser_session: None };
-    let endpoint = with_service(OsStr::new("/bin/false"), access, |endpoint| {
+    let access = WindowAccess {
+        port: None,
+        profile: Path::new("/fixture"),
+        database_ready: true,
+        runtime_selection: Some("bundled:fixture"),
+        browser_session: None,
+    };
+    let endpoint = with_service(access, |endpoint| {
         // 路径正确不足以通过认证，同一套接字也拒绝不同会话的凭据。
         let wrong = endpoint.with_file_name(Uuid::new_v4().simple().to_string());
         assert!(connect_window(&wrong).is_err());
@@ -163,7 +231,7 @@ fn stale_capability_and_invalid_inputs_fail_closed() -> io::Result<()> {
         rejected_request(endpoint, &save)?;
         // 无开发端口的服务不能接受回环页面冒作当前来源。
         let session = Uuid::new_v4().to_string();
-        let observation = draft(&["ui-metadata", "browser-observe", &session, "http://127.0.0.1:1777", "start"]);
+        let observation = draft(&["ui-metadata", "browser-window", &session, "http://127.0.0.1:1777", "start"]);
         rejected_request(endpoint, &observation)?;
         Ok(endpoint.to_owned())
     })?;

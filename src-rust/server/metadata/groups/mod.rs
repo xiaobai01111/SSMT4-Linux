@@ -17,7 +17,7 @@ mod prepare;
 mod report;
 pub(crate) use prepare::{prepare_batch, prepare_deletion};
 pub(in crate::server::metadata) use report::receipt_groups;
-pub(super) use report::{CONFLICT, Member, UNAVAILABLE, receipt_members};
+pub(super) use report::{AWAITING_CHECK, CONFLICT, Member, UNAVAILABLE, receipt_members};
 
 // 数据库替换续作可暂时看不到活动库，仍须证明已选择的那些凭据未损坏。
 pub(super) fn verify_receipts<'a>(store: &Store, keys: impl IntoIterator<Item = (&'a str, &'a str)>) -> io::Result<()> {

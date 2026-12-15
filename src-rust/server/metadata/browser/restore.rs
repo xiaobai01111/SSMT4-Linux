@@ -11,16 +11,16 @@ use super::{
 use crate::server::metadata::{Item, invalid, plan::ReadOnly, scan};
 use rusqlite::Connection;
 use serde_json::Value;
-use std::{io, path::Path};
+use std::io;
 
 /// 预检发送同样的候选和前态，但子进程不能提交储存事务。
-pub(in crate::server::metadata) fn preflight(data: &Path, _: &Path, item: &Item) -> io::Result<()> {
-    restore_item(data, item, Mode::Preflight)
+pub(in crate::server::metadata) fn preflight(item: &Item) -> io::Result<()> {
+    restore_item(item, Mode::Preflight)
 }
 
 /// 发布成功后的回读会供本轮其他选项和整批复检使用。
-pub(in crate::server::metadata) fn restore(data: &Path, _: &Path, item: &Item) -> io::Result<()> {
-    restore_item(data, item, Mode::Apply)
+pub(in crate::server::metadata) fn restore(item: &Item) -> io::Result<()> {
+    restore_item(item, Mode::Apply)
 }
 
 #[derive(Clone, Copy)]
@@ -30,9 +30,9 @@ pub(super) enum Mode {
 }
 
 // 从已登记来源反查索引键的真实来源；不能由候选载荷自己提供 origin。
-fn restore_item(data: &Path, item: &Item, mode: Mode) -> io::Result<()> {
-    let profile = Profile::locate(data)?;
+fn restore_item(item: &Item, mode: Mode) -> io::Result<()> {
     let store = store()?;
+    let profile = Profile::current(&store)?;
     profile.check_binding(&store)?;
     let mut catalog = observation::origins(&store.db)?;
     catalog.insert(FILE_ORIGIN.into());
@@ -70,7 +70,8 @@ impl Mode {
         let verify = matches!(self, Self::Preflight);
         let change = worker::Change { role, before, after: next, verify_only: verify.then_some(true) };
         // Electron 事务会比较它看到的严格原值，不仅凭之前的离线快照覆盖。
-        let actual = worker::run(endpoint, Some(change))?;
+        let actual =
+            if super::native::restore(endpoint, &change)? { worker::run(endpoint, None)? } else { worker::run(endpoint, Some(change))? };
         let (expected, failure) =
             if verify { (before, "Chromium 预检期间源值已改变") } else { (next, "Chromium 写入后回读不符") };
         let read_back = actual.records.get(role);

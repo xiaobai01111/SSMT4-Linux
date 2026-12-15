@@ -6,19 +6,21 @@ use super::{
     credentials::{command_secret, credential_key, has_auth_url},
     object, text,
 };
-use serde_json::{Map, Value, json};
+use crate::server::migoto::MigotoMode;
+use serde::Deserialize;
+use serde_json::{Map, Value};
 use std::{io, sync::LazyLock};
 
 // 默认值文件仅提供现有运行时字段的形状，不向不完整的草稿补写默认值。
-static DRAFT_SHAPE: LazyLock<Value> = LazyLock::new(|| {
-    json!({
-        "info": {"configName":"","displayName":"","icon":"","cover":"","backgroundType":"","image":"","video":"","fit":"","loop":true,"muted":true},
-        "launch": {"executable":"","args":"","cwd":"","preScript":"","postScript":"","prefix":"","systemPicker":true,"migotoEnabled":false,"migotoMode":"dx11","env":[]},
-        "runtime": serde_json::from_str::<Value>(include_str!("../../../../../electron/shared/game-runtime-defaults.json")).expect("runtime schema")
-    })
+static DRAFT_SHAPE: LazyLock<io::Result<Value>> = LazyLock::new(|| {
+    let mut schema: Value = crate::distribution::runtime("gameProfileDefaults.toml")?;
+    if !schema.is_object() {
+        return Err(bad_record());
+    }
+    schema["runtime"] = crate::distribution::runtime("gameRuntimeDefaults.toml")?;
+    Ok(schema)
 });
 
-/// 已保存草稿与回读使用同一形状，未知字段不被静默丢弃。
 pub(super) fn validate(value: &Value, fields: &Map<String, Value>) -> io::Result<()> {
     if fields.keys().any(|key| !matches!(key.as_str(), "formatVersion" | "draft" | "needsConfiguration")) {
         return Err(bad_record());
@@ -27,7 +29,7 @@ pub(super) fn validate(value: &Value, fields: &Map<String, Value>) -> io::Result
     if let Some(roles) = configuration {
         validate_configuration(roles)?;
     }
-    validate_object(&value["draft"], &DRAFT_SHAPE, "")?;
+    validate_object(&value["draft"], DRAFT_SHAPE.as_ref().map_err(|e| io::Error::other(e.to_string()))?, "")?;
     validate_info(&value["draft"]["info"])
 }
 
@@ -86,10 +88,10 @@ impl DraftField<'_> {
 
     // 普通文本里的认证 URL 也需要拦截；命令参数规则仅在启动域使用。
     fn validate_text(&self, value: &Value) -> io::Result<()> {
-        let value = text(value)?;
-        if self.scope == "launch" && self.key == "migotoMode" && !matches!(value, "dx11" | "dx12" | "zzmidx12" | "wwmi-dx12") {
+        if self.scope == "launch" && self.key == "migotoMode" && MigotoMode::deserialize(value).is_err() {
             return Err(bad_record());
         }
+        let value = text(value)?;
         let command = self.scope == "launch" && matches!(self.key, "args" | "preScript" | "postScript");
         if has_auth_url(value) || (command && command_secret(value)) {
             return Err(bad_record());

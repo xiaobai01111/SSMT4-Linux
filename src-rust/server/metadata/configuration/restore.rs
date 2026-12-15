@@ -75,7 +75,7 @@ fn render_home(fields: Option<Settings>, live: Option<&Live>) -> io::Result<Opti
         .unwrap_or_default();
     merged.retain(|key, _| !home_games::is_field(key));
     merged.extend(fields.unwrap_or_default());
-    Ok(Some(render_document(Scope::Global, &merged)))
+    render_document(Scope::Global, &merged).map(Some)
 }
 
 fn restorable_game_fields(live: &Live, writing: bool) -> io::Result<Option<&Settings>> {
@@ -102,7 +102,7 @@ fn render_game(scope: Scope<'_>, fields: Option<Settings>, live: Option<&Live>) 
             return Err(io::Error::new(io::ErrorKind::InvalidData, "Existing configuration credentials must be retained"));
         }
     }
-    Ok(Some(render_document(scope, &fields)))
+    render_document(scope, &fields).map(Some)
 }
 
 // 先解码可信候选再检查活动文件。无效归档不能创建空目录或留下半成品。
@@ -171,7 +171,7 @@ fn budget_missing_target(root: &File, item: &Item, budget: &mut StageBudget) -> 
     // 游戏目录缺失时估算父目录和候选；预检仍不创建目录。
     ReadOnly::Config.check(root)?;
     let scope = scope(item)?;
-    let text = render_document(scope, &archived_fields(item, scope)?);
+    let text = render_document(scope, &archived_fields(item, scope)?)?;
     budget.include(root, Some(&text), true)
 }
 

@@ -10,6 +10,7 @@ use super::{
     Record,
     deploy::CacheDeployment,
     invalid,
+    journal::frozen,
     layout::MEDIA,
     manifest::Plan,
     transfer::{Frozen, parent_of},
@@ -81,6 +82,10 @@ impl Game {
         if let Some(file) = task_cache::open_record(&self.directory, "game.json".as_ref())? {
             self.record_file(out, "game.json", &file)?;
         }
+        // 显示文件不是介质的归属证据。同名异常项留给未登记扫描，不能截断其余成员的盘点。
+        if let Err(error) = self.observe_progress(out) {
+            out.issues.push(format!("游戏安装任务 {} 的进度快照：{error}", self.record.id));
+        }
         let Some(sha) = self.record.plan_sha256.as_deref() else {
             return Ok(());
         };
@@ -98,6 +103,14 @@ impl Game {
         let usage = settlement::usage((&self.record, frozen.plan()), (deploy.as_ref(), ended), out);
         let usage = self.visit_members(&frozen, (deploy.as_ref(), usage), out)?;
         self.visit_deployment(out, (deploy.as_ref(), frozen.plan()), usage)
+    }
+
+    fn observe_progress(&self, out: &mut Inventory) -> io::Result<()> {
+        let sample = super::samples::read_snapshot(&self.directory, &self.record);
+        if let Some((file, _, _)) = crate::server::game_install::retire::candidate(sample)?.flatten() {
+            self.record_file(out, super::samples::NAME, &file)?;
+        }
+        Ok(())
     }
 
     fn visit_deployment(&self, out: &mut Inventory, (deploy, plan): (Option<&CacheDeployment>, &Plan), usage: Usage) -> io::Result<()> {
@@ -200,16 +213,6 @@ fn check_binding(directory: &File, record: &Record, id: i64) -> io::Result<()> {
         return Err(invalid());
     }
     Ok(())
-}
-
-fn frozen(root: &Path, (directory, record): (&File, &Record), db: &Connection) -> io::Result<(Frozen, File)> {
-    let (frozen, file) = Frozen::inspect((root, record.id), directory.try_clone()?, db)?;
-    record.check_plan(frozen.plan())?;
-    // 不能混用两次读取之间刚发生变化的父任务头与子计划。
-    if frozen.digest() != record.sha()? {
-        return Err(invalid());
-    }
-    Ok((frozen, file))
 }
 
 fn media(task: &File, deploy: Option<&CacheDeployment>) -> io::Result<Option<File>> {

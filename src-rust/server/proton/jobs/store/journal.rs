@@ -33,7 +33,7 @@ fn invalid() -> io::Error {
 impl Job {
     // 在阶段落盘之后提交运维事件，持久任务号也适用于重启后的诊断。
     pub(super) fn log_phase(&self, from: &str) {
-        crate::logging::business::phase(self.kind.directory(), (self.id, None), (from, &self.phase, self.error.as_deref()));
+        crate::logging::business::phase(self.kind.id(), (self.id, None), (from, &self.phase, self.error.as_deref()));
     }
 
     // 目录名、正文版本和工作区必须指向同一任务，不能仅凭一个文件名恢复。
@@ -135,7 +135,11 @@ impl Journal {
         let job = self.bound(root)?;
         let (name, total) = job.display();
         let name = name.to_owned();
-        let mut item = DownloadJob::new((job.id, super::super::Subject::Component(job.kind, job.release_id)), job.phase, (name, total));
+        let mut item = DownloadJob::new(
+            (job.id, super::super::Subject::Component(job.kind.id().to_owned(), job.release_id)),
+            job.phase,
+            (name, total),
+        );
         item.task = job.binding.map(|b| b.id);
         item.error = job.error;
         Ok(item)

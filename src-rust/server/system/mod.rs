@@ -1,7 +1,14 @@
 //! App 按需调用系统检测。缺失的证据和探测过程中的错误分别返回给调用者。
 
+mod autostart;
+pub use autostart::ui_autostart;
+mod host;
+pub use host::ui_host_info;
+mod minidump;
+pub use minidump::ui_minidump;
 mod dependencies;
 pub(crate) use dependencies::getent_path;
+pub(super) use dependencies::run_command;
 pub use dependencies::{system_electron, ui_system_dependencies};
 mod display_session;
 mod distribution;
@@ -10,6 +17,7 @@ mod gpu;
 mod report;
 mod steamos;
 mod vulkan;
+mod window;
 pub use report::ui_system_info;
 
 use std::{

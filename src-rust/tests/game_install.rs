@@ -32,6 +32,11 @@ fn external_directory_keeps_source_and_private_workspace_separate() {
 }
 
 #[test]
+fn external_native_entry_uses_saved_profile_and_rechecks_the_original_disk() {
+    scenario("external-native");
+}
+
+#[test]
 fn external_access_failures_preserve_binding_and_pending_update() {
     scenario("external-access");
 }

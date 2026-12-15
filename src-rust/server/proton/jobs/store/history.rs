@@ -1,8 +1,9 @@
 //! 主库永久保留结算回执；
+//! 旧记录的显示与活动任务的安装资格分别验证。
 //! 下载中心从独立的可见索引分页，不写链接或待执行命令。
 
 use super::super::{Subject, launcher_installer};
-use super::{DownloadJob, Job, Kind, Store};
+use super::{DownloadJob, Job, Store};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::io;
 
@@ -39,7 +40,7 @@ pub(super) fn insert(conn: &Connection, job: &Job, result: (&str, Option<&str>))
     let (phase, error) = result;
     let (name, size) = job.display();
     let total = size.map(db_size).transpose()?;
-    let values = params![job.id, job.kind.directory(), job.release_id, phase, name, total, error];
+    let values = params![job.id, job.kind.id(), job.release_id, phase, name, total, error];
     let inserted = conn.execute(INSERT, values)?;
     if inserted != 1 {
         return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -49,7 +50,7 @@ pub(super) fn insert(conn: &Connection, job: &Job, result: (&str, Option<&str>))
         let linked = conn.execute(
             "INSERT INTO component_job_retries(failed_job,retry_job)
             SELECT job_id,?2 FROM install_history WHERE job_id=?1 AND kind=?3 AND release_id=?4 AND phase='failed'",
-            params![failed, job.id, job.kind.directory(), job.release_id],
+            params![failed, job.id, job.kind.id(), job.release_id],
         )?;
         if linked != 1 {
             return Err(rusqlite::Error::QueryReturnedNoRows);
@@ -128,7 +129,7 @@ fn projection(r: &Row<'_>) -> rusqlite::Result<DownloadJob> {
     let subject = match kind {
         HistoryKind::Game => Subject::Game(release),
         HistoryKind::Migoto => Subject::Migoto(release),
-        HistoryKind::RemoteMod => Subject::RemoteMod(release),
+        HistoryKind::RemoteMod => Subject::remote_history(release),
         HistoryKind::LauncherInstaller => Subject::LauncherInstaller(release),
         HistoryKind::Component(kind) => Subject::Component(kind, release),
     };
@@ -195,29 +196,41 @@ fn visible_page(conn: &Connection, cursor: Option<i64>) -> rusqlite::Result<Vec<
 
 pub(super) use crate::server::game_install::registry::database_floor as high_water;
 
-#[derive(Clone, Copy)]
 enum HistoryKind {
     Game,
     Migoto,
     RemoteMod,
     LauncherInstaller,
-    Component(Kind),
+    Component(String),
 }
 
-// 历史查阅也必须拒绝未知类别，不能把它错误导向另一个组件库。
+// 终态只展示组件的稳定标识，退役组件不参与活动工作器或卸载授权。
 impl rusqlite::types::FromSql for HistoryKind {
     fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        // 表驱动映射不宽容新字符串，未知类别仍然是库记录错误。
-        const SUBJECTS: &[(&str, HistoryKind)] = &[
-            ("game", HistoryKind::Game),
-            ("migoto", HistoryKind::Migoto),
-            ("remote_mod", HistoryKind::RemoteMod),
-            (launcher_installer::KIND, HistoryKind::LauncherInstaller),
-            ("proton", HistoryKind::Component(Kind::Proton)),
-            ("dxvk", HistoryKind::Component(Kind::Dxvk)),
-            ("vkd3d", HistoryKind::Component(Kind::Vkd3d)),
-        ];
-        let key = value.as_str()?;
-        SUBJECTS.iter().find_map(|&(name, kind)| (key == name).then_some(kind)).ok_or(rusqlite::types::FromSqlError::InvalidType)
+        use rusqlite::types::FromSqlError;
+        match value.as_str()? {
+            "game" => Ok(Self::Game),
+            "migoto" => Ok(Self::Migoto),
+            "remote_mod" => Ok(Self::RemoteMod),
+            launcher_installer::KIND => Ok(Self::LauncherInstaller),
+            id if crate::server::proton::valid_component_id(id) => Ok(Self::Component(id.to_owned())),
+            _ => Err(FromSqlError::InvalidType),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retired_component_history_remains_readable() -> rusqlite::Result<()> {
+        let db = Connection::open_in_memory()?;
+        // 终态回执已封存；展示旧项目时目录无需再包含该组件。
+        let row = db.query_row("SELECT 104,'retired-stack','example.1','complete','Saved release',10,NULL,10,0", [], projection)?;
+        let receipt = serde_json::to_value(row).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+        assert_eq!(receipt["kind"], "retired-stack");
+        assert_eq!(receipt["releaseId"], "example.1");
+        Ok(())
     }
 }

@@ -2,7 +2,7 @@ import { expect, test, vi } from 'vitest'
 import { nextTick } from 'vue'
 import RuntimeStep from '@/components/onboarding/RuntimeStep.vue'
 import type { DownloadJob, LocalProton, ProtonFamily, ProtonLibrary, ResourceCheck, SystemDependencies } from '@/desktop/bridge'
-import { translate } from '../../../locales/translate.mjs'
+import { translate } from '../../../src/shared/translate.ts'
 import { button } from '../operations/dom'
 import { mountSurface } from '../support/mount'
 
@@ -13,27 +13,28 @@ const click = (root: HTMLElement, key: string) => button(root, text(key)).click(
 const source = { id: 'origin', name: 'Resources' }
 const ready: ResourceCheck = { sources: [source], configuration: '/resources.toml', preview: null, local: { resource: '3' } }
 const release = { id: 'ge.1.2', version: 'GE-Proton', source: 'GE', published: '2026-08-15', arch: 'x86_64', size: 2048 }
-const family: ProtonFamily = { id: 'ge', name: 'GE', installable: true, error: null, versions: [release] }
+const family: ProtonFamily = { id: 'ge', name: 'GE', installable: true, error: null, versions: [release], releaseActions: { [release.id]: 'install' } }
 const installed: LocalProton = { ...release, path: '/proton/GE-Proton', family: 'GE', familyId: 'ge', packageType: 'binary', managed: true }
 // 观察时仍用宿主原始任务号，不转换成可能丢失精度的 JS 数字。
 const queued: DownloadJob = { jobId: '9223372036854775760', kind: 'proton', releaseId: release.id, name: release.version,
   phase: 'queued', received: 0, total: release.size, bytesPerSecond: 0, etaSeconds: null, processedEntries: null, error: null }
-const library = (...versions: LocalProton[]): ProtonLibrary => ({ directory: '/proton', versions, warnings: [] })
+const library = (...versions: LocalProton[]): ProtonLibrary => ({ directory: '/proton', versions, warnings: [],
+  releaseActions: versions.length ? { [release.id]: 'installed' } : {} })
 
 async function mountRuntime(umu: SystemDependencies['umu']) {
   // 本机环境与远程目录独立注入，以记录用户授权之前实际访问了哪个桥接方法。
   const onReport = vi.fn()
   const proton = {
-    local: vi.fn<Desktop['proton']['local']>().mockResolvedValue({ value: library() }),
-    remote: vi.fn<Desktop['proton']['remote']>().mockResolvedValue({ value: [family] }),
-    importInstalled: vi.fn<Desktop['proton']['importInstalled']>().mockResolvedValue({ value: null }),
+    local: vi.fn<Desktop['versions']['local']>().mockResolvedValue({ value: library() }),
+    remote: vi.fn<Desktop['versions']['remote']>().mockResolvedValue({ value: [family] }),
+    importInstalled: vi.fn<Desktop['versions']['importInstalled']>().mockResolvedValue({ value: null }),
   }
-  const downloads = { list: vi.fn(), enqueue: vi.fn().mockResolvedValue({ value: queued }), get: vi.fn() }
+  const downloads = { list: vi.fn(), resume: vi.fn(), enqueue: vi.fn().mockResolvedValue({ value: queued }), get: vi.fn() }
   // list 只用于监视误触全局订阅；该步骤的正常路径只查询一个任务。
   const resourceCheck = vi.fn<Desktop['resourceCheck']>().mockResolvedValue(ready)
   const systemDependencies = vi.fn<Desktop['systemDependencies']>().mockResolvedValue({ umu })
   const { root } = await mountSurface(RuntimeStep, { props: { onReport },
-    globals: { ssmt4Desktop: { proton, downloads, resourceCheck, systemDependencies } } })
+    globals: { ssmt4Desktop: { versions: proton, downloads, resourceCheck, systemDependencies } } })
   return { root, onReport, proton, downloads, resourceCheck }
 }
 
@@ -59,7 +60,7 @@ test('在线目录不自动入队；只追踪用户所选任务并复核本地�
   await vi.waitFor(() => expect(root.querySelector('#runtime-release')).not.toBeNull())
   const install = button(root, text('onboarding.runtime.protonDownload'))
   // 清单出现和选择版本都不视作已授权下载。
-  expect(proton.remote).toHaveBeenCalledExactlyOnceWith(true)
+  expect(proton.remote).toHaveBeenCalledExactlyOnceWith('proton', true)
   expect(install.disabled).toBe(true)
   expect(downloads.enqueue).not.toHaveBeenCalled()
   const select = root.querySelector<HTMLSelectElement>('#runtime-release')!
@@ -71,8 +72,15 @@ test('在线目录不自动入队；只追踪用户所选任务并复核本地�
 
   // 任务结算只触发本地目录再扫，直到宿主确认版本才报告就绪。
   proton.local.mockResolvedValueOnce({ value: library(installed) })
+  // 首次返回已暂停的任务。引导页仅在宿主发布继续操作后允许用户提交。
+  downloads.enqueue.mockResolvedValueOnce({ value: { ...queued, phase: 'paused', actions: ['resume'] } })
+  downloads.resume.mockResolvedValueOnce({ value: queued })
   downloads.get.mockResolvedValueOnce({ value: { ...queued, phase: 'complete' } })
   install.click()
+  await vi.waitFor(() => expect(button(root, text('download.action.resume')).disabled).toBe(false))
+  expect(downloads.resume).not.toHaveBeenCalled()
+  click(root, 'download.action.resume')
+  expect(downloads.resume).toHaveBeenCalledExactlyOnceWith(queued.jobId)
   await vi.waitFor(() => expect(onReport).toHaveBeenLastCalledWith({ state: 'ready', warnings: 0 }), { timeout: 3_000 })
   expect(proton.local).toHaveBeenCalledTimes(2)
   expect(downloads.enqueue).toHaveBeenCalledExactlyOnceWith('proton', release.id)

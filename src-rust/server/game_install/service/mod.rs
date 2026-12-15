@@ -1,5 +1,5 @@
 //! 单宿主在内存中索引活动父任务；
-//! 持久状态只在阶段交接时写回，下载速度和轮询不刷盘。
+//! 父记录只在交接时写回，显示快照在同一把锁内限频写入任务目录。
 
 mod cache_scan;
 mod control;
@@ -10,7 +10,9 @@ mod journal;
 mod maintenance;
 mod processing;
 mod retirement;
-pub(crate) use retirement::prepare_retirement;
+mod samples;
+pub(super) use retirement::prepare_retirement;
+pub(super) use samples::{NAME as PROGRESS_FILE, Publication};
 mod startup;
 mod status;
 #[cfg(test)]
@@ -21,8 +23,10 @@ mod worker;
 use super::{deploy, installer, layout, manifest, registry, task_record, transfer};
 use crate::server::{
     database::{self, Database},
+    download::DownloadManager,
     proton::DownloadJob,
     task_cache,
+    task_progress::{self, Stage},
 };
 pub(crate) use cache_scan::{GameRelease, LockedGameRelease, cache_scan};
 pub(crate) use control::Control;
@@ -55,7 +59,9 @@ struct Slot {
     rate: u64,
     disk_rate: u64,
     busy: bool,
-    last_sample: std::cell::Cell<Option<Instant>>,
+    last_sample: Option<Instant>,
+    snapshot_file: samples::Destination,
+    stages: Vec<Stage>,
     progress: Option<super::progress::InstallProgress>,
     problem: Option<String>,
     // 仅观察向导或重放结算才需要定时唤醒；
@@ -152,7 +158,7 @@ impl State {
 }
 
 impl Service {
-    pub(crate) fn for_user() -> io::Result<Self> {
+    pub(crate) fn for_user(manager: &DownloadManager) -> io::Result<Self> {
         let _layout = crate::server::filesystem::locations::writer_session()?;
         let dirs = crate::server::filesystem::UserDirs::current()?;
         let data = dirs.open_data_dir()?;
@@ -163,7 +169,7 @@ impl Service {
         external_update::restore(state.receipts.read_connection().map_err(io::Error::other)?)?;
         let mut startup = startup::Publications::default();
         for id in task_cache::entries(&root)? {
-            if let Some(slot) = Self::restore(&root, id, &state.receipts)? {
+            if let Some(slot) = Self::restore((&root, &state.receipts), id, |plan| transfer::confirmed(manager, plan))? {
                 if state.game(&slot.record.game_id).is_some() {
                     return Err(io::Error::other("同一游戏存在多个未结父任务"));
                 }
@@ -182,7 +188,11 @@ impl Service {
 
     // 组件和普通下载没有父记录；启动前只导入经过校验的旧游戏任务。
     // 恢复依次核对父库、缓存身份和历史；成功历史不再依赖待回收的日志。
-    fn restore(root: &Path, id: i64, db: &Database) -> io::Result<Option<Slot>> {
+    fn restore(
+        (root, db): (&Path, &Database),
+        id: i64,
+        confirmed: impl FnOnce(&transfer::Frozen) -> io::Result<u64>,
+    ) -> io::Result<Option<Slot>> {
         let (_, dir) = task_cache::open_task(root, id)?;
         let conn = db.read_connection().map_err(io::Error::other)?;
         let Some(r) = task_record::restore::<Record>(conn, (id, &dir), |r| r.validate(id))? else {
@@ -207,24 +217,29 @@ impl Service {
             crate::server::cache_management::settled(crate::server::cache_management::Source::GameInstall);
             return Ok(None);
         }
-        Self::restore_active((root, db), dir, r)
+        Self::restore_active((root, db), Slot::new(dir, r), confirmed)
     }
 
     // 尚未结算的父任务还须核对冻结计划与本轮恢复阶段。
     // 失败或取消没有后续派工，即使冻结文件已回收也可补交原终态。
-    fn restore_active((root, db): (&Path, &Database), dir: File, r: Record) -> io::Result<Option<Slot>> {
-        if let Some(sha) = &r.plan_sha256
-            && !matches!(r.phase.as_str(), "failed" | "cancelled")
-        {
-            r.check_plan(&manifest::Plan::load(&dir, sha)?)?;
-        }
-        let mut slot = Slot::new(dir, r);
+    fn restore_active(
+        (root, db): (&Path, &Database),
+        mut slot: Slot,
+        confirmed: impl FnOnce(&transfer::Frozen) -> io::Result<u64>,
+    ) -> io::Result<Option<Slot>> {
         if matches!(slot.record.phase.as_str(), "failed" | "cancelled") {
-            slot.record.record_stop()?;
+            slot.record.record_stop(&samples::load(&slot.dir, &slot.record).1)?;
             slot.persist((root, db), |r| r.settled = true)?;
             return Ok(None);
         }
-        slot.restore_sample(db)?;
+        let received = if slot.record.plan_sha256.is_some() {
+            let conn = db.read_connection().map_err(io::Error::other)?;
+            let (plan, _) = journal::frozen(root, (&slot.dir, &slot.record), conn)?;
+            slot.initial_bytes(|| confirmed(&plan))
+        } else {
+            slot.record.received
+        };
+        slot.restore_sample(received);
         Ok(Some(slot))
     }
 
@@ -251,8 +266,14 @@ impl Service {
     // 已结任务不通过活动表重建；调用者会查同一编号的持久历史。
     pub(crate) fn active_job(&self, id: i64) -> io::Result<Option<DownloadJob>> {
         let state = self.lock()?;
-        let slot = state.active.get(&id);
-        slot.map(|s| s.snapshot(&state.receipts)).transpose()
+        let Some(slot) = state.active.get(&id) else { return Ok(None) };
+        let mut row = slot.snapshot(&state.receipts)?;
+        // 升级前的阶段只作为历史前缀。当前字节即使为零也不从历史回填。
+        row.stage_history = task_progress::history(&state.receipts, id)?;
+        if !row.stage_history.last().is_some_and(Stage::terminal) {
+            task_progress::append_active(&mut row.stage_history, &slot.stages);
+        }
+        Ok(Some(row))
     }
 
     pub(crate) fn page(&self, after: Option<i64>) -> io::Result<Vec<DownloadJob>> {

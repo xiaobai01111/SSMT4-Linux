@@ -9,35 +9,28 @@ pub(in super::super) use crate::server::game_install::service::Control;
 // transition 只裁决业务阶段；它本身不派工，也不对底层传输发出请求。
 impl Control {
     pub(super) fn transition(self, phase: &str, bound: bool) -> io::Result<Option<&'static str>> {
-        use Control::*;
         // 相同意图重复提交不会移动队列位置，也不向写入者重复发送控制。
         if self.accepted(phase) {
             return Ok(None);
         }
-        match (self, phase) {
-            // 即使归档任务已经完成，安装边界之后也不接受迟到的命令。
-            (_, "verifying" | "extracting" | "publishing") => {
-                Err(io::Error::other(UiIssue::new("DOWNLOAD_INSTALL_STARTED", "安装已开始，不能更改此任务。")))
-            }
-            (Resume, "paused") => Ok(Some("queued")),
-            (Pause, "queued" | "downloading") => Ok(Some(stop_phase(("paused", "pausing"), phase, bound))),
-            (Cancel, "queued" | "paused" | "downloading") => Ok(Some(stop_phase(("cancelled", "cancelling"), phase, bound))),
-            _ => Err(io::Error::other(UiIssue::new("DOWNLOAD_INVALID_PHASE", "当前阶段不接受此操作。"))),
+        // 即使归档任务已经完成，安装边界之后也不接受迟到的命令。
+        if matches!(phase, "verifying" | "extracting" | "publishing") {
+            return Err(io::Error::other(UiIssue::new("DOWNLOAD_INSTALL_STARTED", "安装已开始，不能更改此任务。")));
         }
+        self.next_phase(phase, bound)
+            .map(Some)
+            .ok_or_else(|| io::Error::other(UiIssue::new("DOWNLOAD_INVALID_PHASE", "当前阶段不接受此操作。")))
     }
 
-    fn accepted(self, phase: &str) -> bool {
-        match self {
-            Self::Resume => matches!(phase, "queued" | "downloading"),
-            Self::Pause => matches!(phase, "paused" | "pausing"),
-            Self::Cancel => matches!(phase, "cancelled" | "cancelling"),
-        }
+    // 只有真实的阶段变化才向窗口提供操作。绑定写者只改变排空方式。
+    pub(super) fn next_phase(self, phase: &str, bound: bool) -> Option<&'static str> {
+        // 已占槽的解析、缓存检查和归档传输均须交回执行权，不能立刻宣告停止。
+        self.transfer_transition(phase, bound || phase == "downloading")
     }
-}
 
-// 已占槽的解析、缓存检查和归档传输均须交回执行权，不能立刻宣告停止。
-fn stop_phase(states: (&'static str, &'static str), phase: &str, bound: bool) -> &'static str {
-    if bound || phase == "downloading" { states.1 } else { states.0 }
+    pub(super) fn supports_remote(self) -> bool {
+        matches!(self, Self::Cancel)
+    }
 }
 
 impl Center<'_> {

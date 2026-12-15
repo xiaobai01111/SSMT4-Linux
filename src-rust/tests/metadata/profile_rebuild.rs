@@ -27,7 +27,7 @@ fn missing() -> Result<Home> {
 fn missing_with(contents: &Value) -> Result<Home> {
     let home = seeded(contents)?;
     // 留住原 inode，避免测试文件系统重新分配同一身份给无关目录。
-    move_fixture(home.root().join("electron"), home.0.path().join("original"))?;
+    move_fixture(home.profile(), home.0.path().join("original"))?;
     Ok(home)
 }
 
@@ -42,7 +42,7 @@ fn seeded(contents: &Value) -> Result<Home> {
 
 // 不接受悬空链接或权限错误充作“未创建”；这里断言缺的是目录项本身。
 fn no_profile(home: &Home) {
-    let path = home.root().join("electron");
+    let path = home.profile();
     assert!(path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound), "档案不应存在：{path:?}");
 }
 
@@ -120,7 +120,7 @@ fn replaced_profile_file_directory_and_links_never_authorize_a_rebuild() -> Resu
     let home = missing()?;
     let removed = confirmation(&home.check()?);
     let original = home.0.path().join("original");
-    let path = home.root().join("electron");
+    let path = home.profile();
     // 指向原件的链接与悬空链接都是已被占用的目录项。
     for target in [&original, &home.0.path().join("not-found")] {
         symlink(target, &path)?;
@@ -163,25 +163,9 @@ fn unverified_backup_never_creates_a_profile_or_issues_a_receipt() -> Result {
 }
 
 #[test]
-fn missing_isolation_keeps_the_recovery_point_and_plan() -> Result {
-    let home = missing()?;
-    let digest = home.current_digest(KIND, &key(STATIC))?;
-    queue(&home)?;
-    let unavailable = home.command().env("PATH", home.0.path()).args(APPLY).output()?;
-    assert!(!unavailable.status.success());
-    let status = home.json(STATUS)?;
-    assert_eq!(status["pending"], true);
-    assert!(status["browserProfileRebuiltAt"].is_null());
-    no_profile(&home);
-    assert!(digest.is_some());
-    assert_eq!(home.current_digest(KIND, &key(STATIC))?, digest);
-    Ok(())
-}
-
-#[test]
 fn replaced_initialized_profile_requires_empty_owned_records() -> Result {
     let home = missing()?;
-    let profile = home.root().join("electron");
+    let profile = home.profile();
     assert_occupied_profile_is_blocked(&home, &profile)?;
 
     // 浏览器已初始化过目录，但应用拥有的记录确实为空。
@@ -209,7 +193,7 @@ fn assert_occupied_profile_is_blocked(home: &Home, profile: &Path) -> Result {
 fn persisted_profile_reset_is_verified_without_writing_original_and_only_current_confirmation_applies() -> Result {
     let trusted = records("私有书签");
     let home = seeded(&trusted)?;
-    let profile = home.root().join("electron");
+    let profile = home.profile();
     let record = profile.join("IndexedDB/record.json");
     let marker = profile.join("unrelated");
     let original = fs::metadata(&profile)?.ino();
@@ -239,7 +223,7 @@ fn persisted_profile_reset_is_verified_without_writing_original_and_only_current
     assert_ne!(fs::metadata(&profile)?.ino(), original);
     assert!(!marker.exists());
     // 只恢复所选值；整个旧目录的 inode 和无关文件都留在归档名下。
-    let archive = fs::read_dir(home.root())?
+    let archive = fs::read_dir(profile.parent().context("档案缺少父目录")?)?
         .collect::<std::io::Result<Vec<_>>>()?
         .into_iter()
         .map(|entry| entry.path())
@@ -260,7 +244,7 @@ case "$request" in
   *'"change":null'*|*'"verifyOnly":true'*) ;;
   *) mkdir -p "$(dirname "$file")"; cp "$HOME/approved.json" "$file" ;;
 esac
-if [ -e "$HOME/fail-after" ] && [ -e "$HOME/.SSMT4-Linux/electron/IndexedDB/record.json" ]; then exit 1; fi
+if [ -e "$HOME/fail-after" ] && [ -e "$HOME/.local/share/ssmt4-linux/electron/IndexedDB/record.json" ]; then exit 1; fi
 if [ -e "$file" ]; then cat "$file"; else printf '{"records":{},"unreadable":[],"credentials":[]}'; fi
 "#;
 
@@ -297,7 +281,7 @@ fn interrupted_publication_resumes_only_with_its_own_verified_inode() -> Result 
     let home = missing()?;
     let dir = home.0.path();
     let parked = dir.join("staged");
-    let path = home.root().join("electron");
+    let path = home.profile();
     interrupt(&home, &path)?;
     move_fixture(&path, &parked)?;
     // 两代目录同时存在于同一文件系统，排除短期 inode 重用造成的假通过。
@@ -348,7 +332,7 @@ fn a_second_window_cannot_open_a_reappeared_profile_while_rebuilding() -> Result
     let home = missing()?;
     // 即使原目录回来，尚未核销的专用待办仍高于当前目录存在性的判断。
     let owner = queue_during_recovery(&home)?;
-    let path = home.root().join("electron");
+    let path = home.profile();
     move_fixture(home.0.path().join("original"), &path)?;
     // 第一窗口仍持有布局租约；第二窗口不执行恢复，也不能趁原目录回来就切回普通模式。
     isolated_from(&home, &path)?.finish(None)?;
@@ -360,8 +344,8 @@ fn a_second_window_cannot_open_a_reappeared_profile_while_rebuilding() -> Result
 fn protected_compensation_reopens_in_recovery_without_publishing_or_blocking_preferences() -> Result {
     let trusted = records("私有书签");
     let home = seeded(&trusted)?;
-    let root = home.root();
-    let active = root.join("electron");
+    let active = home.profile();
+    let root = active.parent().context("档案缺少父目录")?;
     let empty = json!({"records":{},"unreadable":[],"credentials":[]});
     write_fixture(active.join("unrelated"), b"original")?;
     configure_worker(&home, &trusted)?;

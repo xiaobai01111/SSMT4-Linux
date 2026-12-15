@@ -9,7 +9,7 @@ pub(super) use network::temporary;
 mod pages;
 mod release;
 mod remote;
-pub(crate) use config::manifest_version;
+pub(crate) use config::Manifest;
 pub(super) use config::{Config, valid_source_id};
 
 #[cfg(test)]

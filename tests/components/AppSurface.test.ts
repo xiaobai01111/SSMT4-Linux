@@ -25,6 +25,8 @@ test('读取开始状态前后都不挂载业务页，直接访问与后续导�
   await vi.waitFor(() => expect(router.currentRoute.value.fullPath).toBe('/'))
   await router.push('/downloads')
   expect(router.currentRoute.value.fullPath).toBe('/')
+  // 等待真实的异步向导模块加载，再核对欢迎页的界面和宿主版本。
+  await vi.dynamicImportSettled()
   await vi.waitFor(() => expect(root.querySelector('[role="dialog"][aria-modal="true"] .welcome')?.textContent).toContain('2.3.4'))
   expect(root.querySelector('nav, dialog, .settings')).toBeNull()
   expect(resourceCheck).not.toHaveBeenCalled()

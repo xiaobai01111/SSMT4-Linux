@@ -1,6 +1,7 @@
 //! 启动和预检共用 Mod Bridge 的工作区、正文与部署快照规则。
 
-use super::{TargetPurpose, options, publisher_body, resolve_target, worker, worker_input};
+use super::{RuntimeMode, TargetPurpose, bridge, environment, options, publisher_body, resolve_target, worker_input};
+use crate::server::migoto::{BridgeStrategy, Protocol};
 use crate::server::{
     filesystem::UserDirs,
     game_launch::options::{Launch, MigotoMode},
@@ -27,9 +28,10 @@ pub(super) fn input(
     let Some(configured) = migoto::for_game(game)? else {
         return Ok(None);
     };
-    if profile["runtime"]["mode"] == "native" {
+    if environment::mode(&profile["runtime"])?.protocol() == RuntimeMode::Native {
         return Err(io::Error::other("3DMigoto 需要 Proton；请切回 Proton 或关闭模组后再启动。"));
     }
+    bridge::validate_protocol(launch.migoto_mode)?;
     let missing = || io::Error::other("3DMigoto 需要可用的受管安装或外部游戏登记。");
     let target = target.ok_or_else(missing)?;
     // 工作区按登记任务编号定位，而不从可能随路径变化的展示信息推导。
@@ -38,6 +40,10 @@ pub(super) fn input(
     let publisher = migoto_publisher_body(game, launch.migoto_mode, Some(target))?;
     let data = UserDirs::current()?.data_dir();
     let mut input = snapshot((&data, Some(task)), Some(configured), launch.migoto_mode);
+    // 语言是本次会话的偏好，不进入部署身份或其他导入器的配置。
+    if launch.migoto_mode.protocol() == Protocol::Native {
+        input["overtoneLanguage"] = json!(crate::server::config::ui_language()?);
+    }
     add_publisher_body(&mut input, publisher);
     Ok(Some((input, workspace)))
 }
@@ -50,11 +56,11 @@ fn add_publisher_body(input: &mut Value, publisher: Option<PathBuf>) {
 }
 
 fn snapshot((data, task): (&Path, Option<&str>), configured: Option<(migoto::Importer, migoto::Options)>, mode: MigotoMode) -> Value {
-    let mut input = json!({"dataDir": data, "taskId": task});
+    let mut input = json!({"dataDir": data, "taskId": task, "mode": mode});
     // 只对所选 DX12 路径探测；普通启动和 DX11 依赖不变。
-    if mode != MigotoMode::Dx11 {
+    if mode.bridge_strategy().is_ok_and(|strategy| strategy == BridgeStrategy::Mounted) {
         input["vulkan64"] = json!(System::vulkan64_status());
-        // 驱动状态与部署可用性独立；出错时也把探测结果交给工作器。
+        // 驱动状态与部署可用性独立；出错时仍需在预检中分别报告。
         let deployed = configured
             .as_ref()
             .zip(task)
@@ -66,17 +72,34 @@ fn snapshot((data, task): (&Path, Option<&str>), configured: Option<(migoto::Imp
             Err(error) => input["deploymentError"] = json!(error.to_string()),
         }
     }
-    add_importer_fields(&mut input, configured);
+    add_importer_fields(&mut input, configured, mode);
     input
 }
 
-fn add_importer_fields(input: &mut Value, configured: Option<(migoto::Importer, migoto::Options)>) {
-    // 两份固定资源声明仍交给工作器，即使这次不从 DX12 部署读取文件。
-    let Some((importer, options)) = configured else { return };
+fn add_importer_fields(input: &mut Value, configured: Option<(migoto::Importer, migoto::Options)>, mode: MigotoMode) {
+    // 预检、预览和启动共用当前资源声明，缺失的参数不从用户设置补齐。
+    let Some((importer, mut options)) = configured else { return };
+    // 会话快照中的公共选项不含任何工具配置，单独投影当前模式的偏好。
+    if let Some(settings) = std::mem::take(&mut options.tools).selected(&importer.game_id, mode) {
+        input["toolSettings"] = settings;
+    }
+    // 与设置页共享可执行的协议和依赖。无执行资格的验证状态不会进入快照。
+    input["capabilities"] = json!(importer.capabilities());
+    input["gameId"] = json!(importer.game_id);
     input["importer"] = json!(importer.id);
     input["options"] = json!(options);
+    input["optimizeDx11Ini"] = json!(importer.optimize_dx11_ini);
+    if let Some(dx11) = importer.dx11 {
+        input["dx11"] = json!(dx11);
+    }
     if let Some(original) = importer.wwmi_dx12 {
         input["wwmiDx12"] = json!(original);
+    }
+    if let Some(pin) = importer.overtone {
+        input["overtone"] = json!(pin);
+    }
+    if let Some(session) = importer.wwmi_session {
+        input["wwmiSession"] = json!(session);
     }
     if let Some(dx12) = importer.dx12 {
         input["dx12"] = json!(dx12);
@@ -87,14 +110,14 @@ fn migoto_publisher_body(game: (&Connection, &str), mode: MigotoMode, target: Op
     let Some(target) = target else {
         return Ok(None);
     };
-    match mode {
-        MigotoMode::Dx11 if target["entryInPrefix"] == true => {
+    match mode.protocol() {
+        Protocol::Importer if target["entryInPrefix"] == true => {
             let invalid_task = || io::Error::other("无效的游戏任务编号。");
             let job = target_task(target).ok_or_else(invalid_task)?.parse().map_err(|_| invalid_task())?;
             publisher_body(game, job).map(Some)
         }
         // 专用 DX12 模式只支持已登记的直接入口，不绕过发行方启动链。
-        MigotoMode::Zzmidx12 | MigotoMode::WwmiDx12 if is_publisher_route(target) => {
+        _ if mode.definition().direct_only && is_publisher_route(target) => {
             Err(io::Error::other("当前发行方启动链没有已验证的 DX12 本体参数传递方式。"))
         }
         _ => Ok(None),
@@ -115,7 +138,7 @@ pub(in crate::server::game_launch) fn check(game: (&Connection, &str), profile: 
     let data = UserDirs::current()?.data_dir();
     // 草稿只选运行模式；DLL 钉选和导入器设置由当前已保存配置提供。
     let configured = migoto::for_check(game, &data)?;
-    // 保留离线、换盘和入口错误供工作器呈现；只读取已登记的启动链。
+    // 预检逐项保留离线、换盘和入口错误；只读取已登记的启动链。
     let (target, error) = match resolve_target(game, TargetPurpose::Check) {
         Ok(target) => (target, None),
         Err(error) => (None, Some(error)),
@@ -131,7 +154,7 @@ pub(in crate::server::game_launch) fn check(game: (&Connection, &str), profile: 
         Ok(body) => add_publisher_body(&mut migoto, body),
         Err(error) => migoto["targetError"] = json!(error.to_string()),
     }
-    worker::run("migoto-check", &worker_input(profile, target, Some(migoto)), None)
+    bridge::report(&worker_input(profile, target, Some(migoto)))
 }
 
 #[cfg(test)]
@@ -139,12 +162,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn manifest_changes_reach_the_actual_bridge_plan() -> anyhow::Result<()> {
+        use crate::server::database::Database;
+        use std::fs;
+        let data = tempfile::tempdir()?;
+        let root = data.path();
+        let store = Database::open_at(&root.join("test.sqlite3"))?;
+        let db = store.read_connection()?;
+        let source = root.join("resource/3DMigoto");
+        fs::create_dir_all(&source)?;
+        fs::write(root.join("App.exe"), "game")?;
+        let target = json!({"gameDir":root,"entry":"App.exe"});
+        let files = json!({"executable":root.join("App.exe"),"cwd":root});
+        let base = "version='1.0.1'\n[[sources]]\nid='sample-mi'\nname='Sample'\ngame_id='sample-title'\nrepo='Example/Package'\n";
+        // 预览只展示外层命令，在宿主内部检查真正交给 Bridge 的参数和授权位。
+        for (argument, field, expected) in [
+            ("-sample-d3d11", "", false),
+            ("-other-renderer", "", false),
+            ("-other-renderer", "optimize_dx11_ini=true\n", true),
+            ("-other-renderer", "optimize_dx11_ini=false\n", false),
+        ] {
+            fs::write(source.join("sources.toml"), format!("{base}{field}[sources.dx11]\nargument='{argument}'\n"))?;
+            let configured = migoto::for_check((db, "sample-title"), root)?;
+            let snapshot = snapshot((root, Some("41")), configured, MigotoMode::try_from("dx11".to_owned()).unwrap());
+            assert_eq!(snapshot["importer"], "sample-mi");
+            assert_eq!(snapshot["optimizeDx11Ini"], expected);
+            let input = json!({"target":target,"migoto":snapshot});
+            let mut plan = json!({"files":files});
+            bridge::attach(&mut plan, &input, (MigotoMode::try_from("dx11".to_owned()).unwrap(), vec!["-dx12".into(), "-keep".into()]))?;
+            // 改动策略不能改变参数，替换参数也不授予修改玩家文件的权利。
+            assert_eq!(plan["bridge"]["config"]["game"]["start_args"], json!(["-keep", argument]));
+            assert_eq!(plan["bridge"]["optimizeDx11Ini"], expected);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn managed_dx12_modes_require_a_direct_registered_route() -> io::Result<()> {
         let db = Connection::open_in_memory().map_err(io::Error::other)?;
         let game = (&db, "example");
         let direct = json!({"entry":"example.exe","entryInPrefix":false,"prefixLauncher":null,"launcher":null});
         // 三种发行方入口都不可当成支持本体参数的直接入口。
-        for mode in [MigotoMode::Zzmidx12, MigotoMode::WwmiDx12] {
+        for mode in [
+            MigotoMode::try_from("zzmidx12".to_owned()).unwrap(),
+            MigotoMode::try_from("wwmi-dx12".to_owned()).unwrap(),
+            MigotoMode::try_from("overtone".to_owned()).unwrap(),
+        ] {
             for target in [json!({"entryInPrefix":true}), json!({"prefixLauncher":{}}), json!({"launcher":{}})] {
                 let error = migoto_publisher_body(game, mode, Some(&target)).unwrap_err();
                 assert!(error.to_string().contains("发行方启动链"));

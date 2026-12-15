@@ -5,7 +5,7 @@ import type { IpcFailure } from '@/desktop/bridge'
 import type { MigotoMode } from '@/features/games/launch'
 import type { MigotoSnapshot, MigotoVersion } from '@/features/mods/migoto'
 import { mountSurface } from '../support/mount'
-import { action, at, core, desktopMigoto, expectFailure, failure, gimi, panel, projectBunny, row, t, version, wwmi, wwmiDx12, zzmidx12 } from './fixtures'
+import { action, at, hostImporter, core, desktopMigoto, expectFailure, failure, gimi, panel, projectBunny, row, t, version, wwmi, wwmiDx12, zzmidx12 } from './fixtures'
 
 test('本地与远程版本分别读取和重试，附件元数据决定每行操作', async () => {
   const localReply = Promise.withResolvers<MigotoVersion[] | IpcFailure>()
@@ -94,20 +94,20 @@ test('切换来源时保留已读取的本地清单，迟到的远程错误不�
 })
 
 const shared = { ...projectBunny, package: 'projectbunny' as const }
-const zzmi = { ...gimi, id: 'zzmi', gameId: 'zenless-zone-zero', dx12: { ...shared, adapter: zzmidx12 } }
+const zzmi = hostImporter({ ...gimi, id: 'zzmi', gameId: 'zenless-zone-zero', dx12: { ...shared, adapter: zzmidx12 } })
 const modeSources = [
   { mode: 'dx11', importer: zzmi, sources: [core, zzmi.id] },
   { mode: 'dx12', importer: zzmi, sources: [shared.package] },
   // 老清单只登记 DLL 摘要，可手选文件，但不能凭摘要拼出下载来源。
-  { mode: 'dx12', importer: { ...zzmi, dx12: projectBunny }, sources: [] },
+  { mode: 'dx12', importer: hostImporter({ ...zzmi, dx12: projectBunny }), sources: [] },
   // 鸣潮的 RT 登记是状态说明，不是可以下载的 DX12 后端。
   { mode: 'dx12', importer: wwmi, sources: [] },
   { mode: 'zzmidx12', importer: zzmi, sources: [shared.package, zzmidx12.id] },
-  { mode: 'zzmidx12', importer: { ...zzmi, dx12: { ...projectBunny, adapter: zzmidx12 } }, sources: [zzmidx12.id] },
+  { mode: 'zzmidx12', importer: hostImporter({ ...zzmi, dx12: { ...projectBunny, adapter: zzmidx12 } }), sources: [zzmidx12.id] },
   // 共享库存在不代表每个使用它的适配器都已登记。
-  { mode: 'zzmidx12', importer: { ...zzmi, dx12: shared }, sources: [] },
+  { mode: 'zzmidx12', importer: hostImporter({ ...zzmi, dx12: shared }), sources: [] },
   // 原版需要普通 WWMI 包里的核心，而非 DX11 的 XXMI DLL。
-  { mode: 'wwmi-dx12', importer: { ...wwmi, wwmiDx12 }, sources: [wwmiDx12.package, wwmi.id] },
+  { mode: 'wwmi-dx12', importer: hostImporter({ ...wwmi, wwmiDx12 }), sources: [wwmiDx12.package, wwmi.id] },
   { mode: 'wwmi-dx12', importer: wwmi, sources: [] },
 ] satisfies { mode: MigotoMode, importer: MigotoSnapshot['importers'][number], sources: string[] }[]
 
@@ -119,7 +119,7 @@ test.each(modeSources)('$mode 只提供当前游戏登记的资源来源：$sour
   expect(Array.from(root.querySelectorAll<HTMLInputElement>('input[type="radio"]'), input => input.value)).toEqual(sources)
   expect(root.querySelector<HTMLInputElement>('input[type="radio"]:checked')?.value).toBe(sources[0])
   const available = Boolean(sources.length || mode === 'dx12' && importer.dx12)
-  expect(root.querySelector('h3')?.textContent).toBe(available ? t('migoto.download.importerPackages') : undefined)
+  expect(root.querySelector('h3')?.textContent).toBe(available ? t('migoto.panel.components') : undefined)
   expect(Boolean(root.querySelector('.deploy-panel'))).toBe(available)
   // 部署依赖已发布的本地包；只有用户当前选中的来源读取发行列表。
   expect(migoto.local.mock.calls).toEqual(sources.map(source => [source]))
@@ -168,7 +168,7 @@ test('切换模式后隐藏迟到清单；来源失效或换游戏后重新选�
   migoto.local.mockClear()
   migoto.releases.mockClear()
   // 刷新清单可撤销适配器登记，不能用仍存在的共享库代替所选模式。
-  props.importer = { ...zzmi, dx12: shared }
+  props.importer = hostImporter({ ...zzmi, dx12: shared })
   await nextTick()
   expect(root.querySelector('.migoto-packages')).toBeNull()
   expect(migoto.local).not.toHaveBeenCalled()

@@ -10,17 +10,13 @@ import AppIcon from '@/components/icons/AppIcon.vue'
 import { useProtonManager } from '@/composables/settings/useProtonManager'
 import { groupProtonVersions } from '@/features/runtime/proton'
 import { showMessage } from '@/features/feedback/notifications'
-import { versionKindLabel, type ProtonImport, type VersionKind } from '@/desktop/bridge'
+import type { ProtonImport, VersionKind } from '@/desktop/bridge'
 
-const props = withDefaults(defineProps<{ kind?: VersionKind }>(), { kind: 'proton' })
+const props = defineProps<{ kind: VersionKind }>()
 const t = useUiText()
-const label = versionKindLabel(props.kind)
-const canImport = props.kind === 'proton'
-const { available, families, library, jobs, errors, loading, changing, working, refresh, change,
+const { available, label, can, families, library, jobs, errors, loading, changing, working, refresh, change,
   importInstalled, isSubmitted } = useProtonManager(props.kind)
 const groups = computed(() => groupProtonVersions(families.value, library.value?.versions ?? []))
-// 家族只决定展示分组；本类别的附件 ID 才决定该版本是否已登记。
-const installed = computed(() => new Set(library.value?.versions.filter(item => item.managed).map(item => item.id)))
 const installedCount = computed(() => library.value?.versions.length ?? 0)
 const refreshing = computed(() => loading.value.remote || loading.value.local)
 
@@ -65,7 +61,7 @@ useInitialPageLoad(() => available && (loading.value.local || (loading.value.rem
     <template #action>
       <div v-if="available" class="toolbar">
         <NuxtLink class="btn btn-ghost" :to="{ name: 'downloads' }"><AppIcon name="download" />{{ t('proton.manager.downloads') }}</NuxtLink>
-        <button v-if="canImport" type="button" class="btn" :disabled="changing || working" @click="chooseDirectory">
+        <button v-if="can('import')" type="button" class="btn" :disabled="changing || working" @click="chooseDirectory">
           <AppIcon name="folder" />{{ t('proton.manager.import') }}
         </button>
         <button type="button" class="btn" :disabled="refreshing || changing" @click="refresh(true)">
@@ -97,8 +93,9 @@ useInitialPageLoad(() => available && (loading.value.local || (loading.value.rem
       </section>
       <section v-if="groups.length" class="families" :aria-label="t('proton.manager.distribution')">
         <ProtonFamilyPanel v-for="group in groups" :key="group.id" :group="group" :expanded="expanded === group.id"
-          :library-busy="working || changing" :changing="changing" :is-submitted="isSubmitted" :installed="installed"
+          :library-busy="working || changing" :changing="changing" :is-submitted="isSubmitted" :release-actions="library?.releaseActions"
           :loading="loading" :errors="errors" :import-selection="imported"
+          :can-install="can('install')" :can-remove="can('remove')" :can-forget="can('forget')"
           @toggle="chosen = expanded === group.id ? null : group.id" @retry="refresh(true)"
           @install="change('install', $event)" @remove="change('remove', $event)" @forget="forget" />
       </section>

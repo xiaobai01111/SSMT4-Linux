@@ -1,8 +1,8 @@
 """真实安装宿主、回环下载及两代资源配置下的规则事务。"""
 
 import json
-import shutil
 import subprocess
+import tomllib
 from hashlib import sha256
 from pathlib import Path
 
@@ -111,9 +111,12 @@ def migrate_profile(fx):
         return json.loads(subprocess.run(command, env=environment(fx.home), check=True, capture_output=True).stdout)
     assert read_profile() == profile
     assert json.loads(fx.query('SELECT profile FROM game_launch_profiles WHERE game_id=?', (GAME,))[0]) == profile
-    assert 'custom=keep' in legacy.read_text() and 'profile_json=' not in legacy.read_text()
+    # 档案迁入数据库属于真实写入，旧键清理后只应留下归属与无关扩展值。
+    migrated = legacy.read_bytes()
+    assert tomllib.loads(migrated.decode()) == {'version': 3, 'game_id': GAME, 'custom': 'keep'}
     backup = legacy.rename(legacy.with_suffix('.bak'))
     assert backup.is_file() and read_profile() == profile and not legacy.exists()
+    assert backup.read_bytes() == migrated
 
 
 def launch_fixture(fx):
@@ -134,9 +137,7 @@ def launch_fixture(fx):
     log = root / 'runner.jsonl'
     profile = {'runtime': {'proton': {'version': 'custom', 'directory': str(tool)}},
                'launch': {'args': '"two words"', 'env': [{'key': 'CAPTURE', 'value': str(log)}]}}
-    node = shutil.which('node')
-    assert node, '规则启动夹具需要 Node'
-    env = environment(root) | {'SSMT4_RUNTIME_NODE': node}
+    env = environment(root)
     # 启动宿主可能已继承掌机变量，清除后才能验证是谁设置的。
     for key in ('STEAMDECK', 'SteamOS'):
         env.pop(key, None)

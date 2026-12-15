@@ -3,6 +3,8 @@ import 'daisyui/components/badge.css'
 import 'daisyui/components/list.css'
 import 'daisyui/components/loading.css'
 import type { MigotoCheckResult } from '@/features/mods/migoto'
+import FilePathText from '@/components/common/FilePathText.vue'
+import GameEntryConflict from './GameEntryConflict.vue'
 
 defineProps<{ available: boolean, pending: boolean, failure: string, result?: MigotoCheckResult }>()
 const t = useUiText()
@@ -32,9 +34,9 @@ const statusBadge = {
           <span class="badge badge-sm badge-soft check-status" :class="statusBadge[item.status]">
             {{ t(`migoto.check.status.${item.status}`) }}
           </span>
-          <bdi v-if="item.detail" class="list-col-wrap check-detail" :class="{ 'check-path': item.detail.startsWith('/') }" dir="ltr">
-            {{ item.detail }}
-          </bdi>
+          <GameEntryConflict v-if="item.entryConflict" class="list-col-wrap check-detail" :conflict="item.entryConflict" report />
+          <FilePathText v-else-if="item.detail?.startsWith('/')" class="list-col-wrap check-detail check-path" :path="item.detail" />
+          <bdi v-else-if="item.detail" class="list-col-wrap check-detail" dir="ltr">{{ item.detail }}</bdi>
         </li>
       </ul>
       <p class="check-footnote">{{ t('migoto.check.rendererNotTested') }}</p>
@@ -107,6 +109,6 @@ const statusBadge = {
   font-size: 0.8125rem;
 }
 
-.check-path { font: 0.75rem/1.45 ui-monospace, monospace; }
+.check-path { font-size: 0.75rem; line-height: 1.45; }
 .check-footnote { margin: 0.625rem 0 0; color: var(--check-muted); font-size: 0.8125rem; }
 </style>

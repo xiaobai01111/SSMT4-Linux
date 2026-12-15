@@ -12,9 +12,9 @@ pub(super) struct Grant {
 
 impl Grant {
     // 有效期由 Nexus 签发，不接受跨游戏或跨附件复用的下载许可。
-    pub(super) fn from_link(raw: &str, (game, item, file): (&str, u64, u64)) -> io::Result<Self> {
+    pub(super) fn from_link(raw: &str, scheme: &str, (game, item, file): (&str, u64, u64)) -> io::Result<Self> {
         let url = Url::parse(raw).map_err(|_| invalid("Nexus Mods 下载许可链接无效。"))?;
-        if !matches_target(&url, (game, item, file)) {
+        if !matches_target(&url, scheme, (game, item, file)) {
             return Err(invalid("Nexus Mods 下载许可不属于所选附件。"));
         }
         let grant = Self::parameters(&url)?;
@@ -56,9 +56,9 @@ fn missing() -> io::Error {
 }
 
 // 非 HTTP 许可不作为网络地址使用，路径只和已选附件编号比较。
-fn matches_target(url: &Url, (game, item, file): (&str, u64, u64)) -> bool {
+fn matches_target(url: &Url, scheme: &str, (game, item, file): (&str, u64, u64)) -> bool {
     let path = format!("/mods/{item}/files/{file}");
-    url.scheme() == "nxm"
+    url.scheme() == scheme
         && url.host_str().is_some_and(|host| host.eq_ignore_ascii_case(game))
         && url.username().is_empty()
         && url.password().is_none()
@@ -74,11 +74,11 @@ mod tests {
     #[test]
     fn binds_signed_link_to_the_selected_nexus_file() -> io::Result<()> {
         let url = "nxm://genshinimpact/mods/3/files/42?key=signed%2Bvalue&expires=4102444800";
-        let grant = Grant::from_link(url, ("genshinimpact", 3, 42))?;
+        let grant = Grant::from_link(url, "nxm", ("genshinimpact", 3, 42))?;
         assert_eq!(grant.permit().key, "signed+value");
         let expired = url.replace("4102444800", "1");
         for (raw, target) in [(url, ("genshinimpact", 3, 43)), (url, ("wutheringwaves", 3, 42)), (&expired, ("genshinimpact", 3, 42))] {
-            let rejected = Grant::from_link(raw, target).is_err();
+            let rejected = Grant::from_link(raw, "nxm", target).is_err();
             assert!(rejected);
         }
         Ok(())

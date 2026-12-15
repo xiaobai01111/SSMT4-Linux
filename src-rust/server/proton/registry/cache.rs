@@ -12,7 +12,7 @@ use std::{fs::File, io, path::Path};
 pub(crate) fn cache_scan_root(root: &Path, out: &mut Inventory) -> io::Result<()> {
     let cache = open_existing(root)?;
     // 一份损坏的类别日志不能阻止其他类别证明自己的缓存。
-    for kind in [Kind::Proton, Kind::Dxvk, Kind::Vkd3d] {
+    for kind in Kind::all()? {
         if let Err(error) = observe((root, &cache), kind, out) {
             out.issues.push(format!("{} 操作凭据：{error}", kind.label()));
         }
@@ -21,12 +21,9 @@ pub(crate) fn cache_scan_root(root: &Path, out: &mut Inventory) -> io::Result<()
 }
 
 pub(in crate::server::proton) fn release_root(root: &Path, request: &Release<'_>) -> io::Result<bool> {
-    let kind = [Kind::Proton, Kind::Dxvk, Kind::Vkd3d]
-        .into_iter()
-        .find(|kind| request.expected.path == root.join(journal::name(*kind)))
-        .ok_or_else(|| {
-            io::Error::other(crate::UiIssue::new("cache.reason.componentCategoryUnregistered", "组件操作凭据不属于已登记类别"))
-        })?;
+    let kind = Kind::all()?.find(|kind| request.expected.path == root.join(journal::name(*kind))).ok_or_else(|| {
+        io::Error::other(crate::UiIssue::new("cache.reason.componentCategoryUnregistered", "组件操作凭据不属于已登记类别"))
+    })?;
     let lease = CacheLease::acquire(root, kind)?;
     let cache = open_existing(root)?;
     let mut found = request.inventory(root)?;
@@ -48,7 +45,7 @@ fn observe((root, cache): (&Path, &File), kind: Kind, out: &mut Inventory) -> io
     let usage = usage(kind, &row, out);
     let claim = Claim {
         owner: Owner { source: Source::Proton, task: row.install_job, label: kind.label().into() },
-        key: format!("{}/intent/{}/{}/{}", kind.directory(), row.install_job.unwrap_or_default(), row.id, row.state),
+        key: format!("{}/intent/{}/{}/{}", kind.id(), row.install_job.unwrap_or_default(), row.id, row.state),
         usage,
         reason: match (usage, row.state.as_str()) {
             (Usage::Released(_), _) => Reason::known("cache.reason.componentRegistrySettled", "组件登记已提交，操作日志可回收"),

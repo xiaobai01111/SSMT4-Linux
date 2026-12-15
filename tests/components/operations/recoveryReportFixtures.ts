@@ -22,7 +22,7 @@ export const blocked: MetadataItem = {
   actions: [], reason: '安装本体标识已改变；未重新登记',
 }
 export const unobservedBrowser: MetadataItem = {
-  id: 'browser-unobserved', kind: 'browser', key: 'a'.repeat(64), state: 'runtime-pending',
+  id: 'browser-unobserved', unobservedBrowser: true, kind: 'browser', key: 'a'.repeat(64), state: 'runtime-pending',
   generation: 0, fields: [], actions: [], reason: '无法在已登记的 Chromium 档案与来源中核对数据', source: 'trusted',
 }
 // 就算回执列出 restore，在途中也不能让用户提交一项无法离线协调的操作。

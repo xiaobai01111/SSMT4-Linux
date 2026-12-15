@@ -5,7 +5,7 @@ import MigotoSettings from '@/components/settings/migoto/MigotoSettings.vue'
 import type { MigotoMode } from '@/features/games/launch'
 import { parseProfile, profileDefaults } from '@/features/games/profile'
 import { mountSurface } from '../support/mount'
-import { action, at, desktopMigoto, field, gimi, options, projectBunny, setValue, snapshot, t, taskId, wwmi, wwmiDx12, zzmidx12 } from './fixtures'
+import { action, at, hostImporter, desktopMigoto, field, gimi, options, projectBunny, setValue, snapshot, t, taskId, wwmi, wwmiDx12, zzmidx12 } from './fixtures'
 
 type Profiles = NonNullable<Window['ssmt4Desktop']>['gameProfiles']
 
@@ -24,26 +24,26 @@ async function openWwmiEnable(mode: MigotoMode) {
   const profile = profileDefaults(wwmi.gameId, '鸣潮')
   profile.launch.migotoMode = mode
   const onConfirm = vi.fn<(mode: MigotoMode) => void>()
-  const migotoCheck = vi.fn<Profiles['migotoCheck']>().mockResolvedValue({ value: { ready: true, checks: [] } })
+  const loaderCheck = vi.fn<Profiles['loaderCheck']>().mockResolvedValue({ value: { ready: true, checks: [] } })
   // 游戏设置与 Mod 页面共用这个对话框；检查仍通过实际的档案桥接接口发出。
   const { root } = await mountSurface(MigotoEnableDialog, {
     props: { gameId: wwmi.gameId, profile, importer: wwmi, onConfirm },
-    globals: { ssmt4Desktop: { gameProfiles: { migotoCheck } } },
+    globals: { ssmt4Desktop: { gameProfiles: { loaderCheck } } },
   })
-  return { dialog: at<HTMLDialogElement>(root, 'dialog[open]'), onConfirm, migotoCheck }
+  return { dialog: at<HTMLDialogElement>(root, 'dialog[open]'), onConfirm, loaderCheck }
 }
 
 test('受管 ProjectBunny 不要求另选 DLL，保存 Bridge 设置时保留旧路径', async () => {
   const libraryPath = '/released/User files/d3d12.dll'
-  const importer = { ...gimi, id: 'zzmi', name: 'ZZMI', gameId: 'zenless-zone-zero',
-    dx12: { ...projectBunny, package: 'projectbunny' as const, adapter: zzmidx12 }, options: { ...options, dx12Library: libraryPath } }
+  const importer = hostImporter({ ...gimi, id: 'zzmi', name: 'ZZMI', gameId: 'zenless-zone-zero',
+    dx12: { ...projectBunny, package: 'projectbunny' as const, adapter: zzmidx12 }, options: { ...options, dx12Library: libraryPath } })
   const initial = { ...snapshot, importers: [importer] }
   const migoto = desktopMigoto(initial)
   const saved = { ...importer.options, arguments: '--example' }
   migoto.save.mockResolvedValue({ ...initial, importers: [{ ...importer, options: saved }] })
   // 提供桌面选文件能力，避免把浏览器预览缺失的按钮误判为新版组件库行为。
   const chooseGamePath = vi.fn()
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, chooseGamePath } } })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto, chooseGamePath } } })
   await vi.waitFor(() => modeChoice(root, 'zzmidx12'))
   expect(root.textContent).not.toContain(t('migoto.mode.managedLibraryHint'))
   expect(root.textContent).not.toContain(libraryPath)
@@ -70,9 +70,9 @@ test.each([true, false])('WWMI DX12 登记只显示信息（本地游戏已登�
   const importer = { ...wwmi, ...(registered ? { gameName: '鸣潮', taskId } : {}) }
   const migoto = desktopMigoto({ ...snapshot, importers: [importer] })
   const read = vi.fn<Profiles['read']>().mockResolvedValue({ value: { launch: { migotoMode: 'dx12' } } })
-  const save = vi.fn<Profiles['save']>()
-  const migotoCheck = vi.fn<Profiles['migotoCheck']>()
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, gameProfiles: { read, save, migotoCheck } } } })
+  const save = vi.fn<Profiles['patch']>()
+  const loaderCheck = vi.fn<Profiles['loaderCheck']>()
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto, gameProfiles: { read, patch: save, loaderCheck } } } })
   const choice = await vi.waitFor(() => modeChoice(root, 'dx12'))
   expectWwmiRegistration(root)
   expect(choice.labels?.[0]?.textContent).toContain('WWMI-DX12-RT · DX12')
@@ -89,24 +89,24 @@ test.each([true, false])('WWMI DX12 登记只显示信息（本地游戏已登�
     // 未登记游戏只能浏览资源，不能借另一个游戏的档案初始化选择。
     expect(read).not.toHaveBeenCalled()
   }
-  expect(migotoCheck).not.toHaveBeenCalled()
+  expect(loaderCheck).not.toHaveBeenCalled()
   expect(save).not.toHaveBeenCalled()
 })
 
 test('原版 WWMI-DX12 由独立登记提供，保留旧 DX12 档案并检测用户明确选择的模式', async () => {
   // 原版和 RT 可同时登记；旧后端的档案不是选择了原版。
-  const importer = { ...wwmi, wwmiDx12, gameName: '鸣潮', taskId }
+  const importer = hostImporter({ ...wwmi, wwmiDx12, gameName: '鸣潮', taskId })
   const migoto = desktopMigoto({ ...snapshot, importers: [importer] })
   const defaults = profileDefaults(wwmi.gameId, importer.gameName)
   const stored = { launch: { migotoMode: 'dx12', migotoEnabled: false, args: '--keep-wwmi' } }
   const read = vi.fn<Profiles['read']>().mockResolvedValue({ value: stored })
-  const save = vi.fn<Profiles['save']>().mockResolvedValue({ value: null })
-  const migotoCheck = vi.fn<Profiles['migotoCheck']>().mockResolvedValue({ value: { ready: false, checks: [
+  const save = vi.fn<Profiles['patch']>().mockResolvedValue({ value: { profile: { launch: { ...stored.launch, migotoMode: wwmiDx12.package } }, conflict: false } })
+  const loaderCheck = vi.fn<Profiles['loaderCheck']>().mockResolvedValue({ value: { ready: false, checks: [
     { id: 'wwmiDx12', status: 'verified' },
     { id: 'wwmi', status: 'verified' },
     { id: 'reshade', status: 'missing' },
   ] } })
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, gameProfiles: { read, save, migotoCheck } } } })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto, gameProfiles: { read, patch: save, loaderCheck } } } })
   const legacy = await vi.waitFor(() => {
     const field = modeChoice(root, 'dx12')
     expect(field.checked).toBe(true)
@@ -118,7 +118,7 @@ test('原版 WWMI-DX12 由独立登记提供，保留旧 DX12 档案并检测用
   expect(root.textContent).not.toContain(wwmiDx12.sha256)
   expect(root.textContent).not.toContain('ProjectBunny')
   expect(root.textContent).not.toContain('ModDX12')
-  expect(migotoCheck).not.toHaveBeenCalled()
+  expect(loaderCheck).not.toHaveBeenCalled()
   expect(save).not.toHaveBeenCalled()
 
   // 只有明确选择原版后，才把其独立的固定版本和共享目录显示出来。
@@ -127,10 +127,10 @@ test('原版 WWMI-DX12 由独立登记提供，保留旧 DX12 档案并检测用
   expect(root.textContent).toContain(t('migoto.mode.wwmiDx12Hint'))
   expect(root.textContent).toContain(t('migoto.mode.wwmiDx12PackageHint'))
   expect(root.textContent).toContain(wwmiDx12.sha256)
-  // 原版沿用普通工作区；另指向 ModDX12 会隐藏用户已有的 Mod。
-  expect(root.textContent).toContain(`/launcher/data/Game/${taskId}/Mod`)
+  // 原版与 DX11 各自只展示本模式的工作区。
+  expect(root.textContent).toContain(`/launcher/data/Game/${taskId}/Mod/DX12/Mods`)
   expect(root.textContent).not.toContain('ModDX12')
-  expect(migotoCheck).not.toHaveBeenCalled()
+  expect(loaderCheck).not.toHaveBeenCalled()
   expect(save).not.toHaveBeenCalled()
   const recheck = action(root, 'migoto.check.recheck')
   const fallback = field<HTMLInputElement>(root, 'migoto.paths.packageDirectory')
@@ -144,7 +144,7 @@ test('原版 WWMI-DX12 由独立登记提供，保留旧 DX12 档案并检测用
   await vi.waitFor(() => expect(root.textContent).toContain(t('migoto.check.notReady')))
   for (const id of ['wwmiDx12', 'wwmi', 'reshade']) expect(root.textContent).toContain(t(`migoto.check.item.${id}`))
   expect(root.textContent).toContain(t('migoto.check.rendererNotTested'))
-  const [checkedGame, checked] = migotoCheck.mock.lastCall!
+  const [checkedGame, checked] = loaderCheck.mock.lastCall!
   expect(checkedGame).toBe(wwmi.gameId)
   expect(parseProfile(checked, defaults).launch.migotoMode).toBe(wwmiDx12.package)
 
@@ -153,7 +153,9 @@ test('原版 WWMI-DX12 由独立登记提供，保留旧 DX12 档案并检测用
   await vi.waitFor(() => expect(save).toHaveBeenCalledOnce())
   const [savedGame, payload] = save.mock.lastCall!
   expect(savedGame).toBe(wwmi.gameId)
-  expect(parseProfile(payload, defaults).launch).toMatchObject({ ...stored.launch, migotoMode: wwmiDx12.package })
+  const change = JSON.parse(payload)
+  expect(change.expected.launch).toMatchObject(stored.launch)
+  expect(change.launch).toEqual({ migotoMode: wwmiDx12.package })
 })
 
 test('鸣潮已选 DX11 时无需重复选择，仍需确认开启', async () => {
@@ -170,7 +172,7 @@ test('鸣潮已选 DX11 时无需重复选择，仍需确认开启', async () =>
 })
 
 test.each(['dx12', 'zzmidx12'] as const)('鸣潮保留不可用的旧模式（%s），直到用户主动选择 DX11', async mode => {
-  const { dialog, onConfirm, migotoCheck } = await openWwmiEnable(mode)
+  const { dialog, onConfirm, loaderCheck } = await openWwmiEnable(mode)
   expectWwmiRegistration(dialog)
   const previous = modeChoice(dialog, mode)
   expect(previous.disabled).toBe(true)
@@ -178,12 +180,12 @@ test.each(['dx12', 'zzmidx12'] as const)('鸣潮保留不可用的旧模式（%s
   const confirm = action(dialog, 'migoto.mode.enable')
   // 不能为一个用户尚未选择的后端取得通过回执。
   expect(confirm.disabled).toBe(true)
-  expect(migotoCheck).not.toHaveBeenCalled()
+  expect(loaderCheck).not.toHaveBeenCalled()
   modeChoice(dialog, 'dx11').click()
   await vi.waitFor(() => expect(confirm.disabled).toBe(false))
   // 检查送到宿主的档案，而非仅检查按钮状态，才能发现沿用了旧后端的请求。
-  expect(migotoCheck).toHaveBeenCalledOnce()
-  const [checkedGame, checked] = migotoCheck.mock.lastCall!
+  expect(loaderCheck).toHaveBeenCalledOnce()
+  const [checkedGame, checked] = loaderCheck.mock.lastCall!
   expect(checkedGame).toBe(wwmi.gameId)
   expect(parseProfile(checked, profileDefaults(wwmi.gameId, '鸣潮')).launch).toMatchObject({ migotoEnabled: true, migotoMode: 'dx11' })
   confirm.click()

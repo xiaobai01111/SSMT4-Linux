@@ -25,7 +25,6 @@ pub(crate) use evidence::unchanged_after_renumbering;
 use evidence::{IdentityIssue, Site, data_root, observed};
 
 pub(crate) const KIND: &str = "installed-component";
-const KINDS: [Kind; 3] = [Kind::Proton, Kind::Dxvk, Kind::Vkd3d];
 
 // 卷上对象身份单独绑定；相同收据内容不能让同名替换获得卸载权。
 #[derive(Deserialize, Serialize)]
@@ -43,13 +42,13 @@ struct Record {
 }
 
 fn key(kind: Kind, id: &str) -> String {
-    format!("{}/{id}", kind.directory())
+    format!("{}/{id}", kind.id())
 }
 
 // 恢复键来自受管库类别与收据 ID，不从载荷导入绝对路径。
 fn match_key(member: &str, value: &Value) -> io::Result<Record> {
     let record = Record::deserialize(value)?;
-    if record.format_version != 1 || member.split_once('/') != Some((record.component.directory(), record.receipt.id.as_str())) {
+    if record.format_version != 1 || member.split_once('/') != Some((record.component.id(), record.receipt.id.as_str())) {
         return Err(conflict());
     }
     Ok(record)
@@ -82,7 +81,7 @@ impl Record {
 
 fn published_counts(data: &File, kind: Kind) -> io::Result<HashMap<String, usize>> {
     // 只检查两级发布目录，不递归读取组件正文。
-    let library = layout::root_dir(data, kind.label())?;
+    let library = layout::root_dir(data, kind.installed_directory())?;
     let mut counts = HashMap::new();
     for family in fs::read_dir(descriptor(&library))? {
         let Some(family) = adoption::visible(family?)? else { continue };
@@ -157,7 +156,7 @@ pub(crate) fn restore(data: &Path, db: &Connection, item: &Item) -> io::Result<(
             row.version_dir,
             row.package_type,
             row.receipt_defaults,
-            kind.directory(),
+            kind.id(),
             row.id,
             row.install_job
         ],
@@ -177,7 +176,7 @@ fn check_task_id(db: &Connection, kind: Kind, row: &Row) -> io::Result<()> {
     let taken = db
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM install_history WHERE job_id=?1 AND NOT (kind=?2 AND release_id=?3 AND phase='complete'))",
-            params![id, kind.directory(), row.id],
+            params![id, kind.id(), row.id],
             crate::server::database::first_column::<bool>,
         )
         .map_err(io::Error::other)?;
@@ -190,7 +189,7 @@ fn check_task_id(db: &Connection, kind: Kind, row: &Row) -> io::Result<()> {
 pub(crate) fn capture(data: &Path, db: &Connection, snapshot: &mut Snapshot) -> io::Result<()> {
     let sql = projection!("SELECT ", " FROM managed_installations WHERE kind=?1 ORDER BY release_id");
     let mut stmt = db.prepare(sql).map_err(io::Error::other)?;
-    for kind in KINDS {
+    for kind in Kind::all()? {
         Library { data, kind, counts: None }.capture(&mut stmt, snapshot)?;
     }
     Ok(())
@@ -205,7 +204,7 @@ struct Library<'a> {
 
 impl Library<'_> {
     fn capture(&mut self, stmt: &mut rusqlite::Statement<'_>, snapshot: &mut Snapshot) -> io::Result<()> {
-        let mut rows = stmt.query([self.kind.directory()]).map_err(io::Error::other)?;
+        let mut rows = stmt.query([self.kind.id()]).map_err(io::Error::other)?;
         while let Some(raw) = rows.next().map_err(io::Error::other)? {
             let id: String = raw.get(0).map_err(io::Error::other)?;
             let key = key(self.kind, &id);

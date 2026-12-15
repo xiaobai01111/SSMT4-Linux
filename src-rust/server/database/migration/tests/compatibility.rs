@@ -1,6 +1,8 @@
 //! 使用冻结迁移验证历史前缀、正式建库与故障恢复，不访问用户目录。
+//! 用临时数据库验证已有嵌入迁移记录，避免改变真实安装的数据。
 
 mod backup_candidates;
+mod remote_workspaces;
 
 use super::{BASE, BROKEN_SQL, EXTEND, head};
 use crate::server::config::DATABASE_FILE;
@@ -16,7 +18,7 @@ use std::{
 const LAUNCHER: (&str, &str) = ("V1__launcher.sql", include_str!("../../../../databases/baselines/V1__launcher.sql"));
 const RESOURCE_INDEX: (&str, &str) = ("V2__resource_index.sql", "CREATE INDEX game_resource_by_version ON game_resources(config_version);");
 
-fn seed(db: &mut Connection, runner: &Runner, version: i32) -> DatabaseResult<()> {
+pub(super) fn seed(db: &mut Connection, runner: &Runner, version: i32) -> DatabaseResult<()> {
     // 旧前缀也使用外键校验，避免测试生成实际发行版不会接受的库。
     db.pragma_update(None, "foreign_keys", true)?;
     let files = runner.get_migrations();
@@ -135,6 +137,35 @@ fn launcher_upgrade_and_wal_backup_preserve_the_commit() -> DatabaseResult<()> {
         assert_eq!(db.query_row(IMPORT, [], |r| r.get::<_, String>(0))?, "/用户工具");
     }
     assert_eq!(head(&archived)?, 1);
+    Ok(())
+}
+
+#[test]
+fn remote_jobs_without_workspace_settle_once_without_claiming_a_directory() -> DatabaseResult<()> {
+    // V5 没有保存渲染模式，迁移时不能将下载任务补记到当前默认工作区。
+    let catalog = catalog::active()?;
+    let mut db = seeded_memory(catalog.fresh(), 5)?;
+    db.execute_batch(
+        "INSERT INTO remote_mod_jobs VALUES
+          (31,'game',7,'nexus',11,1,'a','queued'),
+          (32,'game',7,'nexus',11,2,'b','downloading'),
+          (33,'game',7,'nexus',11,3,'c','publishing'),
+          (34,'game',7,'nexus',11,4,'d','cancelling');
+         INSERT INTO task_stages(job_id,phase,stage,started_ms,updated_ms,received,total)
+          VALUES(33,'publishing','',100,100,12,12);",
+    )?;
+    // 模拟升级后再次启动，检查历史回执和字节统计没有重复结算。
+    for _ in 0..2 {
+        apply_catalog(&mut db, catalog, (None, true))?;
+        let count = |sql| db.query_row(sql, [], |row| row.get::<_, i64>(0));
+        assert_eq!(count("SELECT count(*) FROM remote_mod_jobs")?, 0);
+        assert_eq!(count("SELECT count(*) FROM visible_install_history")?, 4);
+        assert_eq!(count("SELECT count(*) FROM install_history WHERE phase='failed' AND error IS NOT NULL")?, 3);
+        assert_eq!(count("SELECT count(*) FROM install_history WHERE job_id=34 AND phase='cancelled' AND error IS NULL")?, 1);
+        // 升级前已进入发布阶段的附件，下载历史仍应保留最后一次采样的字节数。
+        assert_eq!(count("SELECT total_bytes FROM install_history WHERE job_id=33 AND release_id='game:7:nexus:11:3'")?, 12);
+        assert_eq!(count("SELECT count(*) FROM task_stages WHERE job_id=33 AND phase='failed'")?, 1);
+    }
     Ok(())
 }
 
@@ -323,5 +354,42 @@ fn interrupted_uncommitted_migration_releases_lock_and_restarts() -> DatabaseRes
     apply_catalog(&mut next, &catalog, (Some(&path), true))?;
     assert_eq!(head(&next)?, 2);
     assert_eq!(next.query_row("SELECT value FROM sample", [], |r| r.get::<_, String>(0))?, "kept");
+    Ok(())
+}
+
+#[test]
+fn component_upgrade_preserves_provider_history_and_retry_receipts() -> DatabaseResult<()> {
+    let catalog = catalog::active()?;
+    let mut db = seeded_memory(catalog.fresh(), 8)?;
+    // 既有用户已记录这个迁移的名称和校验和。
+    let applied: (String, String) =
+        db.query_row("SELECT name,checksum FROM refinery_schema_history WHERE version=8", [], |row| row.try_into())?;
+    assert_eq!(applied, ("remote_mod_provider_keys".into(), "3027995713763535415".into()));
+    db.execute_batch(
+        "INSERT INTO install_history VALUES(101,'proton','fixture','failed','old',NULL,NULL),
+                                           (102,'proton','fixture','complete','old',NULL,NULL);
+         INSERT INTO component_job_retries VALUES(101,102);
+         DELETE FROM visible_install_history WHERE job_id=101;
+         INSERT INTO remote_mod_jobs VALUES(103,'fixture',102,'workspace','sample-provider',1,2,'sample','queued');",
+    )?;
+    let before: i64 = db.query_row("SELECT count(*) FROM task_stages", [], |row| row.get(0))?;
+    // 升级通过正式前缀校验，已应用 SQL 的差异会在进入迁移前失败。
+    apply_catalog(&mut db, catalog, (None, false))?;
+    let after: i64 = db.query_row("SELECT count(*) FROM task_stages", [], |row| row.get(0))?;
+    assert_eq!(before, after, "旧结算不能被重新执行");
+    assert_component_history(&db)?;
+    db.execute_batch("INSERT INTO install_history VALUES(104,'sample-stack','fixture','complete','new',NULL,NULL)")?;
+    db.query_row("SELECT 1 FROM visible_install_history WHERE job_id=104", [], |_| Ok(()))?;
+    Ok(())
+}
+
+// 旧任务在升级后继续参与重试和可见集合，提供者键也要留在原任务上。
+fn assert_component_history(db: &Connection) -> DatabaseResult<()> {
+    db.query_row("SELECT 1 FROM component_job_retries WHERE failed_job=101 AND retry_job=102", [], |_| Ok(()))?;
+    let result: String = db.query_row("SELECT group_concat(job_id) FROM visible_install_history", [], |row| row.get(0))?;
+    assert_eq!(result, "102");
+    db.query_row("SELECT 1 FROM remote_mod_jobs WHERE job_id=103 AND provider='sample-provider' AND phase='queued'", [], |_| Ok(()))?;
+    let violations: i64 = db.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| row.get(0))?;
+    assert_eq!(violations, 0);
     Ok(())
 }

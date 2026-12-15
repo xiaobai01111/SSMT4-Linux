@@ -1,10 +1,11 @@
 //! 调度器和设置助手共用一套配置键、默认值和配额校验。
 
 use super::super::config::{Config, Scope, Settings};
-use serde::{Serialize, Serializer};
+use super::proxy;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::{
     ffi::{OsStr, OsString},
-    io,
+    io::{self, Read},
     str::FromStr,
 };
 
@@ -13,6 +14,8 @@ const CONNECTIONS: &str = "download_global_connections";
 const PER_FILE: &str = "download_connections_per_task";
 const GLOBAL_BPS: &str = "download_global_bps";
 const NETWORK_TIMEOUT: &str = "download_network_timeout_seconds";
+// 桌面保存只允许有界正文，避免让代理输入出现在命令行。
+pub const DOWNLOAD_SETTINGS_LIMIT: usize = 4096;
 
 struct Range {
     min: u16,
@@ -39,8 +42,8 @@ pub(super) fn check_request_connections(has_sources: bool, connections: Option<u
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 /// 服务启动时固定并发和带宽配额；活动文件数不能超过总连接数。
 pub struct Limits {
     /// 一个活动文件的多个范围仍只占一个文件槽。
@@ -48,7 +51,7 @@ pub struct Limits {
     pub connections: u16,
     pub per_file: u16,
     /// 整个服务共享的正文交付上限，零表示不限速。
-    #[serde(serialize_with = "decimal_string")]
+    #[serde(serialize_with = "decimal_string", deserialize_with = "decimal_rate")]
     pub global_bytes_per_second: u64,
     /// 每阶段网络等待上限，不限制整个文件的传输时间。
     pub network_timeout_seconds: u16,
@@ -90,9 +93,13 @@ impl Limits {
         if !CONNECTIONS_RANGE.contains(self.connections)
             || !ACTIVE_TASKS_RANGE.contains(self.active_tasks)
             || !PER_FILE_RANGE.contains(self.per_file)
-            || self.active_tasks > self.connections
         {
             return Err(super::invalid("任务数和连接上限不一致"));
+        }
+        // 单项范围合规后才提示跨字段冲突。保存和调度器共用此检查，失败早于配置写入。
+        if self.active_tasks > self.connections {
+            let issue = crate::UiIssue::new("DOWNLOAD_TASKS_EXCEED_CONNECTIONS", "任务数和连接上限不一致");
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, issue));
         }
         if !(0..=MAX_BANDWIDTH).contains(&self.global_bytes_per_second) {
             return Err(super::invalid(format!("配置项 {GLOBAL_BPS} 不能超过 {MAX_BANDWIDTH}")));
@@ -101,12 +108,15 @@ impl Limits {
     }
 
     // 目录锁内只替换本页字段，保留其他窗口先前写入的偏好。
-    fn store(self, fields: &mut Settings) {
+    fn store(self, fields: &mut Settings, proxy: Option<&str>) {
         fields.insert(ACTIVE_TASKS.into(), self.active_tasks.to_string());
         fields.insert(CONNECTIONS.into(), self.connections.to_string());
         fields.insert(PER_FILE.into(), self.per_file.to_string());
         fields.insert(GLOBAL_BPS.into(), self.global_bytes_per_second.to_string());
         fields.insert(NETWORK_TIMEOUT.into(), self.network_timeout_seconds.to_string());
+        if let Some(value) = proxy {
+            fields.insert(proxy::KEY.into(), value.into());
+        }
     }
 }
 
@@ -133,6 +143,16 @@ fn decimal_string<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S:
     serializer.collect_str(value)
 }
 
+fn decimal_rate<'de, D: Deserializer<'de>>(input: D) -> Result<u64, D::Error> {
+    // 两端只传递规范化的无符号十进制文本，拒绝 JSON 数字及前导零。
+    let value = String::deserialize(input)?;
+    let rate = value.parse::<u64>().map_err(serde::de::Error::custom)?;
+    if rate.to_string() != value {
+        return Err(serde::de::Error::custom("下载带宽格式无效"));
+    }
+    Ok(rate)
+}
+
 fn decimal<T: FromStr>(arg: &OsStr, key: &str) -> io::Result<T>
 where
     T::Err: std::fmt::Display,
@@ -145,25 +165,63 @@ where
     parse_setting(key, text)
 }
 
+// 代理偏好和数字配额一起发布，环境变量只在下载服务内解析。
+#[derive(Serialize)]
+struct Snapshot<'a> {
+    #[serde(flatten)]
+    limits: Limits,
+    proxy: &'a str,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Save {
+    limits: Limits,
+    proxy: String,
+}
+
+fn read_save(input: impl Read) -> io::Result<Save> {
+    let mut bytes = Vec::new();
+    input.take(DOWNLOAD_SETTINGS_LIMIT as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > DOWNLOAD_SETTINGS_LIMIT {
+        return Err(super::invalid("下载配置请求过长"));
+    }
+    // 反序列化错误可能包含输入值，不把用户填入的地址带入诊断。
+    serde_json::from_slice(&bytes).map_err(|_| super::invalid("下载配置请求格式无效"))
+}
+
+fn publish(limits: Limits, selected: Option<&str>) -> io::Result<Settings> {
+    // 桌面与旧版位置参数共用同一套校验，确保任何失败均早于写入。
+    let limits = limits.checked()?;
+    let proxy = selected.map(proxy::validate).transpose()?;
+    Config::for_user()?.save(Scope::Global, |fields| limits.store(fields, proxy))
+}
+
+fn legacy_proxy(extra: &[OsString]) -> io::Result<Option<&str>> {
+    // 旧版五参数写入保留已有的代理选择，额外的代理参数不能有损转换。
+    extra.first().map(|value| value.to_str().ok_or_else(|| super::invalid("下载代理地址需要 UTF-8 文本"))).transpose()
+}
+
 /// 不打开下载服务。整组输入在取得配置写锁前验证，任一字段无效都不改动文件。
 pub fn ui_download_config(args: &[OsString], out: impl io::Write) -> io::Result<()> {
-    let snapshot = match args {
-        [] => Limits::from_config(&Config::for_user()?.load(Scope::Global)?)?.checked()?,
-        [set, tasks, connections, per_file, rate, timeout] if set == "set" => {
+    let settings = match args {
+        [] => Config::for_user()?.load(Scope::Global)?,
+        [save] if save == "save" => {
+            let request = read_save(io::stdin().lock())?;
+            publish(request.limits, Some(&request.proxy))?
+        }
+        [set, tasks, connections, per_file, rate, timeout, extra @ ..] if set == "set" && extra.len() <= 1 => {
             let limits = Limits {
                 active_tasks: decimal(tasks, ACTIVE_TASKS)?,
                 connections: decimal(connections, CONNECTIONS)?,
                 per_file: decimal(per_file, PER_FILE)?,
                 global_bytes_per_second: decimal(rate, GLOBAL_BPS)?,
                 network_timeout_seconds: decimal(timeout, NETWORK_TIMEOUT)?,
-            }
-            .checked()?;
-            Config::for_user()?.save(Scope::Global, |fields| limits.store(fields))?;
-            limits
+            };
+            publish(limits, legacy_proxy(extra)?)?
         }
-        _ => {
-            return Err(super::invalid("下载配置只接受无参数读取或 set 加五个数值"));
-        }
+        _ => return Err(super::invalid("下载配置只接受无参数读取、save 正文或 set 加五个数值和可选代理")),
     };
+    let snapshot = Snapshot { limits: Limits::from_config(&settings)?.checked()?, proxy: proxy::preference(&settings)? };
     Ok(serde_json::to_writer(out, &snapshot)?)
 }

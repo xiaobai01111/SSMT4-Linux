@@ -6,7 +6,7 @@ import type { MigotoMode } from '@/features/games/launch'
 import { profileDefaults } from '@/features/games/profile'
 import type { MigotoCheckResult } from '@/features/mods/migoto'
 import { mountSurface } from '../support/mount'
-import { action, at, desktopMigoto, expectFailure, failure, field, gimi, options, projectBunny as dx12, setValue, snapshot, srmi, t, taskId, zzmidx12 } from './fixtures'
+import { action, at, hostImporter, desktopMigoto, expectFailure, failure, field, gimi, options, projectBunny as dx12, setValue, snapshot, srmi, t, taskId, zzmidx12 } from './fixtures'
 
 type Profiles = NonNullable<Window['ssmt4Desktop']>['gameProfiles']
 type ProfileModeReply = { value: { launch: { migotoMode: MigotoMode } } }
@@ -30,8 +30,8 @@ async function chooseMode(root: ParentNode, mode: MigotoMode) {
 test.each(['dx12', 'zzmidx12'] as const)('按模式展示并手动保存旧版资源 DLL，游戏开关关闭时仍可检测（%s）', async mode => {
   // 旧资源只有发布信息，没有部署探测提供的 DLL 路径。
   const importer = mode === 'zzmidx12'
-    ? { ...gimi, id: 'zzmi', name: 'ZZMI', gameId: 'zenless-zone-zero', dx12: { ...dx12, adapter: zzmidx12 } }
-    : { ...gimi, dx12 }
+    ? hostImporter({ ...gimi, id: 'zzmi', name: 'ZZMI', gameId: 'zenless-zone-zero', dx12: { ...dx12, adapter: zzmidx12 } })
+    : hostImporter({ ...gimi, dx12 })
   const initial = { ...snapshot, importers: [importer] }
   const migoto = desktopMigoto(initial)
   const newOptions = { ...options, dx12Library: libraryPath }
@@ -39,18 +39,19 @@ test.each(['dx12', 'zzmidx12'] as const)('按模式展示并手动保存旧版�
   migoto.save.mockResolvedValue({ ...initial, importers: [{ ...importer, options: newOptions }] })
   const chooseGamePath = vi.fn().mockResolvedValue({ status: 'selected', path: libraryPath })
   // 不识别的档案字段也须原样保留，不能套用界面默认值后覆盖原件。
-  let record = { info: { displayName: 'Custom title', customArtwork: '/art/a.png' },
+  const record = { info: { displayName: 'Custom title', customArtwork: '/art/a.png' },
     launch: { migotoEnabled: false, executable: '/game/client.exe' }, metadata: { label: 'retained' } }
   const read = vi.fn<Profiles['read']>().mockImplementation(async () => ({ value: record }))
-  const save = vi.fn<Profiles['save']>().mockImplementation(async (_, json) => {
-    record = JSON.parse(json)
-    return { value: null }
+  const save = vi.fn<Profiles['patch']>().mockImplementation(async (_, json) => {
+    const update = JSON.parse(json)
+    Object.assign(record.launch, update.launch)
+    return { value: { profile: record, conflict: false } }
   })
-  const migotoCheck = vi.fn<Profiles['migotoCheck']>().mockResolvedValue({ value: { ready: true, checks: [
+  const loaderCheck = vi.fn<Profiles['loaderCheck']>().mockResolvedValue({ value: { ready: true, checks: [
     { id: 'projectbunny', status: 'verified', detail: libraryPath },
   ] } })
   const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: {
-    migoto, chooseGamePath, gameProfiles: { read, save, migotoCheck },
+    modManagement: migoto, chooseGamePath, gameProfiles: { read, patch: save, loaderCheck },
   } } })
 
   const selecting = await vi.waitFor(() => radio(root, 'dx11'))
@@ -73,8 +74,8 @@ test.each(['dx12', 'zzmidx12'] as const)('按模式展示并手动保存旧版�
     const libraryDigest = [...root.querySelectorAll('dt')].find(label => label.textContent === t('migoto.mode.dx12LibraryDigest'))
     expect(libraryDigest?.nextElementSibling?.textContent).toBe(dx12.sha256)
   }
-  expect(root.textContent).toContain(`/launcher/data/Game/${taskId}/ModDX12`)
-  expect(migotoCheck).not.toHaveBeenCalled()
+  expect(root.textContent).toContain(`/launcher/data/Game/${taskId}/Mod/DX12/Mods`)
+  expect(loaderCheck).not.toHaveBeenCalled()
   at<HTMLButtonElement>(file.closest('.editor-field')!, 'button').click()
   await vi.waitFor(() => expect(file.value).toBe(libraryPath))
   expect(chooseGamePath).toHaveBeenCalledExactlyOnceWith('file')
@@ -82,7 +83,7 @@ test.each(['dx12', 'zzmidx12'] as const)('按模式展示并手动保存旧版�
   const recheck = action(root, 'migoto.check.recheck')
   expect(recheck.disabled).toBe(true)
   expect(root.textContent).toContain(t('migoto.check.saveLibraryFirst'))
-  expect(migotoCheck).not.toHaveBeenCalled()
+  expect(loaderCheck).not.toHaveBeenCalled()
 
   // 关闭 Mod 时允许保存首选项；这里不能顺便启用游戏或保存资源路径。
   const saveMode = action(root, 'migoto.mode.save')
@@ -90,6 +91,9 @@ test.each(['dx12', 'zzmidx12'] as const)('按模式展示并手动保存旧版�
   const label = mode === 'zzmidx12' ? 'ZZMIDX12 · DX12' : 'ProjectBunny · DX12'
   await vi.waitFor(() => expect(root.textContent).toContain(t('migoto.mode.savedMode', { mode: label })))
   expect(save.mock.lastCall![0]).toBe(importer.gameId)
+  // 输入只含当前选择，完整档案的扩展字段由宿主维护。
+  const change = JSON.parse(save.mock.lastCall![1])
+  expect(change.launch).toEqual({ migotoMode: mode })
   expect(record).toEqual({ info: { displayName: 'Custom title', customArtwork: '/art/a.png' },
     launch: { executable: '/game/client.exe', migotoEnabled: false, migotoMode: mode }, metadata: { label: 'retained' } })
   expect(migoto.save).not.toHaveBeenCalled()
@@ -100,7 +104,7 @@ test.each(['dx12', 'zzmidx12'] as const)('按模式展示并手动保存旧版�
   recheck.click()
   // 只有保存资源路径后，宿主才检查用户刚选的文件。
   await vi.waitFor(() => expect(root.textContent).toContain(t('migoto.check.status.verified')))
-  const [checkedGame, checkedProfile] = migotoCheck.mock.lastCall!
+  const [checkedGame, checkedProfile] = loaderCheck.mock.lastCall!
   const checked = JSON.parse(checkedProfile)
   expect(checkedGame).toBe(importer.gameId)
   expect(checked.launch).toMatchObject({ migotoEnabled: false, migotoMode: mode })
@@ -129,10 +133,10 @@ test.each(['dx12', 'zzmidx12'] as const)('按模式展示并手动保存旧版�
 test('游戏本体冲突阻止 3DMigoto 通过预检', async () => {
   const profile = profileDefaults(gimi.gameId, gimi.name)
   const rejected = { ...failure, errorCode: 'MOD_WORKSPACE_BODY_CONFLICT' }
-  const migotoCheck = vi.fn<Profiles['migotoCheck']>().mockResolvedValue(rejected)
+  const loaderCheck = vi.fn<Profiles['loaderCheck']>().mockResolvedValue(rejected)
   const { root } = await mountSurface(MigotoEnableDialog, {
     props: { gameId: gimi.gameId, importer: gimi, profile },
-    globals: { ssmt4Desktop: { gameProfiles: { migotoCheck } } },
+    globals: { ssmt4Desktop: { gameProfiles: { loaderCheck } } },
   })
 
   const dialog = at<HTMLDialogElement>(root, 'dialog[open]')
@@ -143,18 +147,18 @@ test('游戏本体冲突阻止 3DMigoto 通过预检', async () => {
 })
 
 test('管理页只浏览已启用游戏的其他导入器；更换游戏时丢弃未返回的检测', async () => {
-  const first = { ...gimi, dx12, options: { ...options, dx12Library: libraryPath } }
+  const first = hostImporter({ ...gimi, dx12, options: { ...options, dx12Library: libraryPath } })
   const second = { ...srmi, gameName: 'Second registered game' }
   const migoto = desktopMigoto({ ...snapshot, importers: [first, second] })
   const read = vi.fn<Profiles['read']>().mockImplementation(async (id) => ({ value: { launch: { migotoEnabled: id === first.gameId } } }))
-  const save = vi.fn<Profiles['save']>().mockResolvedValue({ value: null })
+  const save = vi.fn<Profiles['patch']>().mockResolvedValue({ value: { profile: { launch: { migotoMode: 'dx12' } }, conflict: false } })
   const previous = Promise.withResolvers<{ value: MigotoCheckResult }>()
   // 第二次检测跨越切换游戏；旧游戏的异步结果不能填入新的设置卡。
-  const migotoCheck = vi.fn<Profiles['migotoCheck']>()
+  const loaderCheck = vi.fn<Profiles['loaderCheck']>()
     .mockResolvedValueOnce(failure)
     .mockReturnValueOnce(previous.promise)
     .mockResolvedValue({ value: { ready: true, checks: [] } })
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, gameProfiles: { read, save, migotoCheck } } } })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto, gameProfiles: { read, patch: save, loaderCheck } } } })
 
   await vi.waitFor(() => expect(root.textContent).toContain(t('migoto.mode.changeHint')))
   // 可重新检查正在使用的模式，也可浏览其他模式，但不能修改已保存的选择。
@@ -169,7 +173,7 @@ test('管理页只浏览已启用游戏的其他导入器；更换游戏时丢�
   expect(root.textContent).toContain(t('migoto.mode.savedMode', { mode: 'GIMI · DX11' }))
   expect(root.textContent).toContain(dx12.version)
   expect(action(root, 'migoto.mode.save').disabled).toBe(true)
-  expect(migotoCheck).toHaveBeenCalledOnce()
+  expect(loaderCheck).toHaveBeenCalledOnce()
   action(root, 'migoto.check.recheck').click()
 
   const games = field<HTMLSelectElement>(root, 'migoto.injection.importer')
@@ -191,7 +195,7 @@ test('管理页只浏览已启用游戏的其他导入器；更换游戏时丢�
 })
 
 test('同一未安装导入器在登记和重绑后只读取、保存当前游戏档案', async () => {
-  const source = { ...srmi, dx12 }
+  const source = hostImporter({ ...srmi, dx12 })
   const first = { ...source, gameName: 'Registered' }
   const second = { ...first, gameId: 'another-game' }
   const initial = { ...snapshot, importers: [source, gimi] }
@@ -203,8 +207,8 @@ test('同一未安装导入器在登记和重绑后只读取、保存当前游�
   const read = vi.fn<Profiles['read']>().mockImplementation(async id => ({
     value: { launch: { migotoMode: id === first.gameId ? 'dx12' : 'dx11' } },
   }))
-  const save = vi.fn<Profiles['save']>().mockResolvedValue({ value: null })
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, gameProfiles: { read, save } } } })
+  const save = vi.fn<Profiles['patch']>().mockResolvedValue({ value: { profile: { launch: { migotoMode: 'dx12' } }, conflict: false } })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto, gameProfiles: { read, patch: save } } } })
   const games = await vi.waitFor(() => field<HTMLSelectElement>(root, 'migoto.injection.importer'))
   await vi.waitFor(() => expect(radio(root, 'dx11').checked).toBe(true))
   // 有资源登记但没有档案时可查看依赖，不能借这个动作创建游戏档案。
@@ -227,14 +231,14 @@ test('同一未安装导入器在登记和重绑后只读取、保存当前游�
 
 test('EFMI-Vulkan 只对登记来源说明不可用，不改变已保存模式或下载资源', async () => {
   const vulkan = { importer: 'efmi-vulkan', version: 'v0.2.1' } as const
-  const efmi = { ...srmi, id: 'efmi', name: 'EFMI', gameId: 'endfield', gameName: 'Arknights: Endfield', vulkan }
+  const efmi = hostImporter({ ...srmi, id: 'efmi', name: 'EFMI', gameId: 'endfield', gameName: 'Arknights: Endfield', vulkan })
   const migoto = desktopMigoto({ ...snapshot, importers: [gimi, efmi] })
-  const save = vi.fn<Profiles['save']>()
+  const save = vi.fn<Profiles['patch']>()
   const read = vi.fn<Profiles['read']>().mockResolvedValue({ value: { launch: { migotoMode: 'dx11' } } })
-  const migotoCheck = vi.fn<Profiles['migotoCheck']>()
-  const enqueueMigoto = vi.fn()
+  const loaderCheck = vi.fn<Profiles['loaderCheck']>()
+  const enqueueLoaderRelease = vi.fn()
   const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: {
-    migoto, gameProfiles: { read, save, migotoCheck }, downloads: { enqueueMigoto },
+    modManagement: migoto, gameProfiles: { read, patch: save, loaderCheck }, downloads: { enqueueLoaderRelease },
   } } })
   // Vulkan 只是登记来源的能力说明，不会添加新的可选项或发起下载。
   const games = await vi.waitFor(() => field<HTMLSelectElement>(root, 'migoto.injection.importer'))
@@ -248,18 +252,18 @@ test('EFMI-Vulkan 只对登记来源说明不可用，不改变已保存模式�
   expect(action(root, 'migoto.mode.save').disabled).toBe(true)
   expect(save).not.toHaveBeenCalled()
   expect(migoto.save).not.toHaveBeenCalled()
-  expect(migotoCheck).not.toHaveBeenCalled()
-  expect(enqueueMigoto).not.toHaveBeenCalled()
+  expect(loaderCheck).not.toHaveBeenCalled()
+  expect(enqueueLoaderRelease).not.toHaveBeenCalled()
 })
 
 test('等待读档后才请求所选模式资源；旧游戏档案晚回不会覆盖当前工作区', async () => {
-  const current = { ...srmi, gameName: 'Second registered game', dx12: { ...dx12, package: 'projectbunny' as const } }
+  const current = hostImporter({ ...srmi, gameName: 'Second registered game', dx12: { ...dx12, package: 'projectbunny' as const } })
   const migoto = desktopMigoto({ ...snapshot, importers: [gimi, current] })
   // 让第一款游戏最后返回，区分真正的游戏隔离与碰巧按提交顺序完成。
   const previous = Promise.withResolvers<ProfileModeReply>()
   const read = vi.fn<Profiles['read']>().mockReturnValueOnce(previous.promise)
     .mockResolvedValue({ value: { launch: { migotoMode: 'dx12' } } })
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, gameProfiles: { read } } } })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto, gameProfiles: { read } } } })
   await vi.waitFor(() => expect(read).toHaveBeenCalledExactlyOnceWith(gimi.gameId))
   expect(root.querySelector(`[role="radiogroup"][aria-label="${t('migoto.injection.method')}"]`)).toBeNull()
   expect(root.textContent).not.toContain(t('migoto.bridge.arguments'))
@@ -281,48 +285,47 @@ test('等待读档后才请求所选模式资源；旧游戏档案晚回不会�
 })
 
 test('原生游戏可浏览其他已登记资源，但不能保存模式', async () => {
-  const migoto = desktopMigoto({ ...snapshot, importers: [{ ...gimi, dx12 }] })
+  const migoto = desktopMigoto({ ...snapshot, importers: [hostImporter({ ...gimi, dx12 })] })
   const read = vi.fn<Profiles['read']>().mockResolvedValue({ value: { runtime: { mode: 'native' } } })
-  const save = vi.fn<Profiles['save']>()
-  const migotoCheck = vi.fn<Profiles['migotoCheck']>()
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, gameProfiles: { read, save, migotoCheck } } } })
+  const save = vi.fn<Profiles['patch']>()
+  const loaderCheck = vi.fn<Profiles['loaderCheck']>()
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto, gameProfiles: { read, patch: save, loaderCheck } } } })
   // 资源是否可浏览取决于资源登记，保存启动选择则还取决于运行方式。
   await chooseMode(root, 'dx12')
   expect(root.textContent).toContain(t('migoto.mode.nativeHint'))
   expect(root.textContent).toContain(dx12.sha256)
   expect(action(root, 'migoto.mode.save').disabled).toBe(true)
   expect(save).not.toHaveBeenCalled()
-  expect(migotoCheck).not.toHaveBeenCalled()
+  expect(loaderCheck).not.toHaveBeenCalled()
 })
 
-test('保存前读到较新的游戏模式时不覆盖它', async () => {
-  const importer = { ...gimi, dx12: { ...dx12, adapter: zzmidx12 } }
+test('宿主发现较新的游戏模式时使用冲突回执刷新界面', async () => {
+  const importer = hostImporter({ ...gimi, dx12: { ...dx12, adapter: zzmidx12 } })
   const migoto = desktopMigoto({ ...snapshot, importers: [importer] })
   // 另一个界面在管理卡打开后保存的模式优先，不能由旧草稿覆盖。
-  const latest = Promise.withResolvers<ProfileModeReply>()
-  const read = vi.fn<Profiles['read']>()
-    .mockResolvedValueOnce({ value: { launch: { migotoMode: 'dx11' } } })
-    .mockReturnValueOnce(latest.promise)
-  const save = vi.fn<Profiles['save']>()
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, gameProfiles: { read, save } } } })
+  const latest = Promise.withResolvers<Awaited<ReturnType<Profiles['patch']>>>()
+  const read = vi.fn<Profiles['read']>().mockResolvedValueOnce({ value: { launch: { migotoMode: 'dx11' } } })
+  const save = vi.fn<Profiles['patch']>().mockReturnValueOnce(latest.promise)
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto, gameProfiles: { read, patch: save } } } })
   await chooseMode(root, 'dx12')
   action(root, 'migoto.mode.save').click()
   await nextTick()
   expect(action(root, 'migoto.mode.save').disabled).toBe(true)
   expect(radio(root, 'dx11').closest('fieldset')?.disabled).toBe(true)
-  latest.resolve({ value: { launch: { migotoMode: 'zzmidx12' } } })
+  latest.resolve({ value: { profile: { launch: { migotoMode: 'zzmidx12' } }, conflict: true } })
   await vi.waitFor(() => expect(radio(root, 'zzmidx12').checked).toBe(true))
   expect(action(root, 'migoto.mode.save').disabled).toBe(true)
-  expect(save).not.toHaveBeenCalled()
+  expect(save).toHaveBeenCalledOnce()
+  expect(read).toHaveBeenCalledOnce()
 })
 
 test('档案校验失败时不挂载默认资源；重读恢复到真实的已保存模式', async () => {
-  const migoto = desktopMigoto({ ...snapshot, importers: [{ ...gimi, dx12 }] })
+  const migoto = desktopMigoto({ ...snapshot, importers: [hostImporter({ ...gimi, dx12 })] })
   const read = vi.fn<Profiles['read']>()
     .mockResolvedValueOnce({ value: { launch: { migotoMode: 'invalid' } } })
     .mockResolvedValue({ value: { launch: { migotoMode: 'dx12' } } })
-  const save = vi.fn<Profiles['save']>()
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto, gameProfiles: { read, save } } } })
+  const save = vi.fn<Profiles['patch']>()
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto, gameProfiles: { read, patch: save } } } })
   const notice = await vi.waitFor(() => at(document.body, '.el-notification.app-feedback'))
   expect(notice.textContent).toContain(t('game.profile.readFailed'))
   expect(root.querySelector('input[value="dx11"]')).toBeNull()

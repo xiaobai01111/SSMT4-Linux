@@ -7,7 +7,7 @@ use std::{
 };
 
 const LIMIT: usize = 256;
-const NAME: &str = "github.token";
+pub(super) const NAME: &str = "github.token";
 
 fn checked(token: String) -> io::Result<String> {
     // 同时接受 classic 和 fine-grained PAT，不依赖前缀或某一代令牌的固定长度。

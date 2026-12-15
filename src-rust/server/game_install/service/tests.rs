@@ -32,7 +32,7 @@ fn queued(dir: &File, id: i64) -> io::Result<Record> {
     })
 }
 
-fn queued_slot(root: &Path, db: &Database) -> io::Result<Slot> {
+pub(super) fn queued_slot(root: &Path, db: &Database) -> io::Result<Slot> {
     // 从真实编号分配器开始，测试重开使用与宿主相同的 nofollow 路径。
     let conn = db.read_connection().map_err(io::Error::other)?;
     let id = task_cache::allocate_after(root, 0, conn)?;
@@ -43,8 +43,13 @@ fn queued_slot(root: &Path, db: &Database) -> io::Result<Slot> {
 }
 
 fn queue(root: &Path) -> io::Result<(Service, i64)> {
+    queue_with(root, queued_slot)
+}
+
+// 同一套宿主状态也可以从已冻结的父任务开始，便于在阶段交接前换入文件。
+pub(super) fn queue_with(root: &Path, build: impl FnOnce(&Path, &Database) -> io::Result<Slot>) -> io::Result<(Service, i64)> {
     let db = Database::open_at(&root.join("library.sqlite3")).map_err(io::Error::other)?;
-    let slot = queued_slot(root, &db)?;
+    let slot = build(root, &db)?;
     let id = slot.record.id;
     let mut state = State::new(db);
     state.active.insert(id, slot);
@@ -68,7 +73,8 @@ fn terminal_signal() -> io::Result<()> {
     let root = task_cache::root()?;
     let reader = database::for_user()?;
     let id = queued_slot(&root, &reader)?.record.id;
-    let service = Service::for_user()?;
+    let manager = DownloadManager::new().map_err(io::Error::other)?;
+    let service = Service::for_user(&manager)?;
     let signal = signals.join("game_install");
     service.apply_control(id, Control::Pause, unexpected_ack)?;
     assert!(!signal.exists());
@@ -84,8 +90,49 @@ fn terminal_signal() -> io::Result<()> {
     assert!(signal.is_file());
     // 查询或重开已结父任务只读取原历史。
     fs::remove_file(&signal)?;
-    assert!(Service::restore(&root, id, &state.receipts)?.is_none());
+    assert!(Service::restore((&root, &state.receipts), id, |_| unreachable!())?.is_none());
     assert!(!signal.exists());
+    Ok(())
+}
+
+#[test]
+fn cancelled_history_rolls_back_and_replays_once() -> io::Result<()> {
+    in_test_home("server::game_install::service::tests::cancelled_history_rolls_back_and_replays_once", cancellation_replay)
+}
+
+fn cancellation_replay() -> io::Result<()> {
+    let root = task_cache::root()?;
+    let reader = database::for_user()?;
+    let db = reader.read_connection().map_err(io::Error::other)?;
+    let original = queued_slot(&root, &reader)?;
+    let id = original.record.id;
+    let manager = DownloadManager::new().map_err(io::Error::other)?;
+    let service = Service::for_user(&manager)?;
+    service.apply_control(id, Control::Pause, unexpected_ack)?;
+    // 在写入摘要之后拒绝回执。必须整笔回滚，不能留给重启一段已归档的活动进度。
+    db.execute_batch(
+        "CREATE TRIGGER stop_history BEFORE INSERT ON install_history
+        BEGIN SELECT RAISE(FAIL, '模拟结算失败'); END",
+    )
+    .map_err(io::Error::other)?;
+    assert!(service.apply_control(id, Control::Cancel, unexpected_ack).is_err());
+    drop(service);
+    assert!(task_progress::history(&reader, id)?.is_empty());
+    assert!(DownloadJob::recorded_game(db, id, "fixture")?.is_none());
+    let pending: Record = task_record::load_from(db, id, &original.dir)?.ok_or_else(invalid)?;
+    assert!(!pending.settled && pending.phase == "cancelled");
+    assert!(task_cache::open_record(&original.dir, PROGRESS_FILE.as_ref())?.is_some());
+    db.execute_batch("DROP TRIGGER stop_history").map_err(io::Error::other)?;
+    // 第一次重启补交历史；重放旧父头模拟提交后还没来得及标记 settled 就断电。
+    for _ in 0..2 {
+        task_record::save(db, (id, &original.dir), &pending)?;
+        let reopened = Service::for_user(&manager)?;
+        assert!(reopened.active_job(id)?.is_none());
+        assert!(pending.matches_history(db)?);
+        assert!(registry::lookup(db, "fixture")?.is_none());
+        let stages = task_progress::history(&reader, id)?;
+        assert_eq!(stages.iter().map(|s| s.phase.as_str()).collect::<Vec<_>>(), ["queued", "paused", "cancelled"]);
+    }
     Ok(())
 }
 
@@ -94,7 +141,8 @@ fn startup_waits_for_the_original_publication_and_durable_history() -> io::Resul
     in_test_home("server::game_install::service::tests::startup_waits_for_the_original_publication_and_durable_history", verify_startup)
 }
 
-fn publish_from_queue(root: &Path, db: &Database, mut slot: Slot) -> io::Result<Slot> {
+pub(super) fn frozen_slot(root: &Path, db: &Database, phase: &str) -> io::Result<Slot> {
+    let mut slot = queued_slot(root, db)?;
     let r = &slot.record;
     let plan = Plan {
         game_id: r.game_id.clone(),
@@ -117,25 +165,58 @@ fn publish_from_queue(root: &Path, db: &Database, mut slot: Slot) -> io::Result<
         install: Install::Files {},
     };
     let sha = plan.save(&slot.dir)?;
-    // 游戏启动实际重开这个冻结计划与原发布阶段，网络不会参与门禁。
+    // 重启实际重开这个冻结计划和父任务，安装阶段不再请求网络。
     slot.persist((root, db), |record| {
         record.plan_sha256 = Some(sha);
         (record.total, record.first_transfer, record.transfer_count) = (Some(4), Some(record.id + 1), 1);
-        record.phase = "publishing".into();
+        record.received = plan.total_size;
+        record.phase = phase.into();
     })?;
     Ok(slot)
+}
+
+#[test]
+fn install_meter_only_reopens_in_the_recorded_phase() -> io::Result<()> {
+    use crate::server::game_install::progress::{Meter, Stage};
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let db = Database::open_at(&root.join("library.sqlite3")).map_err(io::Error::other)?;
+    let mut slot = frozen_slot(root, &db, "verifying")?;
+    let id = slot.record.id;
+    let frame = std::cell::Cell::new(None);
+    let report = |p| frame.set(Some(p));
+    let mut meter = Meter::start(&report, Stage::Hashing, (Some(2), Some(4)));
+    meter.add(1, 3);
+    meter.flush();
+    slot.progress = frame.get();
+    slot.sample(true);
+    let reopen = || Service::restore((root, &db), id, |_| unreachable!())?.ok_or_else(invalid);
+    let restored = reopen()?.public();
+    assert_eq!(restored.processed_entries, Some(1));
+    assert_eq!(restored.disk_write_bytes_per_second, None);
+    assert!(task_progress::history(&db, id)?.is_empty());
+    // 模拟下一阶段只提交了父记录就断电，上一段计量只能留在历史中。
+    let mut next = (*slot.record).clone();
+    next.phase = "extracting".into();
+    task_record::save(db.read_connection().map_err(io::Error::other)?, (id, &slot.dir), &next)?;
+    let current = reopen()?;
+    assert_eq!(current.public().phase, "extracting");
+    assert!(current.public().install_progress.is_none());
+    assert_eq!(current.stages.last().ok_or_else(invalid)?.phase, "extracting");
+    Ok(())
 }
 
 fn verify_startup() -> io::Result<()> {
     let root = task_cache::root()?;
     let writer = database::for_user()?;
-    let original = publish_from_queue(&root, &writer, queued_slot(&root, &writer)?)?;
+    let original = frozen_slot(&root, &writer, "publishing")?;
     let mut paused = queued_slot(&root, &writer)?;
     paused.persist((&root, &writer), |record| {
         record.game_id = "paused".into();
         record.phase = "paused".into();
     })?;
-    let service = Service::for_user()?;
+    let manager = DownloadManager::new().map_err(io::Error::other)?;
+    let service = Service::for_user(&manager)?;
     assert!(!service.cache_recovery_ready()?);
     // 活动任务锁被业务占用时，后台仍按暂时待就绪处理。
     {
@@ -172,10 +253,13 @@ fn pause_reopens_from_disk_and_resolving_cannot_cross_barrier() -> io::Result<()
     // 已经有一个旧解析者并不授权它写回新阶段，resume 也只恢复队列位置。
     assert!(!queue.transition(id, ("resolving", "downloading"))?);
     // 从磁盘重新加载，而非读取已经在内存里更新的暂停状态。
-    let reopened = Service::restore(temp.path(), id, &queue.lock()?.receipts)?.ok_or_else(invalid)?;
+    let reopened = Service::restore((temp.path(), &queue.lock()?.receipts), id, |_| unreachable!())?.ok_or_else(invalid)?;
     assert_eq!(reopened.record.phase, "paused");
     queue.apply_control(id, Control::Resume, unexpected_ack)?;
-    assert_eq!(Service::restore(temp.path(), id, &queue.lock()?.receipts)?.ok_or_else(invalid)?.record.phase, "queued");
+    assert_eq!(
+        Service::restore((temp.path(), &queue.lock()?.receipts), id, |_| unreachable!())?.ok_or_else(invalid)?.record.phase,
+        "queued"
+    );
     Ok(())
 }
 
@@ -192,7 +276,7 @@ fn reused_task_directory_cannot_rebind_database_parent() -> io::Result<()> {
     // 当前和重启后的执行者都不能借同一任务编号跨过 inode 边界。
     assert!(queue.apply_control(id, Control::Pause, unexpected_ack).is_err());
     let state = queue.lock()?;
-    assert!(Service::restore(temp.path(), id, &state.receipts).is_err());
+    assert!(Service::restore((temp.path(), &state.receipts), id, |_| unreachable!()).is_err());
     // 新目录可通过普通数字枚举，但恢复不得因此认领原 SQLite 行。
     let db = state.receipts.read_connection().map_err(io::Error::other)?;
     // 原始证据仍在，换绑拒绝不能把父记录推进到 paused。
@@ -224,9 +308,9 @@ fn installer_boundary_does_not_reopen() -> io::Result<()> {
         assert!(service.apply_control(id, op, unexpected_ack).is_err());
     }
     assert!(service.details(id).is_err());
-    let entries = crate::server::task_progress::history(&service.lock()?.receipts, id)?;
-    let value = serde_json::to_value(entries)?;
-    assert_eq!(value[0]["phase"], "running_installer");
+    let row = serde_json::to_value(service.active_job(id)?)?;
+    assert_eq!(row["stageHistory"][0]["phase"], "running_installer");
+    assert!(task_progress::history(&service.lock()?.receipts, id)?.is_empty());
     Ok(())
 }
 
@@ -253,8 +337,8 @@ fn network_drain_receipt_cannot_replace_committed_cancel() -> io::Result<()> {
     let state = service.lock()?;
     let db = state.receipts.read_connection().map_err(io::Error::other)?;
     let record: Record = task_record::load_from(db, id, &dir)?.ok_or_else(invalid)?;
-    let stages = crate::server::task_progress::history(&state.receipts, id)?;
-    assert_eq!(serde_json::to_value(stages)?[1]["phase"], "cancelling");
+    assert!(task_progress::history(&state.receipts, id)?.is_empty());
+    assert_eq!(state.slot(id)?.stages[1].phase, "cancelling");
     assert_eq!(record.phase, "cancelling");
     assert!(record.error.is_none());
     Ok(())
@@ -295,6 +379,30 @@ fn cleared_game_receipt_wins_before_parent_cache_is_retired() -> io::Result<()> 
     for row in [query, repeated] {
         assert_eq!(row.phase, "cancelled");
         assert_eq!(serde_json::to_value(row)?["historyCleared"], true);
+    }
+    Ok(())
+}
+
+#[test]
+fn snapshot_budget_keeps_current_stage_readable_after_large_diagnostics() -> io::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let db = Database::open_at(&temp.path().join("library.sqlite3")).map_err(io::Error::other)?;
+    let mut slot = queued_slot(temp.path(), &db)?;
+    // 先模拟一段接近上限的暂停诊断，后续排队和暂停会让整份编码超出读端预算。
+    let record = Arc::make_mut(&mut slot.record);
+    record.phase = "paused".into();
+    record.error = Some("x".repeat(samples::LIMIT - 420));
+    slot.sample(true);
+    let file = temp.path().join(slot.record.id.to_string()).join(PROGRESS_FILE);
+    assert!(file.metadata()?.len() > (samples::LIMIT - 420) as u64);
+    for phase in ["queued", "paused", "queued"] {
+        let record = Arc::make_mut(&mut slot.record);
+        record.phase = phase.into();
+        record.error = None;
+        slot.sample(true);
+        assert!(file.metadata()?.len() <= samples::LIMIT as u64);
+        let (_, _, saved) = samples::read_snapshot(&slot.dir, &slot.record)?.ok_or_else(invalid)?;
+        assert_eq!(saved.last().ok_or_else(invalid)?.phase, phase);
     }
     Ok(())
 }

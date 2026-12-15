@@ -12,7 +12,7 @@ test('远程故障不隐藏本地库；重试后按新快照恢复并尊重全�
   const proton = protonBridge()
   proton.remote.mockReturnValueOnce(remote.promise)
   proton.local.mockResolvedValue({ value: { ...library(), warnings: ['扫描发现一条旧收据'] } })
-  const { root } = await mountVersions({ proton })
+  const { root } = await mountVersions({ versions: proton })
   expect(root.querySelector('[role="status"]')?.textContent).toContain(t('proton.loading'))
   expect(button(root, 'proton.loading').disabled).toBe(true)
   remote.resolve(failure('远程目录不可读'))
@@ -26,7 +26,7 @@ test('远程故障不隐藏本地库；重试后按新快照恢复并尊重全�
   const panel = await vi.waitFor(() => family(root, ge.name))
   expect(panel.open).toBe(true)
   expect(panel.textContent).toContain(t('proton.family.noLocal'))
-  expect(proton.remote.mock.calls).toEqual([[false], [true]])
+  expect(proton.remote.mock.calls).toEqual([['proton', false], ['proton', true]])
 
   // 用户手动全部收起区别于首次默认展开；刷新后不能反悔。
   panel.querySelector('summary')!.click()
@@ -34,17 +34,17 @@ test('远程故障不隐藏本地库；重试后按新快照恢复并尊重全�
   expect(panel.open).toBe(false)
   button(root, 'proton.manager.refresh').click()
   await vi.waitFor(() => expect(button(root, 'proton.manager.refresh').disabled).toBe(false))
-  expect(proton.remote).toHaveBeenLastCalledWith(true)
+  expect(proton.remote).toHaveBeenLastCalledWith('proton', true)
   expect(panel.open).toBe(false)
 })
 
 test('已有目录可导入并选中实际路径，只能移除登记而不能卸载', async () => {
   // 与受管安装使用相同名称和附件 ID，确保按目录而非显示名选择。
-  const imported = { ...installed(), path: '/steam/tools/custom', source: 'manual', managed: false, imported: true, familyId: null }
+  const imported = { ...installed(), path: '/steam/tools/custom', source: 'manual', managed: false, canRemove: false, imported: true, familyId: null }
   const proton = protonBridge()
   proton.importInstalled.mockResolvedValueOnce({ value: { path: imported.path, added: true } })
     .mockResolvedValueOnce({ value: { path: imported.path, added: false } })
-  const { root } = await mountVersions({ proton })
+  const { root } = await mountVersions({ versions: proton })
   await vi.waitFor(() => expect(root.querySelector('details[open]')).not.toBeNull())
   proton.local.mockResolvedValue({ value: library(installed(), imported) })
   button(root, 'proton.manager.import').click()
@@ -66,7 +66,7 @@ test('已有目录可导入并选中实际路径，只能移除登记而不能�
   proton.local.mockResolvedValue({ value: library(installed()) })
   button(panel, 'proton.family.forget').click()
   await vi.waitFor(() => expect(panel.isConnected).toBe(false))
-  expect(proton.forget).toHaveBeenCalledExactlyOnceWith(imported.path)
+  expect(proton.forget).toHaveBeenCalledExactlyOnceWith('proton', imported.path)
   expect(proton.remove).not.toHaveBeenCalled()
 })
 
@@ -75,15 +75,20 @@ test('图形库深链接分离 DXVK 和 VKD3D；源码不可排队，来源故�
   const dxvk = protonBridge(), vkd3d = protonBridge(), proton = protonBridge()
   const failedSource = '源码目录服务离线'
   const source = { ...ge, id: 'dxvk-upstream', name: 'DXVK upstream', installable: false,
-    error: failedSource, versions: [], fetchedAt: 1767225600 }
+    error: failedSource, versions: [], releaseActions: { 'dxvk-upstream.1.1': 'blocked' as const }, fetchedAt: 1767225600 }
   const release = { ...older, id: 'dxvk-upstream.1.1', published: '', arch: '', size: 0 }
   dxvk.remote.mockResolvedValueOnce({ value: [source] }).mockResolvedValueOnce({ value: [{ ...source, error: null, versions: [release] }] })
   dxvk.local.mockResolvedValue({ value: library() })
   vkd3d.remote.mockResolvedValue({ value: [] })
   // 空的 VKD3D 库用来区分源不可用与已成功读取、但没有发行版。
   vkd3d.local.mockResolvedValue({ value: library() })
+  const categories = { proton, dxvk, vkd3d }
+  const versions = {
+    remote: (kind: keyof typeof categories, force?: boolean) => categories[kind].remote(kind, force),
+    local: (kind: keyof typeof categories) => categories[kind].local(kind),
+  }
   const { root, router } = await mountSurface(SettingsView, {
-    path: '/settings?section=dxvk', globals: { ssmt4Desktop: { proton, dxvk, vkd3d } },
+    path: '/settings?section=dxvk', globals: { ssmt4Desktop: { versions } },
   })
   const error = await notice(failedSource)
   expect(root.querySelector('.settings__content')?.textContent).toContain(t('proton.manager.title', { kind: 'DXVK' }))
@@ -97,11 +102,11 @@ test('图形库深链接分离 DXVK 和 VKD3D；源码不可排队，来源故�
   expect(panel.textContent).toContain(t('proton.family.unknownDate'))
   expect(panel.querySelector('time')).toBeNull()
   expect(button(panel, 'proton.family.download').disabled).toBe(true)
-  expect(dxvk.remote.mock.calls).toEqual([[false], [true]])
+  expect(dxvk.remote.mock.calls).toEqual([['dxvk', false], ['dxvk', true]])
 
   await router.push('/settings?section=vkd3d')
   await vi.waitFor(() => expect(root.textContent).toContain(t('proton.manager.noVersions', { kind: 'VKD3D' })))
-  expect(vkd3d.remote).toHaveBeenCalledExactlyOnceWith(false)
+  expect(vkd3d.remote).toHaveBeenCalledExactlyOnceWith('vkd3d', false)
   expect(proton.remote).not.toHaveBeenCalled()
   expect(root.querySelector('.toolbar')?.textContent).not.toContain(t('proton.manager.import'))
 })

@@ -60,8 +60,8 @@ pub(crate) struct Binding<'a> {
 }
 
 // 调用方已经同步目录收据；事务失败后重试结算，不得再次运行或解包。
-pub(crate) fn complete(id: i64, plan: &Plan, proof: Binding<'_>) -> io::Result<()> {
-    let receipt = History::complete(id, plan)?;
+pub(crate) fn complete((id, stages): (i64, &[crate::server::task_progress::Stage]), plan: &Plan, proof: Binding<'_>) -> io::Result<()> {
+    let receipt = History::complete(id, plan, stages)?;
     // 带私密值的计划和没有本体证明的旧安装仍可提交业务回执。
     let data = (proof.body.is_some() && recovery::secret_urls(plan).is_ok() && metadata::initialized()?)
         .then(|| UserDirs::current().map(|d| d.data_dir()))

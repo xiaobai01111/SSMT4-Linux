@@ -1,6 +1,9 @@
 //! 下载宿主的真实事务与只读历史分页共享临时 HOME，不向业务库回放。
 #[path = "history_fixture.rs"]
 mod fixture_host;
+// 游戏下载复用同一套生产宿主和数据库夹具，另行核对实际 HTTP 请求。
+#[path = "game_progress.rs"]
+mod game_progress;
 use super::{Home, Result, business_db::db, legacy_object, move_fixture, read_fixture, write_fixture};
 use anyhow::Context;
 use fixture_host::{Host, archive};

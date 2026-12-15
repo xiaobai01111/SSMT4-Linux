@@ -2,7 +2,7 @@
 //! 一个仓库可以为多个发行版提供不同命名的附件。
 
 use super::endpoint::{Project, Provider};
-use crate::{distribution::bundled_sources, server::resource_version::ResourceVersion};
+use crate::server::{proton::kind::Kind, resource_updater::bundled_manifest, resource_version::ResourceVersion};
 use regex::Regex;
 use serde::Deserialize;
 use std::{collections::HashSet, io, sync::LazyLock};
@@ -16,7 +16,7 @@ pub(in crate::server::proton) fn valid_source_id(id: &str) -> bool {
 #[derive(Deserialize)]
 pub(in crate::server::proton) struct Config {
     version: ResourceVersion,
-    // 清单配置 API 根地址；只有未迁移的清单才从历史表补入。
+    // 保留旧表的本机分类和展示能力，网络入口另行要求活动端点。
     api: Option<toml::Table>,
     // 保留作者在 TOML 中定义的顺序，界面按同样的顺序显示。
     pub(super) sources: Vec<Source>,
@@ -31,31 +31,51 @@ pub(super) struct Source {
     fields: toml::Table,
 }
 
-static LEGACY: LazyLock<io::Result<Legacy>> = LazyLock::new(|| bundled_sources("component-sources-v1.toml"));
+// 旧版 Forgejo 条目没有 package_type。只取随包资源明确声明为源码的仓库身份。
+// 不复用模板中的网络端点、版本列表或下载规则，所有实际请求仍受活动清单控制。
+static LEGACY: LazyLock<io::Result<Vec<Repository>>> = LazyLock::new(|| {
+    let mut rows = Vec::new();
+    for kind in Kind::all()? {
+        rows.extend(parse_source_repositories(&bundled_manifest(kind.source())?)?);
+    }
+    Ok(rows)
+});
 
-fn legacy() -> io::Result<&'static Legacy> {
-    LEGACY.as_ref().map_err(|error| io::Error::new(error.kind(), error.to_string()))
-}
-
-#[derive(Deserialize)]
-struct Legacy {
-    api: toml::Table,
-    source_only: LegacySource,
-}
-
-#[derive(Deserialize)]
-struct LegacySource {
-    provider: String,
+struct Repository {
     host: String,
     repo: String,
 }
 
-impl LegacySource {
-    fn matches(&self, source: &Source) -> bool {
-        source.field("provider") == Some(self.provider.as_str())
-            && source.field("host").is_some_and(|host| host.eq_ignore_ascii_case(&self.host))
-            && source.field("repo") == Some(self.repo.as_str())
+impl Repository {
+    fn from_source(source: &Source) -> io::Result<Self> {
+        let required = |name: &str| {
+            source
+                .field(name)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| io::Error::other(format!("随包源码仓库缺少 {name}")))
+        };
+        Ok(Self { host: required("host")?, repo: required("repo")? })
     }
+
+    // 相同仓库路径出现在另一台服务器时属于不同的发行源。
+    fn matches(&self, source: &Source) -> bool {
+        source.field("host").is_some_and(|host| host.eq_ignore_ascii_case(&self.host)) && source.field("repo") == Some(self.repo.as_str())
+    }
+}
+
+fn parse_source_repositories(bytes: &[u8]) -> io::Result<Vec<Repository>> {
+    let baseline = Config::load(bytes)?;
+    let mut repositories = Vec::new();
+    // 仅比较同一提供方的条目，不能用显示名称或相同的短 ID 绑定历史安装。
+    for source in baseline.sources {
+        if source.field("provider") != Some("forgejo_releases") || source.field("package_type") != Some("source") {
+            continue;
+        }
+        repositories.push(Repository::from_source(&source)?);
+    }
+    // 模板损坏或缺少历史依据时，不把旧源码包当作可安装的二进制包。
+    Ok(repositories)
 }
 
 impl Config {
@@ -63,10 +83,6 @@ impl Config {
         let config: Self = toml::from_slice(bytes).map_err(io::Error::other)?;
         config.check_ids()?;
         Ok(config)
-    }
-
-    pub fn installable(&self, id: &str) -> io::Result<bool> {
-        self.source(id)?.installable()
     }
 
     pub fn listed_policy(&self, id: &str) -> io::Result<Option<bool>> {
@@ -85,14 +101,21 @@ impl Config {
     pub(super) fn project(&self, source: &Source) -> io::Result<Project> {
         let name = source.field("provider").ok_or_else(|| io::Error::other("来源缺少提供方"))?;
         let provider = Provider::try_from(name)?;
-        let api = match &self.api {
-            Some(api) => api,
-            None => &legacy()?.api,
-        };
-        let base = api.get(name).and_then(toml::Value::as_str).ok_or_else(|| io::Error::other("来源缺少有效的 API 根地址"))?;
-        let repo = source.field("repo").ok_or_else(|| io::Error::other("来源缺少仓库名"))?;
-        let url = provider.base_url(base, source.field("host"))?;
-        Project::new(provider, url, repo)
+        let api = self.api.as_ref().ok_or_else(|| io::Error::other(format!("来源 {} 缺少 [api] 表，请配置 api.{name}", source.id)))?;
+        let base = api.get(name).and_then(toml::Value::as_str).ok_or_else(|| io::Error::other(format!("来源缺少有效的 api.{name}")))?;
+        let url = provider.base_url(base, source.field("host")).map_err(|e| io::Error::other(format!("api.{name} 无效：{e}")))?;
+        Project::new(provider, url, source.repo()?)
+    }
+
+    // 单独读取安装政策不要求 API，避免离线组件因目录服务配置缺失而无法使用。
+    // 旧缓存中即便留有未过期的实际下载链接，也不能绕过新请求的活动配置校验。
+    pub fn downloadable(&self, id: &str) -> io::Result<bool> {
+        let source = self.source(id)?;
+        if !source.installable()? {
+            return Ok(false);
+        }
+        self.project(source)?;
+        Ok(true)
     }
 
     fn check_ids(&self) -> io::Result<()> {
@@ -107,21 +130,48 @@ impl Config {
     }
 }
 
-/// 发布候选须校验所有架构与提供方；已有用户配置仍允许单个来源独立报告查询错误。
-pub(crate) fn manifest_version(bytes: &[u8], publication: bool, validated_direct: Option<usize>) -> io::Result<ResourceVersion> {
-    let config = Config::load(bytes)?;
-    if publication {
-        // 专用校验已认证的直接附件不走仓库协议；全部来源仍共用清单结构和 ID 校验。
-        for (_, source) in config.sources.iter().enumerate().filter(|(index, _)| Some(*index) != validated_direct) {
-            source.validate_publication(&config)?;
+// 组件使用提供方根地址；已有专用模板校验的资源包只复用仓库和附件字段约束。
+pub(crate) enum Manifest {
+    Component,
+    Packages { direct: Option<usize> },
+}
+
+impl Manifest {
+    pub(crate) fn version(self, bytes: &[u8], publication: bool) -> io::Result<ResourceVersion> {
+        let config = Config::load(bytes)?;
+        // 本机历史清单只读版本和标识，新请求再按来源逐项报告问题。
+        if !publication {
+            return Ok(config.version);
         }
+        // 远程发布需要覆盖所有架构。直接附件已在入口核对随包授权。
+        for (index, source) in config.sources.iter().enumerate() {
+            match self {
+                Self::Component => {
+                    config.project(source)?.listing(source.limit()?)?;
+                }
+                Self::Packages { direct } if direct == Some(index) => continue,
+                Self::Packages { .. } => source.validate_repository()?,
+            }
+            source.validate_publication()?;
+        }
+        Ok(config.version)
     }
-    Ok(config.version)
 }
 
 impl Source {
-    fn validate_publication(&self, config: &Config) -> io::Result<()> {
-        config.project(self)?.listing(self.limit()?)?;
+    fn repo(&self) -> io::Result<&str> {
+        self.field("repo").ok_or_else(|| io::Error::other("来源缺少仓库名"))
+    }
+
+    fn validate_repository(&self) -> io::Result<()> {
+        if self.field("provider") != Some("github_releases") {
+            return Err(io::Error::other("来源提供方无效"));
+        }
+        self.limit()?;
+        Project::validate_repo(self.repo()?)
+    }
+
+    fn validate_publication(&self) -> io::Result<()> {
         self.installable()?;
         // 安装清单可能在另一种架构上消费，逐个验证全部附件数组。
         let assets = self.fields.get("assets");
@@ -147,11 +197,16 @@ impl Source {
                 _ => Err(io::Error::other("来源 package_type 必须为 source 或 binary")),
             };
         }
+        self.legacy_installable()
+    }
+
+    fn legacy_installable(&self) -> io::Result<bool> {
         // 只有未声明包类型的 Forgejo 来源可能是旧版 WineHQ。
         if self.field("provider") != Some("forgejo_releases") {
             return Ok(true);
         }
-        Ok(!legacy()?.source_only.matches(self))
+        let baseline = LEGACY.as_ref().map_err(|error| io::Error::new(error.kind(), error.to_string()))?;
+        Ok(!baseline.iter().any(|repo| repo.matches(self)))
     }
 
     fn field(&self, key: &str) -> Option<&str> {
@@ -193,6 +248,54 @@ impl Source {
                 .as_integer()
                 .filter(|value| (1..=100).contains(value))
                 .ok_or_else(|| io::Error::other("来源分页大小应在 1 至 100 之间")),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn source_repositories(bytes: &[u8]) -> io::Result<Vec<Repository>> {
+        let rows = parse_source_repositories(bytes)?;
+        if rows.is_empty() {
+            return Err(io::Error::other("缺少源码身份"));
+        }
+        Ok(rows)
+    }
+
+    #[test]
+    fn legacy_classification_follows_explicit_resource_declarations() -> io::Result<()> {
+        // 两个同名项目只有 host 不同，显示名、顺序和本地 ID 均不参与匹配。
+        let template = br#"version="1.0.0"
+            [[sources]]
+            id="one"
+            provider="forgejo_releases"
+            host="forge.example"
+            repo="team/project"
+            package_type="source"
+            [[sources]]
+            id="two"
+            provider="forgejo_releases"
+            host="other.example"
+            repo="team/project"
+            package_type="binary"
+        "#;
+        let repositories = source_repositories(template)?;
+        assert_eq!(repositories.len(), 1);
+        let rows = Config::load(template)?;
+        assert!(repositories[0].matches(&rows.sources[0]));
+        assert!(!repositories[0].matches(&rows.sources[1]));
+        Ok(())
+    }
+
+    #[test]
+    fn missing_baseline_is_not_a_binary_declaration() {
+        // 不能以模板本身的旧字段再次触发历史分类，避免递归读取。
+        let prefix = "version=1\n[[sources]]\nid='legacy'\nprovider='forgejo_releases'\n";
+        for suffix in ["", "package_type='binary'", "package_type='source'\nhost='forge.example'"] {
+            let invalid = source_repositories(format!("{prefix}{suffix}").as_bytes());
+            assert!(invalid.is_err());
         }
     }
 }

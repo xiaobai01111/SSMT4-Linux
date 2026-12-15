@@ -48,7 +48,7 @@ struct DevServer<'a> {
 }
 
 impl<'a> DevServer<'a> {
-    fn run(stop: &Shutdown, logger: &'a Logger, context: (&Round, Option<&Path>)) -> io::Result<()> {
+    fn run(stop: &Shutdown, logger: &'a Logger, context: (&Round, Option<&Path>, Option<&str>)) -> io::Result<()> {
         let directory = tempfile::tempdir()?;
         // 自有服务器禁止接管其他 Nuxt 实例，配置热更新仍由本进程处理。
         let mut command = nuxt();
@@ -112,26 +112,34 @@ fn window_runtime() -> io::Result<OsString> {
     })
 }
 
-fn electron_command((round, proton): (&Round, Option<&Path>), runtime: &std::ffi::OsStr) -> io::Result<(Command, UnixStream)> {
+fn electron_command(
+    (round, downloads, selection): (&Round, Option<&Path>, Option<&str>),
+    runtime: &std::ffi::OsStr,
+) -> io::Result<(Command, UnixStream)> {
     let mut profile_arg = OsString::from("--user-data-dir=");
     profile_arg.push(&round.hello.profile);
-    let mut command = round.window_command(runtime)?;
+    let mut command = Command::new(runtime);
     let control = window_signal::arrange(&mut command)?;
     // 派生进程只能使用本轮交付的档案、回执和资源，不能继承旧会话的标识。
     command
         .arg(profile_arg)
         .arg(".")
         .env("SSMT4_HOST_BINARY", std::env::current_exe()?)
+        .env_remove(ssmt4_linux::RUNTIME_SELECTION_ENV)
+        .env_remove(ssmt4_linux::LEGACY_RUNTIME_SELECTION_ENV)
         .env("SSMT4_METADATA_HANDSHAKE", serde_json::to_string(&round.hello)?)
         .env("SSMT4_METADATA_SESSION", &round.hello.session_id)
         .env("SSMT4_METADATA_MODE", round.hello.mode)
         .env("SSMT4_METADATA_PROFILE", &round.hello.profile)
-        .env("SSMT4_METADATA_CLOSED_FILE", round.closed_file())
         .env_remove(ssmt4_linux::proton::SOCKET)
+        .env_remove(ssmt4_linux::proton::LEGACY_SOCKET)
         .env_remove(ssmt4_linux::RESOURCE_ENV)
         .env_remove("SSMT4_DESKTOP_PORT")
         .env_remove("ELECTRON_RUN_AS_NODE");
-    if let Some(socket) = proton {
+    if let Some(selection) = selection {
+        command.env(ssmt4_linux::RUNTIME_SELECTION_ENV, selection);
+    }
+    if let Some(socket) = downloads {
         command.env(ssmt4_linux::proton::SOCKET, socket);
     }
     Ok((command, control))
@@ -141,7 +149,7 @@ fn electron_command((round, proton): (&Round, Option<&Path>), runtime: &std::ffi
 fn desktop_session(
     mut server: Option<&mut DevServer<'_>>,
     session: (&Shutdown, &Logger),
-    context: (&Round, Option<&Path>),
+    context: (&Round, Option<&Path>, Option<&str>),
 ) -> io::Result<()> {
     let (stop, logger) = session;
     let runtime = window_runtime()?;
@@ -160,20 +168,29 @@ fn desktop_session(
     if stop.requested() {
         return Ok(());
     }
-    // 每次启动独享一个请求路径，普通关窗和其他窗口无法沿用前次重启请求。
-    let session = tempfile::tempdir()?;
-    let restart = session.path().join("restart");
-    command.env("SSMT4_RESTART_FILE", &restart);
+    // 窗口退出后读取同一连接的回执，不用文件路径传递重启权限。
+    let receipt = control.try_clone()?;
     let (host, peer) = UnixStream::pair()?;
     // 日志读写套接字与关闭通知分开；日志 EOF 不能被解读为关窗请求。
     command.stdin(Stdio::from(OwnedFd::from(peer))).env("SSMT4_LOG_SOCKET", "stdin");
     let browser_session = context.0.hello.observe_browser.then_some(context.0.hello.session_id.as_str());
-    let access = business::WindowAccess { port: development_port, database_ready: context.0.hello.database_ready, browser_session };
-    business::with_service(&runtime, access, |endpoint| {
+    let access = business::WindowAccess {
+        profile: &context.0.hello.profile,
+        port: development_port,
+        database_ready: context.0.hello.database_ready,
+        browser_session,
+        runtime_selection: context.2,
+    };
+    business::with_service(access, |endpoint| {
         command.env("SSMT4_DESKTOP_BUSINESS", endpoint);
         run_window((command, control, host), server, (stop, logger))
     })?;
-    if restart.try_exists()? {
+    // 完整回执需要窗口成功退出并归还连接。重启不会代替正常封存。
+    let (restart, closed) = window_signal::completion(&receipt, &context.0.hello.session_id)?;
+    if closed {
+        context.0.acknowledge_close();
+    }
+    if restart {
         stop.request_restart();
     }
     Ok(())
@@ -260,20 +277,22 @@ pub(super) fn run_rescue(stop: &Shutdown, logger: &Logger, failures: Option<u32>
         tempfile::Builder::new().prefix("ssmt4-rescue-").permissions(std::fs::Permissions::from_mode(0o700)).tempdir_in("/tmp")?;
     let profile = directory.path().join("profile");
     std::fs::create_dir(&profile)?;
-    let receipt = directory.path().join("retry");
     let token = uuid::Uuid::new_v4().to_string();
     let mut profile_arg = OsString::from("--user-data-dir=");
     profile_arg.push(&profile);
     let mut command = Command::new(window_runtime()?);
     let control = window_signal::arrange(&mut command)?;
+    let receipt = control.try_clone()?;
     // 救援入口不派生 Nuxt、业务服务、下载或原生磁盘日志，也不交付任何原布局路径。
     command
-        .args([profile_arg.as_os_str(), std::ffi::OsStr::new("electron/desktop/startup-rescue/main.mjs")])
+        .args([profile_arg.as_os_str(), std::ffi::OsStr::new("electron/entry/startup-rescue.mjs")])
         .stdin(Stdio::null())
         .env("SSMT4_HOST_BINARY", std::env::current_exe()?)
-        .env("SSMT4_STARTUP_RESCUE", serde_json::to_string(&(failures, ssmt4_linux::BUILD_ID, &receipt, &token))?)
+        .env("SSMT4_STARTUP_RESCUE", serde_json::to_string(&(failures, ssmt4_linux::BUILD_ID, &profile, &token))?)
         .env_remove(ssmt4_linux::proton::SOCKET)
+        .env_remove(ssmt4_linux::proton::LEGACY_SOCKET)
         .env_remove(ssmt4_linux::RESOURCE_ENV)
+        .env_remove(ssmt4_linux::RUNTIME_SELECTION_ENV)
         .env_remove("SSMT4_DESKTOP_BUSINESS")
         .env_remove("SSMT4_DESKTOP_PORT")
         .env_remove("ELECTRON_RUN_AS_NODE");
@@ -283,24 +302,37 @@ pub(super) fn run_rescue(stop: &Shutdown, logger: &Logger, failures: Option<u32>
         let watched = watch_window(&mut window, None, stop);
         window.finish(watched)
     })?;
-    if std::fs::read(&receipt).is_ok_and(|bytes| bytes == token.as_bytes()) {
+    // 只在隔离窗口成功退出后消费本轮一次性令牌。
+    if window_signal::retried(&receipt, &token)? {
         stop.request_restart();
     }
     Ok(())
 }
 
 /// 关窗和终端中断都先回收子进程，再让下载服务持久化并归还数据库锁。
-pub(super) fn run(develop: bool, session: (&Shutdown, &Logger), round: &Round) -> io::Result<()> {
+pub(super) fn run(develop: bool, session: (&Shutdown, &Logger), round: &mut Round) -> io::Result<()> {
     let (stop, logger) = session;
     if stop.requested() {
         return Ok(());
     }
     // 孤儿后代交还宿主，各进程组由各自的 Process 收割。
     process::adopt_descendants()?;
-    let launch = |socket: Option<&Path>| {
-        if develop { DevServer::run(stop, logger, (round, socket)) } else { desktop_session(None, session, (round, socket)) }
+    // 仅正常窗口固定运行声明；校验失败时仍启动保留回滚入口的窗口。
+    let runtime = match round.hello.runtime_snapshot.then(ssmt4_linux::RuntimeSession::begin).transpose() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            round.hello.runtime_unavailable(&error);
+            let event = Event::new(Level::Warning, ("resource", "runtime_unavailable"), "运行声明不可用")
+                .with_error("RUNTIME_SELECTION_UNAVAILABLE", &error);
+            let _delivered = logger.rust(event);
+            None
+        }
     };
-    if !round.hello.database_ready {
+    let launch = |socket: Option<&Path>| {
+        let context = (&*round, socket, runtime.as_ref().map(ssmt4_linux::RuntimeSession::selection));
+        if develop { DevServer::run(stop, logger, context) } else { desktop_session(None, session, context) }
+    };
+    if runtime.is_none() {
         return launch(None);
     }
     launch_with_downloads(logger, launch)

@@ -19,7 +19,7 @@ pub(super) fn install(tx: &Connection, kind: Kind, row: &Row) -> DatabaseResult<
     let count = tx.execute(
         sql,
         params![
-            kind.directory(),
+            kind.id(),
             row.id,
             row.family_id,
             row.family_name,
@@ -86,7 +86,7 @@ pub(in crate::server::proton) fn committed(conn: &Connection, kind: Kind, row: &
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM install_history WHERE job_id=? AND kind=? AND release_id=?
         AND phase='complete')",
-        params![row.install_job, kind.directory(), row.id],
+        params![row.install_job, kind.id(), row.id],
         crate::server::database::first_column,
     )
 }
@@ -170,8 +170,7 @@ pub(in crate::server::proton) fn removed(kind: Kind, original: &Row) -> io::Resu
         // 上次 DELETE 已提交或主库重建时允许零行。
         // 不能借旧凭据删除同名的新安装。
         if registered(tx, kind, &row)? {
-            let deleted =
-                tx.execute("DELETE FROM managed_installations WHERE kind=? AND release_id=?", params![kind.directory(), row.id])?;
+            let deleted = tx.execute("DELETE FROM managed_installations WHERE kind=? AND release_id=?", params![kind.id(), row.id])?;
             one(deleted)?;
         }
         Ok(())

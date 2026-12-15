@@ -19,7 +19,9 @@ mod progress;
 mod recovery;
 mod requests;
 mod restore;
+mod runtime;
 mod templates;
+pub use runtime::validate_runtime;
 #[cfg(test)]
 mod tests;
 mod update;
@@ -39,6 +41,14 @@ use git_source::GitSource;
 use ledger::Ledger;
 pub(super) use recovery::manifest_publication;
 use std::{borrow::BorrowMut, fmt, io, path::Path};
+
+// 旧协议缺失的字段只能从可信的随包模板补充，不从当前目录或玩家的活动副本推测。
+pub(super) fn bundled_manifest(path: &str) -> io::Result<Vec<u8>> {
+    let (root, _) = crate::distribution::application()?.ok_or_else(|| io::Error::other("无法定位随程序分发的资源"))?;
+    // 与初始化共用文件类型、清单名称和读取大小限制，不在查询时写入活动目录。
+    templates::load(&root.join(templates::BUNDLE), path)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("缺少随包资源清单 {path}")))
+}
 
 /// 两种结果都保有布局和根锁，调用者不能在状态判断与恢复发布之间切换目标。
 /// 缺失态保留数据库连接供运维使用，不以空账本取代旧证据。
@@ -75,7 +85,7 @@ fn worktree_read_only() -> io::Error {
 }
 
 fn require_installed_resources() -> io::Result<()> {
-    if crate::development_resources().is_some() {
+    if crate::server::development::storage_resources()?.is_some() {
         return Err(worktree_read_only());
     }
     Ok(())
@@ -255,14 +265,24 @@ pub fn update_resources_from_git(repo: &Path, reference: &str, out: impl io::Wri
 }
 
 // 本地开发仓库与正式来源都复用同一个恢复、降级保护和逐项发布流程。
-fn publish(mut store: Store, source: &impl git_source::Source, commit: &str) -> io::Result<serde_json::Value> {
+fn publish(store: Store, source: &impl git_source::Source, commit: &str) -> io::Result<serde_json::Value> {
+    publish_confirmed(store, source, (commit, runtime::Approval::Direct))
+}
+
+fn publish_confirmed(
+    mut store: Store,
+    source: &impl git_source::Source,
+    (commit, approval): (&str, runtime::Approval<'_>),
+) -> io::Result<serde_json::Value> {
     store.disk.require_writable()?;
     // 同版自动发现也可能登记新项，回执按本地账本的实际变化而非总索引版本判断。
     let before = store.ledger.clone();
-    update::apply(source, &mut store)?;
+    let target = runtime::prepare(source, commit, approval)?;
+    update::apply(source, &mut store, usize::from(target.is_some()))?;
     let games_changed = game::apply(source, &mut store)?;
-    let receipt = serde_json::json!({
-        "commit": commit, "changed": games_changed || before != store.ledger, "package": store.ledger
-    });
-    Ok(receipt)
+    let runtime_changed = runtime::publish(target)?;
+    Ok(serde_json::json!({
+        "commit": commit, "changed": runtime_changed || games_changed || before != store.ledger,
+        "restartRequired":runtime_changed, "package": store.package()?
+    }))
 }

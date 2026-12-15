@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, onTestFinished, test, vi } from 'vitest'
 import { computed, createApp, h, nextTick, reactive, ref, watch } from 'vue'
-import { translate } from '../../../locales/translate.mjs'
+import { translate } from '../../../src/shared/translate.ts'
 import GameReleasePicker from '@/components/games/install/GameReleasePicker.vue'
 
 const defaultRelease = { channel: 'local', quality: 'standard', version: '1.0' }

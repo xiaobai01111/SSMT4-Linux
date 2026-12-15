@@ -1,4 +1,4 @@
-import { boundLogFields, localLogLine } from '../shared/log-fields.ts'
+import { boundLogFields, localLogLine } from '../shared/logFields.ts'
 
 type DiagnosticLevel = 'WARNING' | 'ERROR'
 type LogLevel = 'INFO' | DiagnosticLevel

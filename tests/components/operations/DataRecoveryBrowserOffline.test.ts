@@ -6,7 +6,7 @@ import { mountRecovery, recoveryHost, row } from './recoveryFixtures'
 // 救援窗口按离线原因合并同一入口，不按角色或来源分别启动核对。
 const records = ['browser-bookmarks', 'browser-mod-preferences'].flatMap(kind => ['a', 'b'].map(origin => ({
   kind, id: `${kind}-${origin}`, key: origin.repeat(64), generation: 1, fields: [], actions: [],
-  state: 'unavailable', reason: 'dataRecovery.reason.browserOfflineRequired',
+  state: 'unavailable', browserOffline: true, reason: 'dataRecovery.reason.browserOfflineRequired',
 } satisfies MetadataItem)))
 const status: MetadataStatus = { reportId: 'before', mode: 'recovery', directory: '/fixture/Metadata', startedAt: 0, closedAt: null,
   interrupted: false, pending: false, items: records }
@@ -17,12 +17,12 @@ test('独占核对合并四条记录；差异回到可处理行，未返回的�
   const bridge = recoveryHost(status)
   // 四条旧证据里有一条没返回；它和不可读的记录都不能算一致。
   const fresh: MetadataStatus = { ...status, reportId: 'offline', items: [
-    { ...records[0]!, state: 'consistent', reason: null },
-    { ...records[1]!, state: 'missing', actions: ['restore'], reason: null },
-    { ...records[2]!, state: 'unavailable', reason: '原目录不可读' },
+    { ...records[0]!, browserOffline: undefined, state: 'consistent', reason: null },
+    { ...records[1]!, browserOffline: undefined, state: 'missing', actions: ['restore'], reason: null },
+    { ...records[2]!, browserOffline: undefined, state: 'unavailable', reason: '原目录不可读' },
   ] }
   const checkBrowserOffline = vi.fn<MetadataBridge['checkBrowserOffline']>().mockResolvedValueOnce({ value: { outcome: 'partial', report: fresh } })
-    .mockResolvedValueOnce({ value: { outcome: 'checked', report: { ...fresh, items: records.map(item => ({ ...item, reason: null, state: 'consistent' })) } } })
+    .mockResolvedValueOnce({ value: { outcome: 'checked', report: { ...fresh, items: records.map(item => ({ ...item, browserOffline: undefined, reason: null, state: 'consistent' })) } } })
   const { root } = await mountRecovery({ ...bridge, checkBrowserOffline })
   // 所有记录共享一个按钮，避免启动多个竞争原档案的读取者。
   await vi.waitFor(() => expect(action(root)?.disabled).toBe(false))
@@ -45,7 +45,7 @@ test('独占核对合并四条记录；差异回到可处理行，未返回的�
 test.each(['busy', 'unavailable'] as const)('核对受阻（%s）不丢弃原记录，不启动或取消排队中的恢复', async outcome => {
   // 排队中的回执不属于本次核对，不应被合并或清理。
   // 忙碌及不可用都没有新报告，原异常和待办必须继续可见。
-  const receiptItem: MetadataItem = { ...records[0]!, id: 'receipt', key: 'c'.repeat(64), receiptState: 'awaitingCheck' }
+  const receiptItem: MetadataItem = { ...records[0]!, browserOffline: undefined, id: 'receipt', key: 'c'.repeat(64), receiptState: 'awaitingCheck' }
   const bridge = recoveryHost({ ...status, pending: true, items: [...records, receiptItem] })
   const checkBrowserOffline = vi.fn<MetadataBridge['checkBrowserOffline']>().mockResolvedValue({ value: { outcome } })
   const { root } = await mountRecovery({ ...bridge, checkBrowserOffline })

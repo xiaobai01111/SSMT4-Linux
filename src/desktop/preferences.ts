@@ -1,16 +1,12 @@
-import schema from '../../electron/desktop/appearance.json' with { type: 'json' }
-import { appearanceSnapshot } from '../../electron/desktop/appearance.mjs'
+import { desktopFlag, type DesktopFlag, type Preferences } from '../shared/settings.ts'
+import { appearanceSnapshot, type Appearance, type RangeKey, type SwitchKey } from '../shared/appearance.ts'
 import type { IpcFailure } from './bridge'
 import { handledFailure, pollRecovered } from '../diagnostics/operations.ts'
 
-export const appearanceRanges = schema.ranges
-export type RangeKey = keyof typeof appearanceRanges
-export type SwitchKey = keyof typeof schema.switches
-type Appearance = Record<RangeKey, number> & Record<SwitchKey, boolean>
-export type Theme = 'dark' | 'light' | 'system'
-export type Language = 'zh-CN' | 'en'
-type DesktopFlag = 'closeToTray' | 'confirmExit' | 'checkUpdatesOnStart' | 'includePrereleases'
-export interface Preferences extends Record<DesktopFlag, boolean> { theme: Theme, language: Language, appearance: Appearance }
+export { ranges as appearanceRanges, type RangeKey, type SwitchKey } from '../shared/appearance.ts'
+export type { Preferences }
+export type Theme = Preferences['theme']
+export type Language = Preferences['language']
 export type Change = [DesktopFlag, boolean] | ['theme', Theme] | ['language', Language] | [RangeKey, number] | [SwitchKey, boolean] | ['appearance', 'default']
 
 declare global {
@@ -32,7 +28,7 @@ const appearanceKey = 'ssmt4.appearance'
 export const defaults: Preferences = {
   theme: 'dark', language: 'zh-CN', closeToTray: false, confirmExit: false, checkUpdatesOnStart: false,
   includePrereleases: false,
-  appearance: appearanceSnapshot(null) as Appearance,
+  appearance: appearanceSnapshot(null),
 }
 
 // 预览、保存和回退共用同样的合并规则。恢复默认只影响外观表单。
@@ -40,7 +36,7 @@ export function applyChange(values: Preferences, change?: Change): Preferences {
   if (!change) return values
   const [key, value] = change
   if (key === 'appearance') return { ...values, appearance: defaults.appearance }
-  if (key === 'theme' || key === 'language' || key === 'closeToTray' || key === 'confirmExit' || key === 'checkUpdatesOnStart' || key === 'includePrereleases') {
+  if (key === 'theme' || key === 'language' || desktopFlag(key)) {
     return { ...values, [key]: value }
   }
   return { ...values, appearance: { ...values.appearance, [key]: value } }
@@ -49,7 +45,7 @@ export function applyChange(values: Preferences, change?: Change): Preferences {
 function readAppearance(storage: Storage): Appearance {
   const text = storage.getItem(appearanceKey)
   try {
-    const appearance = appearanceSnapshot(text ? JSON.parse(text) : null) as Appearance
+    const appearance = appearanceSnapshot(text ? JSON.parse(text) : null)
     pollRecovered('preferences_read', { phase: 'appearance' })
     return appearance
   } catch (error) {
@@ -61,7 +57,7 @@ function readAppearance(storage: Storage): Appearance {
 }
 
 function browserPreferences(change?: Change): Preferences | null {
-  if (change?.[0] === 'closeToTray' || change?.[0] === 'confirmExit' || change?.[0] === 'checkUpdatesOnStart' || change?.[0] === 'includePrereleases') return null
+  if (desktopFlag(change?.[0])) return null
   const storage = window.localStorage
   const theme = storage.getItem('ssmt4.theme')
   const values = applyChange({

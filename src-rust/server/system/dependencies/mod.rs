@@ -1,6 +1,8 @@
 //! 只检查调用者明确指定的目标。程序参数逐项传给操作系统，库的构造和析构都在子进程内完成。
 
 mod electron;
+mod evidence;
+mod packages;
 mod snapshot;
 pub use electron::system_electron;
 pub use snapshot::ui_system_dependencies;
@@ -70,7 +72,7 @@ pub(super) fn library_probe_exit() -> Option<ExitCode> {
 }
 
 /// 内核按有效身份、ACL 和挂载权限检查执行权，不靠权限位猜测。
-fn check_executable(path: &Path) -> io::Result<()> {
+pub(super) fn check_executable(path: &Path) -> io::Result<()> {
     if !fs::metadata(path)?.is_file() {
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "目标不是普通文件"));
     }
@@ -175,7 +177,7 @@ fn wait_until(child: &mut Child, timeout: Duration) -> io::Result<ExitStatus> {
 }
 
 /// 输出只写入调用者提供的文件或 /dev/null；不会因管道填满或后代持有写端而阻塞。
-pub(super) fn run_command(command: &mut Command, stdout: Stdio, timeout: Duration) -> io::Result<ExitStatus> {
+pub(in crate::server) fn run_command(command: &mut Command, stdout: Stdio, timeout: Duration) -> io::Result<ExitStatus> {
     run_probe(command.stdout(stdout).stderr(Stdio::null()), timeout)
 }
 

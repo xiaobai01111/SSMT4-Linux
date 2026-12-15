@@ -14,7 +14,7 @@ const actionTitle = { read: 'resource.title', check: 'resource.title', edit: 're
 
 // 优先报告实际变更；仅在主动检测未返回候选时才提示没有可用来源。
 function resourceOutcome(action: ResourceAction, result: ResourceCheck): ['success' | 'info' | 'warning', string] {
-  if (result.changed) return ['success', 'resource.updated']
+  if (result.changed) return ['success', result.restartRequired ? 'resource.updatedRestart' : 'resource.updated']
   if (result.preview?.available) return ['info', 'resource.updateAvailable']
   if (action === 'check' && !result.preview) return ['warning', 'resource.noSources']
   return ['info', 'resource.upToDate']
@@ -69,7 +69,8 @@ export const useResourceCheckStore = defineStore('resource-check', () => {
     const notice = key ? t(key) : result.error ?? ''
     // 普通业务反馈没有诊断号，不应因展示这一消息而另记一次故障。
     const message = result.operationId ? handledFailure('resources_check', result, { notice, phase: action }) : notice
-    if (!message || result.missing) {
+    // 仅在已有逐项进度时保留失败对比。未开始发布的过期预览必须随宿主回执撤下。
+    if (!message || result.missing || (!finished.size && !current.value)) {
       comparison.value = null
       resetProgress()
     }

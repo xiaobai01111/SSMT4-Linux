@@ -41,7 +41,12 @@ fn historical_source_check_preserves_unreadable_values_and_rechecks_changes_afte
     let origin = request(target, &before, None)?;
     assert_eq!(origin, json!({"origin":LOOPBACK}));
 
+    assert_eq!(bookmark(&before, LOOPBACK)["browserSource"], digest);
     store_legacy_report(&home, &before, &digest)?;
+    // 旧回执只在显示时迁移。执行入口仍核对原缓存及当前真实观测。
+    let legacy = status()?;
+    assert_eq!(bookmark(&legacy, LOOPBACK)["reason"], "dataRecovery.reason.browserSourceNeedsRecheck");
+    assert_eq!(bookmark(&legacy, LOOPBACK)["browserSource"], digest);
     let origin = request(target, &before, None)?;
     assert_eq!(origin, json!({"origin":LOOPBACK}));
     let report_id = before["reportId"].as_str().context("missing report ID")?;
@@ -56,6 +61,8 @@ fn historical_source_check_preserves_unreadable_values_and_rechecks_changes_afte
     let partial = request(result, &before, Some(&incomplete))?;
     assert_eq!(partial["outcome"], "partial");
     assert_eq!(bookmark(&partial["report"], LOOPBACK)["state"], "unavailable");
+    assert_eq!(bookmark(&partial["report"], LOOPBACK)["reason"], "dataRecovery.reason.browserSourceUnreadable");
+    assert_eq!(bookmark(&partial["report"], LOOPBACK)["browserSource"], digest);
     assert_eq!(bookmark(&partial["report"], LOOPBACK)["actions"], json!([]));
     // 部分报告也推进报告 ID；旧确认不能覆盖更新的结果。
     let stale = request(result, &before, Some(&changed))?;
@@ -86,6 +93,9 @@ fn historical_source_check_preserves_unreadable_values_and_rechecks_changes_afte
     let reset: Value = serde_json::from_slice(&response.stdout)?;
     assert_eq!(reset["outcome"], "partial");
     assert_eq!(bookmark(&reset["report"], LOOPBACK)["reason"], "dataRecovery.reason.browserOfflineRequired");
+    assert_eq!(bookmark(&reset["report"], LOOPBACK)["browserOffline"], true);
+    let reset_row = bookmark(&reset["report"], LOOPBACK);
+    assert!(reset_row.as_object().is_some_and(|fields| !fields.contains_key("browserSource")));
     assert_eq!(bookmark(&reset["report"], LOOPBACK)["actions"], json!([]));
     assert_eq!(home.head_versions(KIND, &digest)?, trusted);
     restarted.finish(None)

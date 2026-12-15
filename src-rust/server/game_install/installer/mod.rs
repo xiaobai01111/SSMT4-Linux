@@ -110,6 +110,11 @@ fn display_prefix_entry(path: &str) -> String {
 
 pub(crate) fn details(id: i64, sha: &str) -> io::Result<Details> {
     let data = evidence(&directory(id)?, sha)?;
+    let game = data.game_id.clone();
+    crate::server::game_launch::runtime::for_game(&game, |_| inspect_runtime(id, data))
+}
+
+fn inspect_runtime(id: i64, data: Evidence) -> io::Result<Details> {
     let paths = layout::paths(id, &data.folder)?;
     let (runtimes, mut unavailable, mut unavailable_code) = match runtime::candidates() {
         Ok(items) if items.is_empty() => (items, Some("未找到可执行的本地 Proton".into()), Some("DOWNLOAD_NO_LOCAL_PROTON")),
@@ -142,8 +147,8 @@ pub(crate) fn details(id: i64, sha: &str) -> io::Result<Details> {
 pub(crate) fn confirm(job: Job<'_>, key: &str, running: impl FnOnce(&str) -> io::Result<()>) -> io::Result<()> {
     let task = directory(job.0)?;
     // 先检查可修正的环境条件，缺少图形会话或 Proton 不消耗一次执行授权。
-    let _media = evidence(&task, job.1)?;
-    let _selection = runtime::selected(key)?;
+    let media = evidence(&task, job.1)?;
+    crate::server::game_launch::runtime::for_game(&media.game_id, |_| runtime::selected(key)).map(drop)?;
     // 持有锁直到监督助手继承，两个页面不能同时取得同一任务的执行权。
     let guard = attempt::lock(&task)?;
     let attempt = attempt::Attempt::fresh(&task, job.1, key)?;

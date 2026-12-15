@@ -22,8 +22,8 @@ fn setup() -> Result<(Home, Value)> {
     source.json(&["ui-preferences", "home-games", "select", "beta"])?;
     let committed = fs::read_to_string(source.conf())?;
     // 存盘未确认的编辑不能进入从可信投影导出的包。
-    let changed = committed.replace("home_game_selected=beta", "home_game_selected=alpha")
-        + "api_token=source-fixture-token\nresource_path=/unrelated/source\n";
+    let changed = super::edit(&committed, "home_game_selected", ("beta", "alpha"))
+        + "api_token = \"source-fixture-token\"\nresource_path = \"/unrelated/source\"\n";
     write_fixture(source.conf(), changed)?;
     let backup = source.json(EXPORT)?;
     Ok((source, backup))
@@ -39,7 +39,7 @@ fn rescue_verifies_without_either_database_and_restores_on_a_clean_installation(
     let (source, backup) = setup()?;
     let text = backup["packageText"].as_str().context("missing backup")?;
     let code = backup["recoveryCode"].as_str().context("missing recovery code")?;
-    let package: Value = serde_json::from_str(text)?;
+    let package: Value = toml::from_str(text)?;
     assert_eq!(package["fields"], json!({"home_game_ids": "alpha beta", "home_game_selected": "beta"}));
     // 包文档只包含确认的来源字段，独立恢复码也不能内嵌。
     for excluded in ["source-fixture-token", "/unrelated/source", code] {
@@ -64,7 +64,7 @@ fn rescue_verifies_without_either_database_and_restores_on_a_clean_installation(
     assert!(!target.root().exists());
     target.ok(&[], None)?;
     target.json(&["ui-preferences", "language", "en"])?;
-    let text = fs::read_to_string(target.conf())? + "api_token=target-fixture-token\nresource_path=/unrelated/target\n";
+    let text = fs::read_to_string(target.conf())? + "api_token = \"target-fixture-token\"\nresource_path = \"/unrelated/target\"\n";
     write_fixture(target.conf(), text.as_bytes())?;
     let original = fs::metadata(target.conf())?;
     let preview = response(&target, PREVIEW, &backup)?;
@@ -93,10 +93,11 @@ fn rescue_verifies_without_either_database_and_restores_on_a_clean_installation(
     assert_eq!(progress["phase"], "settled");
     assert_eq!(progress["items"][0]["source"], "portable");
     assert_eq!(progress["items"][0]["verified"], true);
-    let published = fs::read_to_string(target.conf())?;
+    let published = super::config_document::parse(&fs::read_to_string(target.conf())?)?;
     // 私有字段与目的机资源位置不是可移植投影，发布后保留目的机的值。
-    assert!(published.contains("api_token=target-fixture-token\n"));
-    assert!(published.contains("language=en\n") && published.contains("resource_path=/unrelated/target\n"));
+    assert_eq!(published["api_token"].as_str(), Some("target-fixture-token"));
+    assert_eq!(published["language"].as_str(), Some("en"));
+    assert_eq!(published["resource_path"].as_str(), Some("/unrelated/target"));
     let originals = fs::read_dir(target.root().join("config"))?
         .collect::<std::io::Result<Vec<_>>>()?
         .into_iter()
@@ -112,6 +113,46 @@ fn rescue_verifies_without_either_database_and_restores_on_a_clean_installation(
 }
 
 #[test]
+fn signed_v1_json_still_restores_but_confirmation_binds_the_original_bytes() -> Result {
+    // 固定旧版字节和独立恢复码，避免新导出和新校验同时改变签名协议而未被发现。
+    let code = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f";
+    let legacy = concat!(
+        r#"{"format":"ssmt4-home-selection","formatVersion":1,"sourceId":"749f986a4f154d81aa68a48b3eaa57f5","#,
+        r#""fields":{"home_game_ids":"alpha beta","home_game_selected":"beta"},"#,
+        r#""proof":"f6282e65a02c4a05b60bcaf94e8448f632d953706485e50201268f0d9de8b466"}"#,
+    );
+    let same_selection = r#"format = "ssmt4-home-selection"
+formatVersion = 1
+sourceId = "749f986a4f154d81aa68a48b3eaa57f5"
+proof = "f6282e65a02c4a05b60bcaf94e8448f632d953706485e50201268f0d9de8b466"
+
+[fields]
+home_game_ids = "alpha beta"
+home_game_selected = "beta"
+"#;
+    let target = Home::new()?;
+    let mut request = json!({"packageText":legacy,"recoveryCode":code});
+    let mut other = json!({"packageText":same_selection,"recoveryCode":code});
+    assert_eq!(response(&target, INSPECT, &request)?, response(&target, INSPECT, &other)?);
+    // 旧版仍拒绝附加空白和字段修改。
+    for text in [format!("{legacy}\n"), legacy.replace("alpha beta", "gamma beta")] {
+        assert!(!target.run(INSPECT, Some(&json!({"packageText":text,"recoveryCode":code})))?.status.success());
+    }
+    target.ok(&[], None)?;
+    let preview = response(&target, PREVIEW, &request)?;
+    request["previewToken"] = preview["previewToken"].clone();
+    other["previewToken"] = preview["previewToken"].clone();
+    // 两种表示的签名和业务值一致，替换原文仍须重新预览。
+    assert!(!target.run(RESTORE, Some(&other))?.status.success());
+    response(&target, RESTORE, &request)?;
+    target.ok(&[], None)?;
+    let games = target.json(HOME)?;
+    assert_eq!(games["ids"], json!(["alpha", "beta"]));
+    assert_eq!(games["selected"], "beta");
+    Ok(())
+}
+
+#[test]
 fn invalid_or_unauthenticated_packages_never_enter_the_recovery_plan() -> Result {
     let (source, backup) = setup()?;
     let text = backup["packageText"].as_str().context("missing backup")?;
@@ -122,13 +163,15 @@ fn invalid_or_unauthenticated_packages_never_enter_the_recovery_plan() -> Result
         json!({"packageText": text, "recoveryCode": altered_code}),
         json!({"packageText": text}),
         json!({"packageText": text, "recoveryCode": code, "path": "/unmanaged"}),
-        json!({"packageText": text.replace("\"formatVersion\":1", "\"formatVersion\":2"), "recoveryCode": code}),
+        json!({"packageText": text.replace("formatVersion = 1", "formatVersion = 2"), "recoveryCode": code}),
         json!({"packageText": text.replace("ssmt4-home-selection", "other-selection"), "recoveryCode": code}),
-        json!({"packageText": text.replace("\"sourceId\":", "\"unknownSource\":"), "recoveryCode": code}),
-        json!({"packageText": text.replace("\"fields\":{", "\"fields\":{\"api_token\":\"unrelated\","), "recoveryCode": code}),
+        json!({"packageText": text.replace("sourceId =", "unknownSource ="), "recoveryCode": code}),
+        json!({"packageText": text.replace("[fields]", "[fields]\napi_token = \"unrelated\""), "recoveryCode": code}),
+        json!({"packageText": format!("{text}home_game_selected = \"beta\"\n"), "recoveryCode": code}),
+        json!({"packageText": format!("{text}# hidden\n"), "recoveryCode": code}),
         json!({"packageText": text.replace("alpha beta", "alpha alpha"), "recoveryCode": code}),
         json!({"packageText": text.replace("alpha beta", ""), "recoveryCode": code}),
-        json!({"packageText": text.replace("\"home_game_selected\":\"beta\"", "\"home_game_selected\":\"unlisted\""), "recoveryCode": code}),
+        json!({"packageText": text.replace("home_game_selected = \"beta\"", "home_game_selected = \"unlisted\""), "recoveryCode": code}),
         json!({"packageText": text.replace("alpha beta", "alpha beta gamma"), "recoveryCode": code}),
         json!({"packageText": format!("{text}\n"), "recoveryCode": code}),
         json!({"packageText": " ".repeat(16 * 1024 + 1), "recoveryCode": code}),
@@ -177,7 +220,7 @@ fn restore_confirmation_expires_at_both_writes_and_refuses_a_linked_target() -> 
     request["previewToken"] = preview["previewToken"].clone();
     response(&target, RESTORE, &request)?;
     let mut new_live = read_fixture(target.conf())?;
-    new_live.extend_from_slice(b"api_token=edited-after-queue\n");
+    new_live.extend_from_slice(b"api_token = \"edited-after-queue\"\n");
     write_fixture(target.conf(), &new_live)?;
     target.reject(APPLY)?;
     assert_eq!(head()?, newer);
@@ -191,5 +234,42 @@ fn restore_confirmation_expires_at_both_writes_and_refuses_a_linked_target() -> 
     request = request_without_token(request);
     assert_eq!(response(&target, PREVIEW, &request)?["previewToken"], Value::Null);
     assert_eq!(read_fixture(outside)?, new_live);
+    Ok(())
+}
+
+// 经过真实桌面命令，核对被选择的物理目录、成品权限和屏幕可见的回执。
+#[test]
+fn desktop_saves_new_files_and_freezes_one_verified_snapshot() -> Result {
+    let (source, _) = setup()?;
+    let save = ["ui-metadata", "portable-save"];
+    let select = ["ui-metadata", "portable-select"];
+    let directory = source.0.path().join("backups");
+    fs::create_dir(&directory)?;
+    let alias = source.0.path().join("alias");
+    symlink(&directory, &alias)?;
+    assert!(!source.run(&save, Some(&json!({"path":alias})))?.status.success());
+    // 同一目录重复导出必须得到两个新文件，不能覆盖历史备份。
+    let destination = json!({"path":directory});
+    let old = directory.join("ssmt4-settings-123.json");
+    write_fixture(&old, "original")?;
+    let first = response(&source, &save, &destination)?;
+    let second = response(&source, &save, &destination)?;
+    assert_ne!(first["value"]["filename"], second["value"]["filename"]);
+    assert_eq!(read_fixture(old)?, b"original");
+    // 文件中只包含签名正文，恢复码只能在公开回执中单独出现。
+    let path = directory.join(first["value"]["filename"].as_str().context("filename")?);
+    assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("toml"));
+    let code = &first["value"]["recoveryCode"];
+    let text = fs::read_to_string(&path)?;
+    assert!(!text.contains(code.as_str().context("code")?));
+    assert_eq!(fs::metadata(&path)?.mode() & 0o777, 0o600);
+    let selected = response(&source, &select, &json!({"path":path}))?;
+    assert_eq!(selected["ticket"], text);
+    // 选取后被改写的文件既不能改变已冻结的候选，也不能在救援通道换得入队权限。
+    write_fixture(&path, "changed")?;
+    let input = json!({"ticket":text,"id":selected["value"]["id"],"recoveryCode":code});
+    let preview = response(&source, &["ui-metadata", "portable-readonly"], &input)?;
+    assert_eq!(preview["value"]["homeGameIds"], json!(["alpha", "beta"]));
+    assert!(preview["confirmation"].is_null());
     Ok(())
 }

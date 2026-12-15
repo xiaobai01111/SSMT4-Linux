@@ -35,6 +35,9 @@ fn register_and_forget_preserve_an_external_installation() -> io::Result<()> {
     assert_eq!(rows[0]["source"], "手动导入");
     assert_eq!(rows[0]["imported"], true);
     assert_eq!(rows[0]["managed"], false);
+    assert_eq!(rows[0]["canRemove"], false);
+    let listing = json(helper(home, home).arg("local").output()?)?;
+    assert_eq!(listing["releaseActions"], serde_json::json!({}));
     // 手动导入没有安装收据，即使向助手显式发送卸载标识也不能删除工具。
     assert!(action(home, "remove", Path::new("GE-Proton")).is_err());
     let detached = home.join("断开的盘");

@@ -64,12 +64,14 @@ pub(super) fn validate_layout(home: &Path, new: &Paths) -> io::Result<()> {
 
 pub(super) fn validate(home: &Path, old: &Paths, new: &Paths) -> io::Result<()> {
     validate_layout(home, new)?;
+    let browser = crate::server::metadata::browser_profile_root()?;
     // 未变动的主目录可以容纳新的子目录。其余目标不能吞并原件或位于待复制的源树内。
     let conflict = |to: &Path| {
         overlap(to, &old.config)
             || (overlap(to, &old.logs) && Some(to) != old.logs.parent())
             || old.data.starts_with(to)
             || (old.data != new.data && to.starts_with(&old.data))
+            || overlap(to, &browser)
     };
     if targets(old, new).any(conflict) {
         return Err(io::Error::other(UiIssue::new("STORAGE_DIRECTORIES_OVERLAP", "新旧数据目录相互嵌套，请选择单独的目标目录")));

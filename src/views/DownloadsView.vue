@@ -5,7 +5,8 @@ import AppIcon from '@/components/icons/AppIcon.vue'
 import ContentBackdrop from '@/components/layout/ContentBackdrop.vue'
 import DownloadActivity from '@/components/downloads/DownloadActivity.vue'
 import DownloadJobRow from '@/components/downloads/DownloadJobRow.vue'
-import { versionKindLabel, type DownloadJob } from '@/desktop/bridge'
+import type { DownloadJob } from '@/desktop/bridge'
+import { versionLibraries } from '@/features/runtime/versionLibraries'
 import { showMessage } from '@/features/feedback/notifications'
 import { formatBytes } from '@/features/downloads/jobs'
 import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
@@ -19,7 +20,6 @@ const available = import.meta.client && Boolean(window.ssmt4Desktop?.downloads)
 useFeedbackNotice(() => !available ? {
   type: 'info', title: t('download.title'), text: t('download.desktopOnly'),
 } : undefined)
-const kinds = ['proton', 'dxvk', 'vkd3d'] as const
 const groups = computed(() => {
   const running: DownloadJob[] = [], waiting: DownloadJob[] = []
   let disk: number | null = null
@@ -82,11 +82,11 @@ useHead(() => ({ title: t('download.title') }))
           </p>
         </div>
         <nav class="sources" :aria-label="t('download.sources')">
-          <NuxtLink v-for="kind in kinds" :key="kind" class="btn btn-sm" :to="{ name: 'settings', query: { section: kind } }">
-            {{ versionKindLabel(kind) }}
+          <NuxtLink v-for="library in versionLibraries" :key="library.id" class="btn btn-sm" :to="{ name: 'settings', query: { component: library.id } }">
+            {{ library.label }}
           </NuxtLink>
-          <NuxtLink class="btn btn-sm" :to="{ name: 'settings', query: { section: '3dmigoto' } }">
-            {{ t('download.kind.migoto') }}
+          <NuxtLink class="btn btn-sm" :to="{ name: 'settings', query: { section: 'mod-management' } }">
+            {{ t('settings.navigation.modManagement') }}
           </NuxtLink>
           <NuxtLink class="btn btn-sm" :to="{ name: 'mods', query: { tab: 'remote' } }">
             {{ t('download.kind.remoteMod') }}

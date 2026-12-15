@@ -91,7 +91,7 @@ impl Proof {
     }
 
     fn container(&self, private: &Private) -> io::Result<Option<File>> {
-        self.directory(&private.directory, self.kind.label(), self.container)
+        self.directory(&private.directory, self.kind.installed_directory(), self.container)
     }
 
     fn tree(&self, parent: &File) -> io::Result<Option<File>> {
@@ -103,7 +103,7 @@ impl Proof {
             return Ok(None);
         };
         // 平铺包发布后树随原 inode 移走，不能按它的身份去正式安装库追踪。
-        let path = private.path.join(self.kind.label()).join(&self.name);
+        let path = private.path.join(self.kind.installed_directory()).join(&self.name);
         Ok(self.tree(&parent)?.map(|tree| (path, tree)))
     }
 
@@ -131,7 +131,7 @@ impl Proof {
     fn prune_container(&self, private: &Private) -> io::Result<()> {
         self.container(private)?.ok_or_else(conflict)?;
         // 例如用户在本类别内另存了诊断文件，不得为了移除任务目录而递归清理。
-        match unlinkat(&private.directory, self.kind.label(), AtFlags::REMOVEDIR) {
+        match unlinkat(&private.directory, self.kind.installed_directory(), AtFlags::REMOVEDIR) {
             Ok(()) | Err(Errno::NOTEMPTY | Errno::EXIST) => Ok(()),
             Err(error) => Err(error.into()),
         }
@@ -171,12 +171,12 @@ impl<'a> Stage<'a> {
             old.retire(private, true)?;
         }
         let kind = private.kind;
-        let made = match mkdirat(&private.directory, kind.label(), Mode::RWXU) {
+        let made = match mkdirat(&private.directory, kind.installed_directory(), Mode::RWXU) {
             Ok(()) => true,
             Err(Errno::EXIST) => false,
             Err(error) => return Err(error.into()),
         };
-        let parent = layout::local_dir(&private.directory, kind.label())?;
+        let parent = layout::local_dir(&private.directory, kind.installed_directory())?;
         let path = tempfile::Builder::new().prefix(PREFIX).rand_bytes(16).tempdir_in(descriptor(&parent))?.keep();
         let name = basename(&path)?.to_owned();
         let directory = layout::local_dir(&parent, &name)?;
@@ -198,7 +198,7 @@ impl<'a> Stage<'a> {
     /// 句柄不会被改名重定向，但若活动名称被换绑，不能向错误的库提交结果。
     pub(super) fn attached(&self) -> io::Result<()> {
         self.private.attached()?;
-        let parent = layout::local_dir(&self.private.directory, self.private.kind.label())?;
+        let parent = layout::local_dir(&self.private.directory, self.private.kind.installed_directory())?;
         let tree = layout::local_dir(&parent, &self.name)?;
         if layout::identity(&parent)? != layout::identity(&self.parent)? || layout::identity(&tree)? != layout::identity(&self.directory)? {
             return Err(conflict());

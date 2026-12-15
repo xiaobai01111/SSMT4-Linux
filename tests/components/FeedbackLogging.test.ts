@@ -1,5 +1,5 @@
 import { expect, test, vi } from 'vitest'
-import { translate } from '../../locales/translate.mjs'
+import { translate } from '../../src/shared/translate.ts'
 import { showMessage, showNotification } from '@/features/feedback/notifications'
 import { mountSurface } from './support/mount'
 

@@ -3,7 +3,8 @@ use super::{GroupKey, Item, Source, State};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, io};
 
-const SOURCES: [Source; 5] = [Source::Download, Source::GameInstall, Source::Proton, Source::ResourceUpdater, Source::Logs];
+pub(in crate::server::cache_management) const SOURCES: [Source; 5] =
+    [Source::Download, Source::GameInstall, Source::Proton, Source::ResourceUpdater, Source::Logs];
 
 fn add(total: &mut u64, amount: u64) -> io::Result<()> {
     *total = total.checked_add(amount).ok_or_else(|| io::Error::other("缓存容量统计溢出"))?;

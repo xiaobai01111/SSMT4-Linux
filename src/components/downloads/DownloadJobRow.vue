@@ -21,13 +21,17 @@ const outcome = computed(() => props.job.phase === 'complete' ? 'success'
     : props.job.phase === 'cancelled' ? 'muted' : '')
 const percent = computed(() => downloadPercent(props.job))
 const step = computed(() => props.job.kind === 'launcherInstaller' ? -1 : installSteps.findIndex(phase => phase === props.job.phase))
-const canPause = computed(() => props.job.kind !== 'remoteMod' && ['downloading', 'queued', 'paused'].includes(props.job.phase))
-const canCancelMod = computed(() => props.job.kind === 'remoteMod' && ['queued', 'downloading'].includes(props.job.phase))
-const waitingForConsent = computed(() => props.job.kind === 'game' && props.job.phase === 'awaiting_installer')
-// 任务阶段发生变化后，等待中的二次确认不再对应原来的操作。
-watch(() => props.job.phase, () => { cancelDialog.value?.close(); review.value = false })
+// 历史行只展示结果。旧快照没有公开操作时也不能据阶段推测权限。
+const actions = computed(() => props.history ? [] : props.job.actions ?? [])
+const canCancel = computed(() => actions.value.includes('cancel'))
+const waitingForConsent = computed(() => actions.value.includes('reviewInstaller'))
+// 相同阶段也可能换了任务或收回操作，等待中的二次确认随之失效。
+watch([() => props.job.jobId, () => props.job.phase, canCancel, waitingForConsent], () => {
+  cancelDialog.value?.close()
+  review.value = false
+})
 function cancel() {
-  if (props.pending) return
+  if (props.pending || !canCancel.value) return
   cancelDialog.value?.close()
   emit('control', 'cancel')
 }
@@ -63,7 +67,7 @@ function cancel() {
       </ol>
       <p class="detail">{{ t(job.kind === 'migoto' ? 'migoto.download.finishing' : 'download.job.cannotCancelInstall') }}<template v-if="!job.installProgress && display.detail"> · {{ display.detail }}</template></p>
     </template>
-    <p v-if="job.kind === 'launcherInstaller' && job.phase === 'complete'" class="detail">
+    <p v-if="job.kind === 'launcherInstaller' && job.phase === 'complete' && 'destinationPath' in job" class="detail">
       {{ t('download.launcherInstaller.destination') }} <bdi dir="ltr"><code>{{ job.destinationPath }}</code></bdi>
     </p>
     <details v-if="job.error || job.phase === 'failed'" class="detail">
@@ -73,13 +77,14 @@ function cancel() {
         <template v-if="job.phase === 'failed'">{{ job.error ? ' · ' : '' }}<bdi>{{ t('download.job.reference', { id: job.jobId }) }}</bdi></template>
       </p>
     </details>
-    <template v-if="canPause || canCancelMod || waitingForConsent">
+    <template v-if="actions.length">
       <div class="actions">
         <button v-if="waitingForConsent" type="button" class="btn btn-sm btn-primary" @click="review = true">{{ t('download.installer.review') }}</button>
-        <button v-else-if="canPause" type="button" class="btn btn-sm" :disabled="pending" @click="emit('control', job.phase === 'paused' ? 'resume' : 'pause')">{{ t(job.phase === 'paused' ? 'download.action.resume' : 'download.action.pause') }}</button>
-        <button type="button" class="btn btn-sm btn-ghost" aria-haspopup="dialog" :disabled="pending" @click="cancelDialog?.showModal()">{{ t('download.action.cancel') }}</button>
+        <button v-if="actions.includes('pause')" type="button" class="btn btn-sm" :disabled="pending" @click="emit('control', 'pause')">{{ t('download.action.pause') }}</button>
+        <button v-if="actions.includes('resume')" type="button" class="btn btn-sm" :disabled="pending" @click="emit('control', 'resume')">{{ t('download.action.resume') }}</button>
+        <button v-if="canCancel" type="button" class="btn btn-sm btn-ghost" aria-haspopup="dialog" :disabled="pending" @click="cancelDialog?.showModal()">{{ t('download.action.cancel') }}</button>
       </div>
-      <dialog ref="cancelDialog" class="modal" :aria-labelledby="cancelTitle">
+      <dialog v-if="canCancel" ref="cancelDialog" class="modal" :aria-labelledby="cancelTitle">
         <div class="modal-box">
           <h3 :id="cancelTitle">{{ t('download.job.cancelTitle') }}</h3>
           <form method="dialog" class="modal-action">

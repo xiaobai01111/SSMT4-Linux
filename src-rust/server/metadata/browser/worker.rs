@@ -13,14 +13,14 @@ use std::{
     fs::File,
     io::{self, Seek},
     path::{Path, PathBuf},
-    process::{Child, Stdio},
+    process::{Child, Command, Stdio},
     thread,
     time::{Duration, Instant},
 };
 use url::Url;
 
 const SITE_INDEX: &str = ".output/public/index.html";
-const SCRIPT: &str = "electron/desktop/browser-maintenance.mjs";
+const SCRIPT: &str = "electron/entry/browser-maintenance.mjs";
 // 上限涵盖打开档案、读/写事务和完整回读，与界面退出时长无关。
 const WORKER_WAIT: Duration = Duration::from_secs(15);
 
@@ -52,11 +52,12 @@ pub(super) fn run(endpoint: Endpoint<'_>, change: Option<Change<'_>>) -> io::Res
     let distribution = Distribution::resolve()?;
     let page = distribution.page(endpoint.origin.address)?;
     let request = Request { page: &page, change };
-    let directory = endpoint.profile.open_handoff()?;
-    let mut output = distribution.invoke(directory, request)?;
+    endpoint.profile.verify_handoff()?;
+    let mut output = distribution.invoke(&endpoint.profile.path, request)?;
     output.rewind()?;
-    let records: Records = read_json(output)?;
+    let mut records: Records = read_json(output)?;
     records.validate()?;
+    super::native::overlay(endpoint, &mut records)?;
     endpoint.profile.verify_handoff()?;
     Ok(records)
 }
@@ -96,14 +97,12 @@ impl Distribution {
         Ok(origin.into())
     }
 
-    fn invoke(&self, directory: File, request: Request<'_>) -> io::Result<File> {
+    fn invoke(&self, profile: &Path, request: Request<'_>) -> io::Result<File> {
         let script = self.root.join(SCRIPT);
         if !script.is_file() {
             return Err(unavailable());
         }
         let electron = self.executable()?;
-        let view = tempfile::tempdir()?;
-        let profile = view.path();
         let mut profile_arg = OsString::from("--user-data-dir=");
         profile_arg.push(profile);
         // 临时文件避免管道背压；不用日志转发任何 Chromium 读写内容。
@@ -111,8 +110,9 @@ impl Distribution {
         serde_json::to_writer(&mut input, &request)?;
         input.rewind()?;
         let output = tempfile::tempfile()?;
-        let mut child = crate::profile_view(directory, profile)
-            .arg(electron)
+        let mut command = Command::new(electron);
+        crate::stop_with_parent(&mut command);
+        let mut child = command
             .current_dir(&self.root)
             .arg(profile_arg)
             .arg(script)
@@ -120,7 +120,8 @@ impl Distribution {
             .env_remove("ELECTRON_RUN_AS_NODE")
             .env_remove("NODE_OPTIONS")
             .env_remove("SSMT4_LOG_SOCKET")
-            .env_remove("SSMT4_PROTON_SOCKET")
+            .env_remove(crate::proton::SOCKET)
+            .env_remove(crate::proton::LEGACY_SOCKET)
             .env_remove("SSMT4_METADATA_HANDSHAKE")
             .stdin(input)
             .stdout(output.try_clone()?)
@@ -128,7 +129,7 @@ impl Distribution {
             .spawn()
             .map_err(|e| {
                 if e.kind() == io::ErrorKind::NotFound {
-                    io::Error::new(io::ErrorKind::Unsupported, "无法建立独立的浏览器维护环境")
+                    io::Error::new(io::ErrorKind::Unsupported, "无法启动浏览器维护进程")
                 } else {
                     e
                 }

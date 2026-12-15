@@ -2,13 +2,13 @@ import { h, ref } from 'vue'
 import { ElMessage } from 'element-plus/es/components/message/index'
 import { ElNotification } from 'element-plus/es/components/notification/index'
 import FeedbackProgress from '@/components/common/FeedbackProgress.vue'
-import { hasMessage, messagesFor, translate } from '../../../locales/translate.mjs'
+import { hasMessage, messagesFor, translate } from '../../shared/translate.ts'
 import { diagnosticReference } from '../../diagnostics/operations.ts'
 import { createLogger } from '../../diagnostics/logging.ts'
 import 'element-plus/es/components/message/style/css'
 import 'element-plus/es/components/notification/style/css'
-import '../../../electron/shared/notification.js'
-import '../../../electron/shared/notification.css'
+import '../../shared/notification.ts'
+import '../../shared/notification.css'
 import 'daisyui/components/button.css'
 
 export type FeedbackType = 'primary' | 'success' | 'info' | 'warning' | 'error'
@@ -29,13 +29,15 @@ export type NotificationOptions = {
 }
 
 // 常规通知只需要纯文本；重试和表单关联才附带行为。
-type NotificationBody = string | (NotificationOptions & { text: string })
+export type NotificationMessage = NotificationOptions & { text: string }
+type NotificationBody = string | NotificationMessage
+export type NotificationView = { h: typeof h, ref: typeof ref }
+export type NotificationRequest = { type: FeedbackType; title: string; body: NotificationBody }
 
 declare global {
   var ssmt4Notify: {
     cardOptions(): { customClass: string, position: 'top-right', offset: number, duration: number, progress: boolean }
-    show(notify: typeof ElNotification, vue: { h: typeof h, ref: typeof ref },
-      notice: { type: FeedbackType; title: string; body: NotificationBody }): () => void
+    show(notify: typeof ElNotification, vue: NotificationView, notice: NotificationRequest): () => void
   }
 }
 

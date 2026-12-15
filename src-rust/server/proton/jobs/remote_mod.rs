@@ -14,6 +14,7 @@ use std::{
 pub(in super::super) struct RemoteMod {
     pub game: String,
     pub task: i64,
+    pub workspace: crate::server::migoto::local_mods::ModWorkspace,
     pub provider: Provider,
     pub item: i64,
     pub file: i64,
@@ -22,11 +23,11 @@ pub(in super::super) struct RemoteMod {
 
 impl RemoteMod {
     // 与 SQLite 历史的组装顺序一致，不使用可变的显示名称作为身份。
-    pub(super) fn release_id(&self) -> String {
-        format!("{}:{}:{}:{}:{}", self.game, self.task, self.provider.id(), self.item, self.file)
+    pub(in super::super) fn release_id(&self) -> String {
+        format!("{}:{}:{}:{}:{}:{}", self.game, self.task, self.workspace.key(), self.provider.id(), self.item, self.file)
     }
 
-    fn valid(&self) -> bool {
+    pub(in super::super) fn valid(&self) -> bool {
         valid_id(&self.game) && self.task > 0 && [self.item, self.file].into_iter().all(valid_attachment) && valid_name(&self.name)
     }
 
@@ -36,7 +37,8 @@ impl RemoteMod {
             job_id,
             game: &self.game,
             task: self.task,
-            provider: self.provider,
+            workspace: self.workspace,
+            provider: &self.provider,
             item: self.item as u64,
             file: self.file as u64,
             grant,
@@ -45,7 +47,7 @@ impl RemoteMod {
 }
 
 // 站点编号在 JS 以 number 传输；更大的数字可能已被静默舍入。
-fn valid_attachment(id: i64) -> bool {
+pub(super) fn valid_attachment(id: i64) -> bool {
     (1..=(1_i64 << 53) - 1).contains(&id)
 }
 
@@ -62,6 +64,7 @@ impl Center<'_> {
         if !request.valid() {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "远程 Mod 标识或名称无效。"));
         }
+        remote_mods::authorize_download((&request.game, &request.provider), (request.item as u64, request.file as u64), grant.as_deref())?;
         // 接单检查和授权入队共用账本锁，关闭不会在二者之间抢占。
         let mut store = self.ledger()?;
         self.accepting()?;
@@ -86,7 +89,7 @@ impl Center<'_> {
         let mut store = self.ledger()?;
         // 空队列在同一把条件锁下休眠，避免丢失首次入队或退出的唤醒。
         while !self.stopping() {
-            let Some(job) = store.next_remote(true)? else {
+            let Some(job) = store.next_remote()? else {
                 store = self.wake.wait(store).map_err(|_| io::Error::other("下载账本锁异常"))?;
                 continue;
             };

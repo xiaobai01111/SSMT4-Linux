@@ -17,7 +17,7 @@ from . import trace
 from .cut import syscall_cut
 from .readonly_mount import (
     DROP, GAME, META, MIGOTO_ENABLED, directory_fd, disable_migoto, image,
-    managed_child, mount_id, private_mount_namespace, ro_query, tmpfs,
+    managed_child, mount_id, outside_selection, private_mount_namespace, ro_query, tmpfs,
 )
 
 # 顺序也是恢复协议的一部分：先业务库，然后全局配置，最后游戏配置。
@@ -87,17 +87,18 @@ class Mixed:
 
     def setup(self):
         # 先登记历史令牌，验证恢复仅合并受管字段，并保留现场令牌。
-        self.game.write_bytes(b'version=2\ngame_id=demo\napi_token=fixture-history\nquality=trusted\n')
+        legacy = b'version=2\ngame_id=demo\napi_token=fixture-history\nquality=trusted\n'
+        self.game.write_bytes(legacy)
         self.run()
         self.run('ui-migoto', 'save', data='{"enabled":true}')
         self.run('ui-preferences', 'home-games', 'select', 'trusted')
         self.run('ui-preferences', 'home-games', 'add', 'outside')
         self.trusted_global = self.global_entry.read_bytes()
-        outside = self.trusted_global.replace(b'home_game_selected=trusted\n', b'home_game_selected=outside\n')
-        assert outside != self.trusted_global
-        self.global_entry.write_bytes(outside)
-        self.trusted_game = self.game.read_bytes().replace(b'fixture-history', b'fixture-current')
-        self.game.write_bytes(self.trusted_game.replace(b'quality=trusted', b'quality=outside'))
+        self.global_entry.write_bytes(outside_selection(self.trusted_global))
+        # 只读登记不能转换旧原件，还原时的新候选须合并当前私有值。
+        assert self.game.read_bytes() == legacy
+        self.game.write_bytes(legacy.replace(b'fixture-history', b'fixture-current').replace(b'quality=trusted', b'quality=outside'))
+        self.trusted_game = b'version = 3\ngame_id = "demo"\napi_token = "fixture-current"\nquality = "trusted"\n'
         self.old = {path: image(path) for path in (self.global_entry, self.game)}
         self.db_inode = self.db.stat().st_ino
         disable_migoto(sqlite3.connect(self.db.as_uri() + '?mode=rw', uri=True))
@@ -331,7 +332,8 @@ class CrossMountFault:
             self.failed_inode = entry.stat().st_ino
             f.archived(entry)
             return failure, 'Permission denied'
-        self.wrong = f.trusted_game.replace(b'quality=trusted', b'quality=another')
+        self.wrong = f.trusted_game.replace(b'quality = "trusted"', b'quality = "another"')
+        assert self.wrong != f.trusted_game and len(self.wrong) == len(f.trusted_game)
 
         def edit(path):
             # 时间戳保持不变，必须由内容回读而非时间戳变化检测到替换。

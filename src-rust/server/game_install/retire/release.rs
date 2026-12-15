@@ -89,6 +89,7 @@ fn allowed(member: i64, name: &str) -> bool {
             matches!(
                 name,
                 "plan.json"
+                    | crate::server::game_install::service::PROGRESS_FILE
                     | "deploy.json"
                     | "installer-attempt.json"
                     | "installer-exit.json"

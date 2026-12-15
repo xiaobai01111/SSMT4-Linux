@@ -126,7 +126,7 @@ impl Progress {
 }
 
 // 任务号必须与报告键中的十进制形式一致，避免用别名取得安装锁。
-fn target_key(key: &str) -> io::Result<(&str, i64)> {
+pub(super) fn target_key(key: &str) -> io::Result<(&str, i64)> {
     let (game, job) = key.split_once('/').ok_or_else(plan::stale)?;
     let id = job.parse::<i64>().map_err(|_| plan::stale())?;
     if !manifest::valid_id(game) || id <= 0 || id.to_string() != job {

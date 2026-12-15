@@ -10,6 +10,10 @@ mod resource_ledger_startup;
 // 目录丢失的离线重检与显式全量拉取分开覆盖，两者不可相互替代。
 mod resource_missing;
 mod resource_restore;
+// 开发工作树与已安装版本的升级共用一份真实运行声明夹具。
+#[path = "../fixtures/runtime.rs"]
+mod runtime_fixture;
+mod runtime_versions;
 
 use serde_json::{Value, json};
 use std::{
@@ -42,6 +46,7 @@ struct App {
     // 两个目录分别销毁，模拟远程的提交永远不会进入测试用户的数据根。
     home: TempDir,
     repo: TempDir,
+    distribution: Option<TempDir>,
 }
 
 fn save(path: &Path, contents: impl AsRef<[u8]>) -> io::Result<()> {
@@ -79,7 +84,7 @@ impl App {
     }
 
     fn with_repo(repo: TempDir) -> io::Result<Self> {
-        let app = Self { home: tempdir()?, repo };
+        let app = Self { home: tempdir()?, repo, distribution: None };
         app.git(&["init", "-q", "--template=", "-b", "main"])?;
         for (path, bytes) in [
             (INDEX, INDEX_FIXTURE),
@@ -119,12 +124,15 @@ impl App {
 
     fn command(&self) -> Command {
         // 助手从具有显式外部资源树的临时工作目录启动。
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_ssmt4-linux"));
+        let app = Path::new(env!("CARGO_BIN_EXE_ssmt4-linux"));
+        let executable = self.distribution.as_ref().map_or_else(|| app.to_owned(), |root| root.path().join("bin/ssmt4-linux"));
+        let mut cmd = Command::new(executable);
         cmd.current_dir(self.home.path())
             .env("HOME", self.home.path())
             .env("XDG_CONFIG_HOME", self.home.path().join("xdg"))
             .env_remove("SSMT4_DESKTOP_PORT")
             .env_remove(ssmt4_linux::RESOURCE_ENV)
+            .env_remove("SSMT4_RUNTIME_SELECTION")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         cmd
@@ -177,7 +185,7 @@ fn preview_leaves_versions_untouched_and_pins_the_update() -> io::Result<()> {
             checked["remote"],
             json!({"resource":index,"Proton":0,"Dxvk":9007199254740993_i64,"Vkd3d":before["resources"]["Vkd3d"],"Mods":before["resources"]["Mods"]})
         );
-        assert_eq!(checked["available"], false);
+        assert_eq!(checked["available"], index == installed);
         assert_eq!(app.status()?, before);
     }
     save(&app.repo.path().join(DXVK), "version=1\nsources=[]\n")?;
@@ -198,7 +206,10 @@ fn preview_leaves_versions_untouched_and_pins_the_update() -> io::Result<()> {
     app.record_snapshot()?;
     assert_eq!(offer["commit"], checked);
     success(app.update(&checked).output()?)?;
-    assert_eq!(app.status()?["resources"], offer["remote"]);
+    // 旧来源不提供 Runtime。它不能删除或伪装本机已安装的独立声明。
+    let mut expected = offer["remote"].clone();
+    expected["Runtime"] = before["resources"]["Runtime"].clone();
+    assert_eq!(app.status()?["resources"], expected);
     Ok(())
 }
 
@@ -249,7 +260,7 @@ fn release_retry_keeps_completed_child_and_commits_index_last() -> io::Result<()
     let partial = app.status()?;
     assert_eq!(
         partial["resources"],
-        json!({"resource":initial["resources"]["resource"],"Proton":4,"Dxvk":1,"Vkd3d":initial["resources"]["Vkd3d"],"Mods":initial["resources"]["Mods"]})
+        json!({"resource":initial["resources"]["resource"],"Proton":4,"Dxvk":1,"Vkd3d":initial["resources"]["Vkd3d"],"Mods":initial["resources"]["Mods"],"Runtime":initial["resources"]["Runtime"]})
     );
     let committed = fs::read(app.active(PROTON))?;
     assert_eq!(committed, proton);
@@ -264,7 +275,7 @@ fn release_retry_keeps_completed_child_and_commits_index_last() -> io::Result<()
     // 重启后的独立状态读取须包含先前保留的 Proton 和本轮修复的 Dxvk。
     assert_eq!(
         passed["package"]["resources"],
-        json!({"resource":10,"Proton":4,"Dxvk":3,"Vkd3d":initial["resources"]["Vkd3d"],"Mods":initial["resources"]["Mods"]})
+        json!({"resource":10,"Proton":4,"Dxvk":3,"Vkd3d":initial["resources"]["Vkd3d"],"Mods":initial["resources"]["Mods"],"Runtime":initial["resources"]["Runtime"]})
     );
     let unchanged = fs::read(app.active(PROTON))?;
     assert_eq!(unchanged, proton);
@@ -275,7 +286,7 @@ fn release_retry_keeps_completed_child_and_commits_index_last() -> io::Result<()
 }
 
 #[test]
-fn unchanged_automatic_index_registers_only_new_committed_manifests() -> io::Result<()> {
+fn unchanged_automatic_index_updates_existing_and_discovers_new_manifests() -> io::Result<()> {
     let app = App::new()?;
     let initial = app.status()?;
     let local = initial["resources"]["resource"].as_i64().unwrap();
@@ -290,8 +301,8 @@ fn unchanged_automatic_index_registers_only_new_committed_manifests() -> io::Res
         save(&file, "invalid")?;
     }
     app.git(&["add", "--", "NewTool", "SSMT4-Linux", "Nested"])?;
-    // 即使已有项声明更高版本，也不能在同版总索引下发布其正文。
-    save(&app.repo.path().join(PROTON), "version=33\n# 2\n# 3\nbroken [")?;
+    // 已登记项依靠自己的版本号升版，总索引保持原文。
+    save(&app.repo.path().join(PROTON), "version=33\nsources=[]")?;
     app.publish_index(local)?;
     let commit = app.record_snapshot()?;
     // 留在工作树的篡改须被忽略，发现和读取来自同一提交。
@@ -300,16 +311,22 @@ fn unchanged_automatic_index_registers_only_new_committed_manifests() -> io::Res
     assert_eq!(preview["available"], true);
     assert_eq!(preview["commit"], commit);
     assert_eq!(preview["remote"]["NewTool"], 7);
+    assert_eq!(preview["statuses"]["NewTool"], "notRegistered");
+    assert_eq!(preview["statuses"]["Proton"], "remoteNewer");
     assert_eq!(app.status()?, initial);
     let mut expected = initial;
     expected["resources"]["NewTool"] = json!(7);
+    expected["resources"]["Proton"] = json!(33);
     assert_eq!(app.apply(&commit)?["changed"], true);
     assert_eq!(app.status()?, expected);
     assert_eq!(fs::read_to_string(app.active(extra))?, "version=7\nsources=[]");
     let active_index = fs::read(app.active(INDEX))?;
     assert_eq!(active_index, index_bytes);
-    // 重启后的检测和直接应用都须幂等；坏的已登记正文仍不应读取。
-    assert_eq!(app.check()?["available"], false);
+    // 重启后的检测和直接应用都须幂等，两个清单均已同步。
+    let checked = app.check()?;
+    assert_eq!(checked["available"], false);
+    assert_eq!(checked["statuses"]["Proton"], "synced");
+    assert_eq!(checked["statuses"]["NewTool"], "synced");
     assert_eq!(app.apply(&commit)?["changed"], false);
     assert_eq!(app.status()?, expected);
     Ok(())
@@ -330,6 +347,7 @@ fn older_or_same_explicit_index_does_not_register_new_entries() -> io::Result<()
         let commit = app.record_snapshot()?;
         let preview = app.check()?;
         assert_eq!(preview["remote"]["AnotherTool"], 0);
+        assert_eq!(preview["statuses"]["AnotherTool"], "indexBlocked");
         assert_eq!(preview["available"], false);
         assert_eq!(app.apply(&commit)?["changed"], false);
         assert!(!app.active(extra).exists());

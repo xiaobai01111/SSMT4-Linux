@@ -1,15 +1,14 @@
 //! HTTP 客户端管理连接池、受信证书和逐跳重定向，正文表达由调用方验证。
 
-use super::super::Limits;
+use super::super::{Limits, proxy::Routes};
 use super::span::Span;
-use super::{Stop, TransferError, check_stop, deadline, resolver::SystemResolver, socket::SocketConnector};
+use super::{Stop, TransferError, check_stop, deadline};
 use std::time::Duration;
 use ureq::{
     Agent, Body,
     config::Config,
     http::{Response, StatusCode, header},
     tls::{RootCerts, TlsConfig},
-    unversioned::transport::{Connector, RustlsConnector},
 };
 use url::Url;
 
@@ -28,6 +27,7 @@ enum SourcePolicy {
 /// 每个任务可共享同一连接池，任务的停止条件仍随请求传入。
 pub(in super::super) struct Client {
     agent: Agent,
+    routes: Routes,
     policy: SourcePolicy,
     pub(super) timeout: Duration,
 }
@@ -39,22 +39,27 @@ impl Client {
         Ok(Self::configured(Limits::default()))
     }
 
+    #[cfg(test)]
     pub(in super::super) fn configured(limits: Limits) -> Self {
-        Self::with_roots(RootCerts::WebPki, limits.network_timeout_seconds)
+        Self::with_proxy(limits, "direct")
+    }
+
+    pub(in super::super) fn with_proxy(limits: Limits, proxy: &str) -> Self {
+        Self::with_roots(RootCerts::WebPki, limits.network_timeout_seconds, Routes::new(proxy))
     }
 
     /// 测试信任根只在该测试客户端内有效。
     #[cfg(test)]
     pub(in super::super) fn with_ca(pem: &[u8]) -> Result<Self, TransferError> {
         let ca = ureq::tls::Certificate::from_pem(pem).map_err(|_| TransferError::tls())?;
-        Ok(Self::with_roots(RootCerts::new_with_certs(&[ca]), Limits::default().network_timeout_seconds))
+        Ok(Self::with_roots(RootCerts::new_with_certs(&[ca]), Limits::default().network_timeout_seconds, Routes::new("direct")))
     }
 
     // 单独配置请求头、握手和正文读取，整文件没有固定下载时限。
-    fn with_roots(roots: RootCerts, seconds: u16) -> Self {
+    fn with_roots(roots: RootCerts, seconds: u16, routes: Routes) -> Self {
         let timeout = Duration::from_secs(u64::from(seconds));
         let config = Config::builder()
-            // 不继承环境代理；网络路径必须由服务自己控制。
+            // 不使用库的单一全局代理，每次发出请求时按目标地址选择。
             .proxy(None)
             // 逐跳重定向由本客户端处理，不能绕过私有成员的来源约束。
             .max_redirects(0)
@@ -65,8 +70,7 @@ impl Client {
             .timeout_recv_response(Some(timeout))
             .tls_config(TlsConfig::builder().root_certs(roots).build())
             .build();
-        let connector = SocketConnector.chain(RustlsConnector::default());
-        Self { agent: Agent::with_parts(config, connector, SystemResolver), policy: SourcePolicy::Public, timeout }
+        Self { agent: super::bounded_http_agent(config), routes, policy: SourcePolicy::Public, timeout }
     }
 
     // 只改变本次工人的来源策略，不修改其他任务共享的客户端。
@@ -118,9 +122,10 @@ impl Client {
         // 重定向和复用连接也必须先通过相同的源检查。
         check_stop(stop)?;
         self.policy.check(url)?;
+        let proxy = self.routes.for_url(url)?;
         // 每跳另留八秒给 DNS、握手及收头之间的切换，不给整个正文计时。
         let response = deadline::during(self.timeout + Duration::from_secs(8), stop, || {
-            let request = self.agent.get(url.as_str());
+            let request = self.agent.get(url.as_str()).config().proxy(proxy).build();
             // 范围和摘要都针对原始表示，不能让服务器改用压缩编码。
             let request = request.header(header::ACCEPT_ENCODING, "identity");
             match range {

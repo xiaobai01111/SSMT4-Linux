@@ -26,21 +26,19 @@ pub(super) struct IndexPlan {
 }
 
 impl IndexPlan {
-    // 只在总索引升版时放行已登记项；同版自动发现不能绕过已有版本门禁。
+    // 已登记项独立升版。只有新增的显式路径需要总索引升版授权。
     pub fn permits_child(&self, local_index: ResourceVersion, local_child: Option<ResourceVersion>) -> bool {
-        self.version > local_index || (self.version == local_index && self.automatic && local_child.is_none())
+        self.version > local_index || (self.version == local_index && (self.automatic || local_child.is_some()))
     }
 }
 
-/// 低版来源不能贡献新项；无法枚举文件树的旧来源同版时也不读取索引正文。
+/// 同版也需获取登记列表。较旧的总索引不能重新启用已经退出的路径。
 pub(super) fn fetch_index(source: &impl Source, local: ResourceVersion) -> io::Result<Option<Snapshot>> {
     let target = probe_version(source, INDEX)?;
-    if target < local || (target == local && !source.supports_discovery()) {
+    if target < local {
         return Ok(None);
     }
-    let snapshot = read_index(source, target)?;
-    // 同版只有自动发现的未登记清单可加入，显式列表仍由索引升版授权。
-    Ok(snapshot.index.permits_child(local, None).then_some(snapshot))
+    read_index(source, target).map(Some)
 }
 
 /// 手动检测和实际升级都从固定提交解析索引，保留原始字节供发布时使用。
@@ -86,7 +84,7 @@ mod tests {
         Full,
     }
 
-    // 模拟没有文件树接口的旧式来源，同版时只允许一次头部请求。
+    // 没有树接口的旧式来源同样可以使用显式清单列表。
     struct IndexSource<'a> {
         header: &'a [u8],
         body: &'a [u8],
@@ -115,9 +113,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_source_fetches_full_index_only_when_version_increases() -> io::Result<()> {
+    fn explicit_source_reads_current_and_newer_indexes() -> io::Result<()> {
         // 两位数字的用例证明比较使用整数，而不是版本文本的顺序。
-        let cases = [(1, 2, Some(2)), (3, 2, None), (2, 2, None), (2, 10, Some(10))];
+        let cases = [(1, 2, Some(2)), (3, 2, None), (2, 2, Some(2)), (2, 10, Some(10))];
         for (local, remote, expected) in cases {
             let body = format!("version = {remote}\nfiles = []\n");
             let source = IndexSource::new(body.as_bytes(), body.as_bytes());

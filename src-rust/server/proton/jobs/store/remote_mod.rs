@@ -4,7 +4,7 @@
 use super::{Store, history};
 use crate::server::{
     database::{DatabaseResult, first_column},
-    migoto::remote_mods::Provider,
+    migoto::{local_mods::ModWorkspace, remote_mods::Provider},
     proton::jobs::{DownloadJob, Subject, remote_mod::RemoteMod},
     task_cache,
     task_progress::Frame,
@@ -19,7 +19,7 @@ use std::{
 // 活动快照、队头和业务键去重共用投影，修改字段时不能漏掉某个入口。
 macro_rules! select {
     ($suffix:literal) => {
-        concat!("SELECT job_id,game,install_task,provider,item,file,name,phase FROM remote_mod_jobs", $suffix)
+        concat!("SELECT job_id,game,install_task,workspace,provider,item,file,name,phase FROM remote_mod_jobs", $suffix)
     };
 }
 
@@ -85,28 +85,53 @@ pub(in super::super) struct Saved {
     pub(in super::super) phase: String,
 }
 
-// 直接从 SQLite 的借用文本解码供应商，不为固定标签分配字符串。
+// 解析稳定键，不用活动资源重新解释已经持久化的来源。
 struct ProviderColumn(Provider);
+
+struct WorkspaceColumn(Option<ModWorkspace>);
+
+impl rusqlite::types::FromSql for WorkspaceColumn {
+    fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
+        // 登记表损坏时停止恢复并保留整行。只有已校验的登记表才能确认某个旧键已移除。
+        ModWorkspace::lookup(value.as_str()?).map(Self).map_err(|error| rusqlite::types::FromSqlError::Other(Box::new(error)))
+    }
+}
 
 impl rusqlite::types::FromSql for ProviderColumn {
     fn column_result(value: rusqlite::types::ValueRef<'_>) -> rusqlite::types::FromSqlResult<Self> {
-        match value.as_str()? {
-            "gamebanana" => Ok(Self(Provider::GameBanana)),
-            "nexus" => Ok(Self(Provider::Nexus)),
-            _ => Err(rusqlite::types::FromSqlError::InvalidType),
-        }
+        Provider::try_from(value.as_str()?.to_owned()).map(Self).map_err(|_| rusqlite::types::FromSqlError::InvalidType)
+    }
+}
+
+// 旧声明退出后，原键只可用于结算历史，无法再从它取得可写的工作区。
+pub(super) enum Recovery {
+    Known(Saved),
+    Removed { id: i64, phase: String },
+}
+
+impl Recovery {
+    fn decode_row(row: &Row<'_>) -> rusqlite::Result<Self> {
+        let (id, game, task, WorkspaceColumn(workspace), ProviderColumn(provider), item, file, name, phase) = row.try_into()?;
+        let Some(workspace) = workspace else { return Ok(Self::Removed { id, phase }) };
+        Ok(Self::Known(Saved { id, request: RemoteMod { game, task, workspace, provider, item, file, name }, phase }))
     }
 }
 
 impl Saved {
     fn decode_row(row: &Row<'_>) -> rusqlite::Result<Self> {
-        let (id, game, task, ProviderColumn(provider), item, file, name, phase) = row.try_into()?;
-        Ok(Self { id, request: RemoteMod { game, task, provider, item, file, name }, phase })
+        match Recovery::decode_row(row)? {
+            Recovery::Known(job) => Ok(job),
+            Recovery::Removed { .. } => Err(rusqlite::Error::FromSqlConversionFailure(
+                3,
+                rusqlite::types::Type::Text,
+                Box::new(io::Error::other("远程 Mod 任务的原工作区已不在资源声明中。")),
+            )),
+        }
     }
 
     pub(in super::super) fn snapshot(self, runtime: &Runtime) -> DownloadJob {
-        let release = self.request.release_id();
-        let mut row = DownloadJob::new((self.id, Subject::RemoteMod(release)), self.phase, (self.request.name, None));
+        let (subject, name) = Subject::remote(self.request);
+        let mut row = DownloadJob::new((self.id, subject), self.phase, (name, None));
         if let Some(progress) = runtime.progress.as_ref().filter(|p| p.id == self.id) {
             progress.apply(&mut row);
         }
@@ -135,8 +160,8 @@ impl Store {
         // 只对活动任务去重；之前的失败不会阻止用户重新提交新授权。
         if let Some(job) = find_remote(
             db,
-            select!(" WHERE (game,install_task,provider,item,file)=(?1,?2,?3,?4,?5)"),
-            params![request.game, request.task, request.provider.id(), request.item, request.file],
+            select!(" WHERE (game,install_task,workspace,provider,item,file)=(?1,?2,?3,?4,?5,?6)"),
+            params![request.game, request.task, request.workspace.key(), request.provider.id(), request.item, request.file],
         )? {
             return Ok(job.snapshot(&self.remote));
         }
@@ -146,8 +171,18 @@ impl Store {
         // 排队状态和第一个阶段样本同事务写入，拒绝的请求不会变成活动项。
         self.remote_transaction("提交远程 Mod 入队", |tx| {
             let id = tx.query_row(
-                "INSERT INTO remote_mod_jobs VALUES (?1,?2,?3,?4,?5,?6,?7,?8) RETURNING job_id",
-                params![id, request.game, request.task, request.provider.id(), request.item, request.file, request.name, PHASE],
+                "INSERT INTO remote_mod_jobs VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) RETURNING job_id",
+                params![
+                    id,
+                    request.game,
+                    request.task,
+                    request.workspace.key(),
+                    request.provider.id(),
+                    request.item,
+                    request.file,
+                    request.name,
+                    PHASE
+                ],
                 first_column::<i64>,
             )?;
             Frame { phase: PHASE, ..Frame::default() }.sample(tx, id, true)?;
@@ -159,11 +194,17 @@ impl Store {
         Ok(Saved { id, request, phase: PHASE.into() }.snapshot(&self.remote))
     }
 
-    pub(in super::super) fn next_remote(&self, queued_only: bool) -> io::Result<Option<Saved>> {
-        // 正常派工只认排队状态；启动恢复则处理包括取消意图在内的活动行。
-        let select =
-            if queued_only { select!(" WHERE phase='queued' ORDER BY job_id LIMIT 1") } else { select!(" ORDER BY job_id LIMIT 1") };
-        find_remote(self.remote_connection()?, select, [])
+    pub(in super::super) fn next_remote(&self) -> io::Result<Option<Saved>> {
+        // 正常派工只认已登记且排队中的任务。
+        find_remote(self.remote_connection()?, select!(" WHERE phase='queued' ORDER BY job_id LIMIT 1"), [])
+    }
+
+    pub(super) fn recover_head(&self) -> io::Result<Option<Recovery>> {
+        // 仍按原顺序恢复所有阶段，包括已取消和曾经进入发布屏障的任务。
+        let db = self.remote_connection()?;
+        db.query_row(select!(" ORDER BY job_id LIMIT 1"), [], Recovery::decode_row)
+            .optional()
+            .map_err(sql_error("读取待恢复的远程 Mod 任务"))
     }
 
     pub(in super::super) fn remote_phase(&mut self, id: i64, frame: Frame<'_>) -> io::Result<()> {
@@ -185,7 +226,7 @@ impl Store {
             // 已完成的字节数来自发布屏障前的实测，不需要重新打开已清理的压缩包。
             let inserted = tx.execute(
                 "INSERT INTO install_history(job_id,kind,release_id,phase,display_name,total_bytes,error)
-                 SELECT job_id,'remote_mod',game||':'||install_task||':'||provider||':'||item||':'||file,?2,name,
+                 SELECT job_id,'remote_mod',game||':'||install_task||':'||workspace||':'||provider||':'||item||':'||file,?2,name,
                         (SELECT total FROM task_stages WHERE task_stages.job_id=?1 AND total IS NOT NULL ORDER BY sequence DESC LIMIT 1),?3
                  FROM remote_mod_jobs WHERE job_id=?1",
                 params![id, phase, error],

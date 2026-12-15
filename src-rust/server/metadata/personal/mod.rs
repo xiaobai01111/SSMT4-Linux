@@ -17,7 +17,12 @@ use rusqlite::Connection;
 use serde_json::Value;
 use std::{io, path::Path};
 
-pub(super) const PROFILE: &str = "game_launch_profiles";
+pub(in crate::server) const PROFILE: &str = "game_launch_profiles";
+
+// 与游戏目录一同提交时也只暴露脱敏后的恢复载荷，不把整份个人配置交给登记模块。
+pub(in crate::server) fn profile_value(db: &Connection, id: &str) -> io::Result<Option<Value>> {
+    Kind::Profile.row(id)?.projected(db)
+}
 
 pub(super) fn is_kind(kind: &str) -> bool {
     Kind::named(kind).is_some()

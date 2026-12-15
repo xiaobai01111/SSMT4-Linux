@@ -27,8 +27,11 @@ use std::{
     time::Duration,
 };
 
-// Rust 拉起的窗口继承这个私有路径；独立 Electron 从助手的就绪帧取得同一路径。
-pub const SOCKET: &str = "SSMT4_PROTON_SOCKET";
+// 窗口仅继承宿主的私有地址，不能因连接故障另启下载队列。
+pub const SOCKET: &str = "SSMT4_DOWNLOAD_SOCKET";
+// 旧 CLI 仍可连接其调用方提供的套接字。新窗口只接收当前协议变量。
+#[doc(hidden)]
+pub const LEGACY_SOCKET: &str = "SSMT4_PROTON_SOCKET";
 // 请求只包含标识和操作；响应需要容纳一页任务和各自有界的错误文本。
 const REQUEST: u64 = 4096;
 const RESPONSE: u64 = 1024 * 1024;
@@ -68,9 +71,24 @@ enum Reply<'a> {
 
 fn handle(center: &Center<'_>, mut stream: UnixStream) -> io::Result<()> {
     stream_limits(&stream)?;
-    match line(&stream, REQUEST).and_then(|line| super::operation::dispatch(center, &line)) {
-        Ok(value) => write_reply(&mut stream, Reply::Success { value: &value }),
-        Err(error) => write_failure(&mut stream, &error),
+    let request = match line(&stream, REQUEST) {
+        Ok(bytes) => bytes,
+        Err(error) => return write_failure(&mut stream, &error),
+    };
+    dispatch(center, &mut stream, &request)
+}
+
+// 窗口、CLI 和后台工人共享同一个中心。窗口额外约束通道权限和展示快照。
+fn dispatch(center: &Center<'_>, stream: &mut UnixStream, request: &[u8]) -> io::Result<()> {
+    if let Ok(envelope) = serde_json::from_slice::<protocol::window::Envelope>(request) {
+        return match envelope.dispatch(center) {
+            Ok(reply) => write_reply(stream, reply),
+            Err(error) => write_failure(stream, &error),
+        };
+    }
+    match super::operation::dispatch(center, request) {
+        Ok(value) => write_reply(stream, Reply::Success { value: &value }),
+        Err(error) => write_failure(stream, &error),
     }
 }
 
@@ -88,7 +106,7 @@ fn write_failure(stream: &mut UnixStream, error: &io::Error) -> io::Result<()> {
     )
 }
 
-fn write_reply(stream: &mut UnixStream, reply: Reply<'_>) -> io::Result<()> {
+fn write_reply(stream: &mut UnixStream, reply: impl Serialize) -> io::Result<()> {
     // 序列化与上限检查都必须先于写入；不能发出半条正常回执后再补发错误。
     // 字节预算须为最后的换行留出一字节，超长时只发送独立的错误帧。
     let bytes = serde_json::to_vec(&reply)?;
@@ -199,7 +217,7 @@ pub(super) fn observe(socket: &Path, (kind, id): (Kind, &str), out: &mut impl Wr
     }
 }
 
-/// 独立 Electron 在整个应用生命周期持有标准输入。就绪回执后不再写标准输出。
+/// 独立 CLI 调用方持有标准输入。就绪回执后不再写标准输出。
 pub fn download_center_host() -> io::Result<()> {
     crate::server::with_download_service(|manager| with_install_socket(manager, host_session))?
 }

@@ -276,3 +276,61 @@ fn diagnostic_report_export_distinguishes_fsync_failures_at_publication() -> Res
     assert_eq!(fs::read_dir(directory)?.count(), 1);
     Ok(())
 }
+
+// 桌面调用只提交宿主冻结的预览和文件夹，目录句柄和目标名称完全由后端持有。
+#[test]
+fn diagnostic_report_window_uses_exact_preview_even_after_the_store_changes() -> Result {
+    let home = Home::new()?;
+    let command = &["ui-metadata", "diagnostic-preview"];
+    let save = &["ui-metadata", "diagnostic-save"];
+    let report = home.json(command)?;
+    assert_eq!(report["receipt"], "missingStore");
+    let text = preview(&home)?;
+    assert_eq!(report["text"], text);
+    let id = report["id"].as_str().context("预览没有编号")?;
+    // 同一回执多次预览的字节一致，但各次授权互不相通。
+    let next = home.json(command)?;
+    assert_ne!(next["id"], id);
+    assert_eq!(next["text"], text);
+    let name = format!("ssmt4-diagnostic-{id}.json");
+    home.ok(&[], None)?;
+    // 预览之后产生了新的检查记录；保存必须保持用户已经看到的内容。
+    assert_ne!(preview(&home)?, text);
+    let directory = home.0.path().join("private-window");
+    let request = json!({"directory":directory,"id":id,"text":text});
+    // 缺失的目录和目录链接都在首次创建文件之前失败。
+    let attempt = || -> Result<Value> { Ok(serde_json::from_slice(&home.ok(save, Some(&request))?.stdout)?) };
+    assert_eq!(attempt()?, json!({"retry":true}));
+    symlink(home.0.path(), &directory)?;
+    assert_eq!(attempt()?, json!({"retry":true}));
+    assert!(!home.0.path().join(&name).try_exists()?);
+    fs::remove_file(&directory)?;
+    fs::create_dir(&directory)?;
+    assert_eq!(attempt()?, json!({"status":"saved","filename":name}));
+    let file = directory.join(name);
+    assert_eq!(read_fixture(&file)?, text.as_bytes());
+    assert_eq!(fs::metadata(&file)?.mode() & 0o777, 0o600);
+    // 一旦发布，任何重试都不能覆盖该名称或额外生成文件。
+    write_fixture(&file, b"private original")?;
+    expect_refused(home.run(save, Some(&request))?)?;
+    assert_eq!(read_fixture(file)?, b"private original");
+    assert_eq!(fs::read_dir(directory)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn diagnostic_report_window_rejects_custom_names_and_noncanonical_text() -> Result {
+    let home = Home::new()?;
+    let save = &["ui-metadata", "diagnostic-save"];
+    let directory = home.0.path().join("private-window");
+    fs::create_dir(&directory)?;
+    let text = preview(&home)?;
+    // 窗口协议下不能更改目标名称、追加敏感字段或使用路径作为 ID。
+    for (field, value) in [("filename", "new.json"), ("id", "../private-file"), ("text", "{}\n"), ("text", "{\n")] {
+        let mut input = json!({"directory":directory,"id":ID,"text":text});
+        input[field] = json!(value);
+        expect_refused(home.run(save, Some(&input))?)?;
+    }
+    assert_eq!(fs::read_dir(directory)?.count(), 0);
+    Ok(())
+}

@@ -4,7 +4,6 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 import json
 import os
-import shutil
 import sqlite3
 import subprocess
 import sys
@@ -72,7 +71,7 @@ def launch_fixture(fx):
     runtime = fx.home / 'runtime'
     runtime.mkdir(mode=0o700)
     # 移除会话与显示变量，防止探针落入运行测试者的真实桌面会话。
-    env = dict(environment(fx.home), XDG_RUNTIME_DIR=str(runtime), SSMT4_RUNTIME_NODE=shutil.which('node'))
+    env = dict(environment(fx.home), XDG_RUNTIME_DIR=str(runtime))
     for name in ('DBUS_SESSION_BUS_ADDRESS', 'SYSTEMD_BUS_ADDRESS', 'DISPLAY', 'WAYLAND_DISPLAY'):
         env.pop(name, None)
     repo = Path(__file__).resolve().parents[4]
@@ -118,7 +117,7 @@ def pinned_components(fx, run, paths):
         return item
 
     selected = {kind: component(kind, 'pinned') for kind in COMPONENTS}
-    assert all(not row['missing'] for row in selected.values())
+    assert all(not row['missing'] and row['canRemove'] for row in selected.values())
     # 草稿使用变量而非预展开路径，预览才会验证本地组件解析。
     profile = {'info': {'displayName': 'Pinned test game'},
                'launch': {'args': '${DXVK_DIR}'},
@@ -132,7 +131,8 @@ def pinned_components(fx, run, paths):
         version = Path(row['path'])
         metadata = version.stat()
         with moved_aside(version):
-            assert component(kind, 'pinned') == {**row, 'missing': True}
+            # 原路径失联后仍保留受管身份，但不能向界面提供卸载操作。
+            assert component(kind, 'pinned') == {**row, 'missing': True, 'canRemove': False}
             assert not component(kind, 'alternate')['missing']
             run('ui-game-profile', 'launch', GAME, refusal=MISSING[kind])
             assert (stored_profile(fx), prefix_tree(prefix)) == before
@@ -225,6 +225,8 @@ def verify_entry_access(paths, observe, refuse_changes):
 
 def access_states(fx):
     root = external_body(fx)
+    # 此用例先保存原生模式，登记入口本身也必须具有执行权限。原始内容和后备入口保持不变。
+    (root / ENTRY).chmod(0o700)
     (root / 'alternative.exe').write_bytes(b'never run')
     fallback = fx.home / 'outside.exe'
     fallback.write_text('#!/bin/sh\n: > "$HOME/fallback-ran"\n')

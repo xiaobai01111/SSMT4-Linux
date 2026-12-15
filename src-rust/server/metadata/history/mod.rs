@@ -18,8 +18,9 @@ fn terminal(phase: &str) -> bool {
     matches!(phase, "complete" | "cancelled" | "failed")
 }
 
+// 安装历史保留已退役组件的稳定标识。
 fn subject_kind(kind: &str) -> bool {
-    matches!(kind, "proton" | "dxvk" | "vkd3d" | "game" | "migoto" | "remote_mod" | "launcher_installer")
+    matches!(kind, "game" | "migoto" | "remote_mod" | "launcher_installer") || crate::server::proton::valid_component_id(kind)
 }
 
 fn identity(value: &str) -> Option<&str> {

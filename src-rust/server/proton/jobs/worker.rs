@@ -109,14 +109,11 @@ impl Center<'_> {
         }
         // 短暂断线给一次重查机会；等待不持父账本锁，停止意图阻止第二次请求。
         if let Err(error) = first {
-            let mut event = crate::logging::Event::new(
-                crate::logging::Level::Warning,
-                (job.kind.directory(), "metadata_retry"),
-                "版本信息请求失败，准备重查",
-            )
-            .with_task(job.id)
-            .with_error("METADATA_RETRY", &error)
-            .elapsed_since(started);
+            let mut event =
+                crate::logging::Event::new(crate::logging::Level::Warning, (job.kind.id(), "metadata_retry"), "版本信息请求失败，准备重查")
+                    .with_task(job.id)
+                    .with_error("METADATA_RETRY", &error)
+                    .elapsed_since(started);
             event.phase = Some("resolving".into());
             event.retry_count = Some(0);
             event.wait_ms = Some(250);

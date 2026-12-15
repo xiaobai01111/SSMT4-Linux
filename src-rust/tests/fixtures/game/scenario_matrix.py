@@ -9,6 +9,7 @@ from game.import_access import access_states
 from game.install_during_recovery import run as install_during_recovery
 from game.maintenance import legacy_verification, maintenance
 from game.network import cancel_network_pause, network_recovery
+from game.native_import import native_import
 from game.patcher_pak import refuses_bad_member, resumes_mixed_tree
 from game.recovery_during_install import run as recovery_during_install
 from game.recovery_during_uninstall import run as recovery_during_uninstall
@@ -42,6 +43,7 @@ CASES = {
     'digest': partial(rejection, case='digest'),
     # 外部目录不由安装宿主管理，更新场景不使用托管安装的入口。
     'external-directory': standalone,
+    'external-native': native_import,
     'external-launcher': with_launcher,
     'external-access': access_states,
     'update-files': file_update,

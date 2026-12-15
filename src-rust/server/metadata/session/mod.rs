@@ -122,11 +122,11 @@ impl Session {
         self.tracked
     }
     /// 不由报告总状态决定档案授权；仅核对当前 Chromium 路径的正式绑定。
-    pub fn desktop_profile(&mut self) -> io::Result<(PathBuf, File)> {
-        let (profile, directory) = browser::startup_profile(self.tracked && !self.recovery)?;
+    pub fn desktop_profile(&mut self) -> io::Result<PathBuf> {
+        let profile = browser::startup_profile(self.owner && self.tracked && !self.recovery)?;
         let path = profile.path.clone();
         self.browser_profile = Some(profile);
-        Ok((path, directory))
+        Ok(path)
     }
     /// 保留业务引导错误，同时不让不可达的恢复库决定其他业务的可用性。
     pub fn bootstrap_error(&mut self, cause: &io::Error) -> io::Result<()> {

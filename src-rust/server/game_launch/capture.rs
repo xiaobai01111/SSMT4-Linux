@@ -6,8 +6,8 @@ mod warning;
 mod writer;
 
 use crate::logging::{Event, Level};
-use protocol::{Counts, Frame, errno, exit_reason, exit_status, public_category};
-pub(super) use protocol::{Stage, framed_lines};
+use protocol::{Counts, Frame, exit_reason, exit_status, public_category};
+pub(super) use protocol::{Stage, errno, framed_lines};
 use serde_json::{Value, json};
 use std::{
     fmt::Write as _,
@@ -74,7 +74,7 @@ impl<'a> Capture<'a> {
     }
 
     fn launch_failed(&mut self, stage: Stage, category: Option<&str>) {
-        // Rust 和 Node 可以先后发现同一故障；只提交明确观察到的第一个阶段。
+        // 宿主和执行器可以先后发现同一故障；只提交明确观察到的第一个阶段。
         if std::mem::replace(&mut self.failed, true) {
             return;
         }
@@ -136,7 +136,7 @@ impl<'a> Capture<'a> {
     }
 
     fn capture_counts(&mut self, counts: Counts) {
-        // Node 只发送一次累计快照；重复或补发的终帧不能把计数翻倍。
+        // 执行器只发送一次累计快照；重复或补发的终帧不能把计数翻倍。
         self.counted = true;
         self.loss.collector_dropped = self.loss.collector_dropped.max(counts.discarded());
         // 原始字节的写入结果不改变统一日志的弃置计数。

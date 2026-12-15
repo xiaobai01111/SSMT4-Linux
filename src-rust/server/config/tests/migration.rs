@@ -18,8 +18,8 @@ fn upgrades_global_and_game_files_once_without_losing_extensions() -> io::Result
         assert_eq!(fields[key], value);
         assert_eq!(fields["opaque"], "  extra==  ");
         let current = fs::read_to_string(&path)?;
-        assert!(current.starts_with("version=2\n"));
-        assert!(current.contains(&format!("{key}={value}\n")));
+        assert!(current.starts_with("version = 3\n"));
+        assert_eq!(toml::from_str::<toml::Table>(&current).map_err(io::Error::other)?[key].as_str(), Some(value));
         // 第二次加载仅验证并读出原值，不应再次替换文件。
         let inode = fs::metadata(&path)?.ino();
         assert_eq!(fixture.0.load(scope)?, fields);
@@ -73,8 +73,8 @@ fn rejected_v1_edit_can_be_retried_with_colliding_siblings() -> io::Result<()> {
 
         assert_eq!(fixture.0.load(scope)?[LANGUAGE], "fr");
         let current = fs::read_to_string(&path)?;
-        assert!(current.starts_with("version=2\n"));
-        assert!(current.contains("language=fr\n"));
+        assert!(current.starts_with("version = 3\n"));
+        assert!(current.contains("language = \"fr\"\n"));
         Ok(())
     })
 }

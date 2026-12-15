@@ -6,13 +6,10 @@ use super::{
     identity::{Endpoint, Live, Origin, Profile, store},
     observation,
     payload::{Records, bad_record, read_json, validate},
-    projection::{Projection, View},
+    projection::{Projection, View, window_receipt},
     rebuild, unavailable,
 };
-use crate::server::{
-    filesystem::UserDirs,
-    metadata::{Snapshot, finish_batch, fixed::Store, groups, invalid, prepare_change, scan, session},
-};
+use crate::server::metadata::{Snapshot, finish_batch, fixed::Store, groups, invalid, prepare_change, scan, session};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -44,20 +41,23 @@ pub(in crate::server::metadata) fn command(args: &[OsString], input: impl Read, 
     let [action, id, address, rest @ ..] = args.as_slice() else {
         return Err(bad_record());
     };
+    let reply = in_session(id, address, |mut command| command.dispatch(action, rest, input))?;
+    serde_json::to_writer(out, &reply).map_err(Into::into)
+}
+
+// 业务入口只传入当前会话的标识；与页面握手共用档案验证和操作后的身份复查。
+fn in_session<T>(id: &str, address: &str, run: impl FnOnce(Command<'_>) -> io::Result<T>) -> io::Result<T> {
     let origin = Origin::new(address)?;
     let store = store()?;
-    let dirs = UserDirs::current()?;
-    let data = dirs.data_dir();
-    let root = dirs.open_data_dir()?;
-    let profile = Profile::active(&data, &root)?;
+    let profile = Profile::current(&store)?;
     // 在读取请求正文前拒绝过期会话，避免旧页面提交观测或写入。
     check_session(&store.db, id)?;
     profile.require_binding(&store)?;
-    let live = Live { endpoint: Endpoint { origin: &origin, profile: &profile }, id };
-    let mut command = Command { live, store };
-    let reply = command.dispatch(action, rest, input)?;
+    let endpoint = Endpoint { origin: &origin, profile: &profile };
+    let live = Live { endpoint, id };
+    let reply = run(Command { live, store })?;
     profile.verify_handoff()?;
-    serde_json::to_writer(out, &reply).map_err(Into::into)
+    Ok(reply)
 }
 
 // 布局会话一旦结束或被另一轮替换，旧页面的回执不能重新打开它。
@@ -69,9 +69,9 @@ pub(super) fn check_session(db: &rusqlite::Connection, id: &str) -> io::Result<(
     Ok(())
 }
 
-struct Command<'a> {
-    live: Live<'a>,
-    store: Store,
+pub(super) struct Command<'a> {
+    pub(super) live: Live<'a>,
+    pub(super) store: Store,
 }
 
 #[derive(Clone, Copy)]
@@ -95,30 +95,20 @@ impl Phase {
     }
 }
 
-enum Action {
-    Observe(Phase),
-    RecordIntent,
-    Finish,
-}
-
-impl Action {
-    // 参数形状也是协议的一部分；检查阶段不能由任意字符串冒充。
-    fn from_arguments(action: &str, args: &[&str]) -> io::Result<Self> {
-        match (action, args) {
-            ("browser-observe", [phase]) => Phase::from_argument(phase).map(Self::Observe),
-            ("browser-prepare", []) => Ok(Self::RecordIntent),
-            ("browser-finish", []) => Ok(Self::Finish),
-            _ => Err(bad_record()),
-        }
-    }
-}
-
 impl Command<'_> {
     fn dispatch(&mut self, action: &str, args: &[&str], input: impl Read) -> io::Result<Value> {
-        match Action::from_arguments(action, args)? {
-            Action::Observe(phase) => self.observe(phase, self.receive(input)?),
-            Action::RecordIntent => self.record_intent(self.receive(input)?),
-            Action::Finish => self.finish(self.receive(input)?),
+        // 参数形状也是协议的一部分，未知阶段和多余参数均在读取正文前拒绝。
+        match (action, args) {
+            ("browser-observe" | "browser-window", [phase]) => {
+                let phase = Phase::from_argument(phase)?;
+                let records = self.receive(input)?;
+                let report = self.observe(phase, records)?;
+                if action == "browser-window" { Ok(window_receipt(matches!(phase, Phase::Start), &report)) } else { Ok(report) }
+            }
+            ("browser-data", []) => self.desktop_data(self.receive(input)?),
+            ("browser-prepare", []) => self.record_intent(self.receive(input)?),
+            ("browser-finish", []) => self.finish(self.receive(input)?),
+            _ => Err(bad_record()),
         }
     }
 
@@ -131,9 +121,10 @@ impl Command<'_> {
         Ok(request)
     }
 
-    fn observe(&mut self, phase: Phase, records: Records) -> io::Result<Value> {
+    fn observe(&mut self, phase: Phase, mut records: Records) -> io::Result<Value> {
         let endpoint = self.live.endpoint;
         records.validate()?;
+        super::native::overlay(endpoint, &mut records)?;
         // 整份应用观测突然为空时保留旧读数和可信头，先退出当前档案再独占核对。
         if rebuild::empty_records(&records) && rebuild::has_lost_values(&self.store.db, endpoint.profile, Some(endpoint.origin.address))? {
             scan::save(&self.store.db, RECOVERY_ORIGIN, endpoint.origin.address)?;
@@ -223,11 +214,16 @@ impl Command<'_> {
     }
 
     // 会话有效不代表此角色可写，关窗标记和角色不可读状态还要单独检查。
-    fn require_writable(&self, role: &str) -> io::Result<()> {
+    pub(super) fn require_writable(&self, role: &str) -> io::Result<()> {
         let required = scan::state::<String>(&self.store.db, RECOVERY_ORIGIN)?;
         if required.as_deref() == Some(self.live.endpoint.origin.address) || !observation::can_write(&self.store.db, self.live, role)? {
             return Err(unavailable());
         }
         Ok(())
     }
+}
+
+/// 文件夹导入由受控入口给出会话身份。不能使用页面的显示值决定发布目录。
+pub(crate) fn auto_enable_on_import(session: &str, address: &str) -> io::Result<bool> {
+    in_session(session, address, |command| command.import_enabled())
 }

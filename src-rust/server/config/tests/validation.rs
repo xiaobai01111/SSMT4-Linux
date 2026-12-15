@@ -65,3 +65,31 @@ fn game_directory_and_language_tags_round_trip() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn legacy_content_only_changes_on_edit_and_toml_preserves_strings() -> io::Result<()> {
+    let fixture = Fixture::new()?;
+    let live = fixture.global();
+    let old = "version=2\nlanguage=en\nopaque= \"a#b\" = x\\y  \n";
+    seed(&live, old)?;
+    // 不因只读或空编辑改写旧文档或备份。
+    let fields = fixture.0.load(Scope::Global)?;
+    fixture.0.save(Scope::Global, |_| {})?;
+    assert_eq!(fs::read_to_string(&live)?, old);
+    let written = fixture.0.save(Scope::Global, |fields| {
+        fields.insert(LANGUAGE.into(), "fr".into());
+    })?;
+    let contents = fs::read_to_string(&live)?;
+    let document: toml::Table = toml::from_str(&contents).map_err(io::Error::other)?;
+    assert_eq!(document["version"].as_integer(), Some(3));
+    assert_eq!(document["opaque"].as_str(), Some(fields["opaque"].as_str()));
+    assert_eq!(fixture.0.load(Scope::Global)?, written);
+    // 不猜测错误类型或重复键，也不修复现场。
+    for invalid in ["theme = 1", "language = 'en'\nlanguage = 'de'", "game_id = 'other'", "[unexpected]\nkey = 'x'"] {
+        let text = format!("version = 3\n{invalid}\n");
+        seed(&live, &text)?;
+        assert!(fixture.0.load(Scope::Global).is_err());
+        assert_eq!(fs::read_to_string(&live)?, text);
+    }
+    Ok(())
+}

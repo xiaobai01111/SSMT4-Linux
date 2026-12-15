@@ -28,6 +28,10 @@ pub(super) struct Preview {
 }
 
 impl Preview {
+    pub(super) fn valid_batch(ids: &[String]) -> bool {
+        (1..=96).contains(&ids.len())
+    }
+
     pub fn new(id: String, (mode, source): (Mode, Option<Source>), snapshot: &Snapshot) -> Self {
         let mut draft = Self {
             id,
@@ -64,7 +68,7 @@ impl Preview {
     }
 
     pub fn append(&mut self, (ids, next): (Vec<String>, String), snapshot: &Snapshot) -> io::Result<()> {
-        if self.mode != Mode::Selected || !(1..=96).contains(&ids.len()) {
+        if self.mode != Mode::Selected || !Self::valid_batch(&ids) {
             return Err(io::Error::other("选择批次数量或模式无效"));
         }
         // 全批先验证后修改，未知 ID 混入一批时保留之前已确认的草稿和编号。

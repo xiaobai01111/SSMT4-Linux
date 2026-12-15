@@ -19,6 +19,32 @@ const NAME: &str = "log-storage.json";
 const MIB: u64 = 1024 * 1024;
 const MAX_POLICY_BYTES: u64 = 4096;
 
+// 表单读取的配额与写盘验证共用同一个值。既有策略的磁盘格式不含这些字段。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Limits {
+    #[serde(rename = "maxFileMiB")]
+    max_file_mib: u64,
+    max_file_age_seconds: u64,
+    #[serde(rename = "maxSessionMiB")]
+    max_session_mib: u64,
+    max_files: u64,
+    #[serde(rename = "maxTotalMiB")]
+    max_total_mib: u64,
+    max_days: u64,
+}
+
+const LIMITS: Limits = Limits {
+    max_file_mib: 64,
+    max_file_age_seconds: 90 * 86_400,
+    max_session_mib: 65_536,
+    max_files: 1024,
+    max_total_mib: 65_536,
+    max_days: 365,
+};
+// 压缩依赖分卷，否则归档大小无法得到单卷上限的约束。
+const MIN_COMPRESSED_FILE_MIB: u64 = 1;
+
 // 零表示不启用对应限制；显式保存的策略不受默认值变更影响。
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -59,13 +85,13 @@ impl Default for StoragePolicy {
 impl StoragePolicy {
     pub(in crate::server) fn validate(self) -> io::Result<Self> {
         // 上限同时约束单位换算和归档的最大解压量，Rust 不信任界面输入。
-        let valid = self.max_file_mib <= 64
-            && self.max_file_age_seconds <= 90 * 86_400
-            && self.max_session_mib <= 65_536
-            && self.max_files <= 1024
-            && self.max_total_mib <= 65_536
-            && self.max_days <= 365
-            && (!self.compress || self.max_file_mib != 0);
+        let valid = self.max_file_mib <= LIMITS.max_file_mib
+            && self.max_file_age_seconds <= LIMITS.max_file_age_seconds
+            && self.max_session_mib <= LIMITS.max_session_mib
+            && self.max_files <= LIMITS.max_files
+            && self.max_total_mib <= LIMITS.max_total_mib
+            && self.max_days <= LIMITS.max_days
+            && (!self.compress || self.max_file_mib >= MIN_COMPRESSED_FILE_MIB);
         valid.then_some(self).ok_or_else(invalid)
     }
 
@@ -95,12 +121,22 @@ impl StoragePolicy {
         value
     }
 
+    // 只读界面按当前宿主版本提示输入范围；提交时仍必须重新校验。
+    pub(super) fn form(self) -> serde_json::Value {
+        serde_json::json!({
+            "policy": self.control_value(),
+            "limits": LIMITS,
+            "minCompressedFileMiB": MIN_COMPRESSED_FILE_MIB,
+        })
+    }
+
     fn read_at(dir: &File) -> io::Result<Option<Self>> {
         let text = match read_policy(dir) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
+        // 即使文件来自旧版本或被手动编辑过，也必须满足当前写者的安全上限。
         serde_json::from_str::<Self>(&text).map_err(|_| invalid())?.validate().map(Some)
     }
 

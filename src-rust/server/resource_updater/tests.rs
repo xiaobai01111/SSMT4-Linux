@@ -196,7 +196,7 @@ const MIGOTO_PATH: &str = "3DMigoto/sources.toml";
 
 fn reshade_fixture() -> io::Result<(String, toml::Value)> {
     // 使用随程序独立分发的官方授权，不依赖当前资源工作树。
-    let policy: toml::Table = crate::distribution::bundled_sources("3dmigoto-releases-v1.toml")?;
+    let policy: toml::Table = crate::server::migoto::catalog_fixture()?;
     let rows = policy["sources"].as_array().expect("随包提供来源表");
     let source = rows.iter().find(|row| row["id"].as_str() == Some("reshade-addon")).expect("随包提供 ReShade 固定来源");
     let table = toml::Table::from_iter([("sources".into(), toml::Value::Array(vec![source.clone()]))]);

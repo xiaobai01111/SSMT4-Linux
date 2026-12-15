@@ -5,12 +5,13 @@ import 'daisyui/components/select.css'
 import 'daisyui/components/table.css'
 import { ElButton } from 'element-plus/es/components/button/index'
 import 'element-plus/es/components/button/style/css'
-import { useVersionList } from '@/composables/settings/useProtonManager'
+import { runtimeFailureText, useVersionList } from '@/composables/settings/useProtonManager'
 import { resourceErrorKey } from '@/composables/settings/useMissingResourceDirectory'
-import { errorText, replyValue, type ProtonFamily, type ProtonLibrary, type SystemDependencies } from '@/desktop/bridge'
-import { handledFailure } from '@/diagnostics/operations'
+import { replyValue, type ProtonFamily, type ProtonLibrary, type SystemDependencies } from '@/desktop/bridge'
+import { diagnosticText, handledFailure } from '@/diagnostics/operations'
 import { formatBytes, jobProgress } from '@/features/downloads/jobs'
-import { localOptions } from '@/features/runtime/proton'
+import { localOptions, releaseAction } from '@/features/runtime/proton'
+import { versionLibraries } from '@/features/runtime/versionLibraries'
 import { useResourceCheckStore } from '@/stores/resourceCheck'
 import { useRuntimeDownload } from './useRuntimeDownload'
 
@@ -19,14 +20,19 @@ type ComponentStatus = SystemDependencies['umu']
 const emit = defineEmits<{ report: [result: { state: RuntimeState, warnings: number }] }>()
 const t = useUiText()
 const desktop = import.meta.client ? window.ssmt4Desktop : undefined
-const proton = desktop?.proton
+const component = versionLibraries.find(library => library.setup)
+const versions = desktop?.versions
+const canImport = component?.actions.includes('import')
+const canRemote = component?.actions.includes('remote')
 const resources = useResourceCheckStore()
-const unavailable = () => t('proton.manager.operationFailed', { kind: 'Proton' })
+const unavailable = () => t('proton.manager.operationFailed', { kind: component?.label ?? '' })
 // 使用独立列表，不挂载会自动读取远程清单的设置页，也不恢复全局队列订阅。
-const local = useVersionList<ProtonLibrary | null>(proton && (() => proton.local()), null, unavailable)
-const catalog = useVersionList<ProtonFamily[] | undefined>(proton?.remote, undefined, unavailable)
+const readLocal = component?.actions.includes('local') && versions ? () => versions.local(component.id) : undefined
+const readRemote = component && canRemote && versions ? (force?: boolean) => versions.remote(component.id, force) : undefined
+const local = useVersionList<ProtonLibrary | null>(readLocal, null, unavailable)
+const catalog = useVersionList<ProtonFamily[] | undefined>(readRemote, undefined, unavailable)
 const { task, error: taskError, pending, tracked, running, enqueue, refresh: refreshTask, resume } =
-  useRuntimeDownload(desktop?.downloads, local.refresh, t)
+  useRuntimeDownload({ bridge: desktop?.downloads, component: component?.actions.includes('install') ? component.id : undefined }, local.refresh, t)
 
 const deferred = ref(false)
 const scanned = ref(false)
@@ -42,13 +48,12 @@ const protonStatus = computed<ComponentStatus>(() => {
   if (!local.data.value || local.error.value) return 'unknown'
   return hasProton.value ? 'available' : 'unavailable'
 })
-const usableFamilies = computed(() => catalog.data.value?.filter(family => family.installable && !family.error) ?? [])
 const failedFamilies = computed(() => catalog.data.value?.filter(family => family.error) ?? [])
 // 安装使用宿主清单的附件标识，与显示名称无关；来源/清单失败时不把旧选项授权给安装。
 const releaseChoices = computed(() => {
-  if (catalog.error.value || local.error.value) return []
-  const installed = new Set(localVersions.value.filter(item => item.managed).map(item => item.id))
-  return usableFamilies.value.flatMap(family => family.versions.filter(release => !installed.has(release.id))
+  if (!component?.actions.includes('install') || catalog.error.value || local.error.value) return []
+  const actions = local.data.value?.releaseActions
+  return (catalog.data.value ?? []).flatMap(family => family.versions.filter(release => releaseAction(family, release.id, actions) === 'install')
     .map(release => ({ ...release, family: family.name }))).sort((a, b) => b.published.localeCompare(a.published))
 })
 const progress = computed(() => task.value ? jobProgress(task.value, t) : undefined)
@@ -74,8 +79,8 @@ const tones = { available: 'badge-success', present: 'badge-warning', unavailabl
 const rows = computed(() => [
   { name: t('onboarding.runtime.resources'), detail: t('onboarding.runtime.resourcesDetail'), status: resourceStatus.value,
     entries: [resources.state?.directory, resourceIndex.value].filter(Boolean) },
-  { name: 'Proton', detail: t('onboarding.runtime.protonDetail'), status: protonStatus.value,
-    entries: localOptions(localVersions.value, t).map(item => item.label) },
+  ...(component ? [{ name: component.label, detail: t('onboarding.runtime.protonDetail'), status: protonStatus.value,
+    entries: localOptions(localVersions.value, t).map(item => item.label) }] : []),
   { name: 'UMU', detail: t('settings.dependencies.umu'), status: umu.value, entries: [] },
 ])
 // 警告按未就绪的组件计数，不把一个组件的多条诊断重复汇总。
@@ -115,15 +120,15 @@ async function refreshLocal() {
 }
 
 async function importProton() {
-  if (!proton || working.value || tracked.value || deferred.value) return
+  if (!component || !canImport || !versions || working.value || tracked.value || deferred.value) return
   importing.value = true
   importError.value = ''
   try {
     // 原生选择器取消时返回空，不清除版本库，也不触发下载。
-    const result = await replyValue(proton.importInstalled(), unavailable())
+    const result = await replyValue(versions.importInstalled(component.id), unavailable())
     if (result) await local.refresh()
   } catch (cause) {
-    importError.value = handledFailure('runtime_change', cause, errorText(cause, unavailable()))
+    importError.value = handledFailure('runtime_change', cause, runtimeFailureText(cause, unavailable(), t))
   } finally {
     importing.value = false
   }
@@ -210,17 +215,17 @@ onMounted(refreshLocal)
         </p>
       </section>
 
-      <section v-if="proton">
+      <section v-if="component && versions">
         <h2>Proton</h2>
         <p v-if="local.error.value || importError" class="runtime-error" role="alert">{{ t(local.error.value || importError) }}</p>
         <p v-else-if="protonStatus === 'unavailable'">{{ t('onboarding.runtime.protonNotDetected') }} {{ t('settings.dependencies.bsdtar') }}</p>
         <p v-for="message in local.data.value?.warnings" :key="message">{{ message }}</p>
         <div class="runtime-actions">
-          <ElButton :disabled="working || tracked" @click="importProton">{{ t('proton.manager.import') }}</ElButton>
-          <ElButton :disabled="working || tracked" @click="catalog.refresh(true)">{{ t('onboarding.runtime.protonCheckOnline') }}</ElButton>
+          <ElButton v-if="canImport" :disabled="working || tracked" @click="importProton">{{ t('proton.manager.import') }}</ElButton>
+          <ElButton v-if="canRemote" :disabled="working || tracked" @click="catalog.refresh(true)">{{ t('onboarding.runtime.protonCheckOnline') }}</ElButton>
         </div>
         <p v-if="catalog.error.value" class="runtime-error" role="alert">{{ t(catalog.error.value) }}</p>
-        <p v-for="family in failedFamilies" :key="family.id" class="runtime-error">{{ family.name }} · {{ family.error }}</p>
+        <p v-for="family in failedFamilies" :key="family.id" class="runtime-error">{{ family.name }} · {{ diagnosticText(family, t) }}</p>
         <p v-if="catalog.data.value && !releaseChoices.length">{{ t('onboarding.runtime.protonNoRelease') }}</p>
         <div v-if="releaseChoices.length" class="runtime-package">
           <label for="runtime-release">{{ t('proton.manager.available') }}</label>
@@ -255,13 +260,13 @@ onMounted(refreshLocal)
       <p v-if="taskError" class="runtime-error" role="alert">{{ t(taskError) }}</p>
       <div class="runtime-actions">
         <ElButton v-if="taskError && tracked" :disabled="pending" @click="refreshTask">{{ t('download.action.retry') }}</ElButton>
-        <ElButton v-if="!deferred && task?.phase === 'paused'" :disabled="pending" @click="resume">{{ t('download.action.resume') }}</ElButton>
+        <ElButton v-if="!deferred && task?.actions?.includes('resume')" :disabled="pending" @click="resume">{{ t('download.action.resume') }}</ElButton>
       </div>
     </section>
   </div>
 </template>
 
-<style scoped src="./document-step.css"></style>
+<style scoped src="./documentStep.css"></style>
 <style scoped>
 /* 徽章不继承设置页作用域，颜色仍随引导所在窗口的明暗偏好切换。 */
 .runtime-step {

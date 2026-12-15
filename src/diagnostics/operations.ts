@@ -1,7 +1,8 @@
+import type { UiTranslator } from '../composables/useUiText'
 import { createLogger, errorDetails, type LogEntry } from './logging.ts'
-import { boundLogFields } from '../shared/log-fields.ts'
+import { boundLogFields } from '../shared/logFields.ts'
 import { diagnosticEvent, type DiagnosticAction } from '../shared/diagnostics/events.ts'
-import { volumeReason } from '../shared/metadata-status.ts'
+import { volumeReason } from '../shared/metadataStatus.ts'
 
 type Subject = Pick<LogEntry, 'gameId' | 'taskId' | 'phase'>
 // 窗口、原生助手用 UUID；后台缓存批次用有界十六进制操作号。
@@ -15,6 +16,17 @@ const polls = new Map<string, { id: string, until: number, cause: string | undef
 // 包装操作和批量详情可以在编号后继续拼接文字；只识别协议约定的完整编号。
 export function diagnosticReference(text: string) {
   return inlineReference.exec(text)?.[1]
+}
+
+// 带局部错误的成功回执已有宿主诊断，展示时无需再次记账。兼容旧的行尾诊断号。
+export function diagnosticText(reason: unknown, t: UiTranslator, label?: string) {
+  const report = receivedFailure(reason)
+  const error = report?.error ?? ''
+  const legacy = diagnosticSuffix.exec(error)
+  const text = label ?? (legacy ? error.slice(0, legacy.index) : error)
+  const id = report?.operationId
+  if (typeof id === 'string' && diagnosticId.test(id)) return text + ' ' + t('dataRecovery.diagnostic', { id })
+  return text + (legacy?.[0] ?? '')
 }
 
 // 普通 HTTP 的开发页面也可使用 getRandomValues，编号不含路径、账户或页面输入。

@@ -16,14 +16,10 @@ pub(super) struct Stored {
     pub(super) expires_at: i64,
 }
 
-fn key(kind: Kind) -> &'static str {
+fn key(kind: Kind) -> String {
     // 开发清单的离线版本与下载链接不能覆盖正式来源的历史归属。
-    let (active, worktree) = match kind {
-        Kind::Proton => ("catalog:proton", "worktree-catalog:proton"),
-        Kind::Dxvk => ("catalog:dxvk", "worktree-catalog:dxvk"),
-        Kind::Vkd3d => ("catalog:vkd3d", "worktree-catalog:vkd3d"),
-    };
-    if crate::development_resources().is_some() { worktree } else { active }
+    let scope = if crate::development_resources().is_some() { "worktree-catalog" } else { "catalog" };
+    format!("{scope}:{}", kind.id())
 }
 
 impl FromSql for Snapshot {
@@ -97,7 +93,7 @@ fn legacy_root() -> io::Result<Option<File>> {
 }
 
 fn migrate(db: &mut Database, parent: &File, kind: Kind) -> io::Result<()> {
-    let Some(directory) = legacy_child(parent, kind.directory())? else {
+    let Some(directory) = legacy_child(parent, kind.id())? else {
         return Ok(());
     };
     // 同类旧读写器共用此锁；
@@ -135,7 +131,7 @@ pub(in crate::server) fn migrate_catalogs(db: &mut Database) -> io::Result<()> {
     let Some(parent) = legacy_root()? else {
         return Ok(());
     };
-    for kind in [Kind::Proton, Kind::Dxvk, Kind::Vkd3d] {
+    for kind in Kind::all()? {
         migrate(db, &parent, kind)?;
     }
     Ok(())

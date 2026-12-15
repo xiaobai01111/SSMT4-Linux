@@ -3,7 +3,7 @@
 use super::{Binding, ImportState, Spec, invalid, layout, manifest, source, store, windows, workspace};
 use crate::server::{
     database::first_column,
-    metadata::{Item, Snapshot},
+    metadata::{self, Delta, Item, Snapshot, personal},
     task_cache,
 };
 use rusqlite::{Connection, params};
@@ -14,6 +14,47 @@ use std::{fs::File, io, path::Path};
 // 用独立的业务类型保持恢复可选；同一游戏的重新绑定不会产生另一条可信键。
 pub(crate) const KIND: &str = "game_directory_imports";
 const VERSION: u32 = 1;
+
+// 入口和已有自定义主程序同事务提交，恢复库也必须一并核对这两行。
+#[derive(Default)]
+pub(super) struct Pending {
+    change: Option<String>,
+    profile: bool,
+}
+
+impl Pending {
+    pub(super) fn binding(change: Option<String>) -> Self {
+        Self { change, profile: false }
+    }
+
+    pub(super) fn prepare(
+        (db, game): (&Connection, &str),
+        (before, after): (Option<&Value>, &Value),
+        profile: Option<&Value>,
+    ) -> io::Result<Self> {
+        let Some(old) = profile else {
+            return metadata::prepare_change((KIND, game), before, Some(after)).map(Self::binding);
+        };
+        let binding = Delta { kind: KIND, key: game, before, after: Some(after) };
+        let current = personal::profile_value(db, game)?;
+        let update = Delta { kind: personal::PROFILE, key: game, before: Some(old), after: current.as_ref() };
+        Ok(Self { change: metadata::prepare_batch(&[binding, update])?, profile: true })
+    }
+
+    pub(super) fn confirm(self, db: &Connection, game: &str) -> io::Result<()> {
+        if self.change.is_none() {
+            return Ok(());
+        }
+        // 只回读本次更动的个人配置，普通导入不依赖其他恢复凭据。
+        let actual = read_value(db, game).map_err(metadata::unprotected)?;
+        let binding = (KIND, game, actual.as_ref());
+        if !self.profile {
+            return metadata::finish(self.change, actual.as_ref());
+        }
+        let profile = personal::profile_value(db, game).map_err(metadata::unprotected)?;
+        metadata::finish_batch(self.change, &[binding, (personal::PROFILE, game, profile.as_ref())])
+    }
+}
 
 // 报告的理由字段传语义键；普通操作仍有稳定业务码和可读的原生文案。
 pub(crate) fn reason_key(error: &io::Error) -> Option<&'static str> {
@@ -57,6 +98,7 @@ fn shape(game: &str, binding: &Binding) -> io::Result<()> {
         root: &binding.root,
         channel: &binding.channel,
         entry: &binding.entry,
+        explicit_entry: false,
         launcher: binding.launcher.as_ref(),
         associated: binding.associated().then_some(binding.job_id),
     };
@@ -173,7 +215,7 @@ fn verify_launcher((data, root): (&Path, &Path), game: &str, binding: &Binding) 
 fn verify_restore(data: &Path, game: &str, binding: &Binding) -> io::Result<()> {
     // 已登记非空入口必须可读；只有原本省略入口的关联可以不提供游戏 EXE。
     let directory = verify_binding(data, game, binding)?;
-    source::entry_state(&directory, &binding.entry).require_ready()
+    super::entry::stored(&directory, &binding.entry).require_ready()
 }
 
 pub(crate) fn preflight(data: &Path, item: &Item) -> io::Result<()> {

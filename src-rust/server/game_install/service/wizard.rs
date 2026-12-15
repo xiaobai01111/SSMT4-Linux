@@ -9,7 +9,7 @@ impl Service {
         let state = self.lock()?;
         state.require_open()?;
         let slot = state.slot(id)?;
-        if slot.record.phase != "awaiting_installer" {
+        if slot.record.phase != super::Control::AWAITING_INSTALLER {
             return Err(io::Error::other("游戏不在等待确认安装器的阶段"));
         }
         slot.attached(&self.root)?;

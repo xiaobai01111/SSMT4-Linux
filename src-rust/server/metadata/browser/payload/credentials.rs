@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use url::Url;
 
 /// 文本字段可能嵌入而非等于 URL，例如启动参数中的下载地址。
-pub(super) fn has_auth_url(value: &str) -> bool {
+pub(in crate::server::metadata::browser) fn has_auth_url(value: &str) -> bool {
     static URLS: LazyLock<regex::Regex> =
         LazyLock::new(|| regex::Regex::new(r#"(?i)[a-z][a-z0-9+.-]*://[^\s'"<>]+"#).expect("固定 URL 正则"));
     URLS.find_iter(value).any(|found| url_has_credentials(found.as_str()))

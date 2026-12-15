@@ -89,7 +89,7 @@ fn fingerprint(sources: &[u8], arch: &str) -> String {
 fn lock_kind(kind: Kind) -> io::Result<File> {
     let dirs = UserDirs::current()?;
     let locks = task_cache::child(&dirs.open_config_root()?, ".catalog-locks".as_ref())?;
-    let lock = task_cache::child(&locks, kind.directory().as_ref())?;
+    let lock = task_cache::child(&locks, kind.id().as_ref())?;
     lock.lock()?;
     Ok(lock)
 }
@@ -136,16 +136,16 @@ impl Cache {
             UserDirs::current()?.open_data_dir()?;
         }
         let lock = lock_kind(kind)?;
-        let manifest = format!("{}/sources.toml", kind.config());
+        let manifest = kind.source();
         let store = Store::for_user()?;
-        let sources = store.contents(&manifest)?;
+        let sources = store.contents(manifest)?;
         let arch = rustix::system::uname().machine().to_string_lossy().into_owned();
         let fingerprint = fingerprint(&sources, &arch);
         // 释放资源根锁后再检查旧缓存，避免旧进程持旧缓存锁并等待资源根。
         let saved = Stored::load(&mut store.into_database(), kind)?
             .filter(|row| row.snapshot.fingerprint == fingerprint)
             .unwrap_or_else(|| Stored { snapshot: Snapshot { fingerprint, catalog: None, links: HashMap::new() }, expires_at: 0 });
-        Ok(Self { saved, kind, _lock: lock, _layout: layout, manifest, sources, arch })
+        Ok(Self { saved, kind, _lock: lock, _layout: layout, manifest: manifest.into(), sources, arch })
     }
 
     // 到期后必须回源；只有失败的刷新可以沿用原快照，读取不延长过期时间。

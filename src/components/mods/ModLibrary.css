@@ -1,0 +1,102 @@
+/* 三个来源共享同一套卡片和列表尺寸。视图切换只重排已有节点和封面。 */
+.toolbar, .batch-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: .6rem;
+  margin-block: 0 1.25rem;
+}
+.toolbar-search {
+  flex: 0 1 15rem;
+  min-inline-size: 0;
+  min-height: 2.25rem;
+  background: var(--appearance-card);
+  border-color: var(--appearance-border);
+}
+.category-filter {
+  background-color: var(--appearance-card);
+  border-color: var(--appearance-border);
+  width: 10.5rem;
+  min-height: 2.25rem;
+  font-size: .85rem;
+  text-overflow: ellipsis;
+}
+.toolbar-search svg { width: 1.05rem; height: 1.05rem; flex: none; }
+.toolbar-search input { min-width: 0; width: 100%; }
+.mod-list {
+  display: grid;
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  gap: .6rem;
+}
+.mod-list[data-layout=grid] {
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 14.25rem), 1fr));
+  gap: 1rem;
+}
+.mod-row {
+  position: relative;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: .75rem;
+  padding: .625rem .9rem;
+  min-width: 0;
+  border: 1px solid var(--appearance-border);
+  border-radius: var(--radius-box);
+  background: var(--appearance-card);
+}
+.mod-row:hover, .mod-row:focus-within {
+  border-color: color-mix(in srgb, var(--appearance-accent) 45%, var(--appearance-border));
+}
+.mod-row .artwork {
+  display: grid;
+  place-items: center;
+  width: 5rem;
+  height: 3.5rem;
+  padding: 0;
+  overflow: hidden;
+  color: var(--appearance-muted);
+  border-radius: var(--radius-field);
+  border: 0;
+  background: var(--color-base-200);
+}
+.artwork svg { width: 1.55rem; height: 1.55rem; }
+.artwork img { width: 100%; height: 100%; object-fit: cover; }
+.identity { min-width: 0; }
+.mod-name, .mod-meta, .mod-path {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.mod-name { font-size: .95rem; line-height: 1.5; }
+.mod-meta, .mod-path { margin: .2rem 0 0; font-size: .78rem; color: var(--appearance-muted); }
+[data-layout=grid] .mod-row {
+  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-rows: auto 1fr;
+  padding: 0 0 .7rem;
+  gap: .7rem .4rem;
+}
+[data-layout=grid] .artwork {
+  grid-column: 1 / -1;
+  width: 100%;
+  height: auto;
+  aspect-ratio: 2.05;
+  border-radius: calc(var(--radius-box) - 1px) calc(var(--radius-box) - 1px) 0 0;
+}
+[data-layout=grid] .identity { margin-inline-start: .9rem; }
+[data-layout=grid] .row-actions { margin-inline-end: .9rem; }
+[data-layout=grid] .mod-meta:not(:empty) + .mod-path { display: none; }
+[data-layout=list] .row-actions { display: flex; gap: .8rem; align-items: center; }
+@container (max-width: 40rem) {
+  .toolbar-search { flex: 1 1 11rem; }
+  .category-filter { flex: 1 1 10rem; }
+  [data-layout=list] .mod-row { gap: .5rem; padding: .5rem; }
+  [data-layout=list] .artwork { width: 2.6rem; height: 2.6rem; }
+  [data-layout=list] .row-actions { gap: .3rem; }
+}
+@container (max-width: 24rem) {
+  .mod-list[data-layout=grid] { grid-template-columns: minmax(0, 1fr); }
+  [data-layout=list] .row-actions { display: grid; }
+}

@@ -2,10 +2,11 @@ import { diagnosticSuffix, handledFailure, pollRecovered } from '@/diagnostics/o
 import { defineStore } from 'pinia'
 import { computed, ref, shallowReactive, shallowRef } from 'vue'
 import { useUiText } from '@/composables/useUiText'
-import { errorText, replyValue, type DownloadControl, type DownloadJob, type DownloadPage, type ProtonReply, type VersionKind } from '@/desktop/bridge'
+import { errorText, replyValue, type DownloadControl, type DownloadJob, type DownloadPage, type ProtonReply, type RemoteModTarget, type VersionKind } from '@/desktop/bridge'
 import { downloadFailureText } from '@/features/downloads/notices'
 import { showNotification, type FeedbackHandle } from '@/features/feedback/notifications'
 import { activeDownloadJob } from '@/features/downloads/jobs'
+import { versionLibrary } from '@/features/runtime/versionLibraries'
 import { useDownloadLedger } from '@/stores/downloads/downloadLedger'
 
 type Downloads = NonNullable<Window['ssmt4Desktop']>['downloads']
@@ -13,6 +14,11 @@ type CommandOptions = { submitted?: boolean, unavailable?: string }
 const readError = 'download.failure.read'
 const changeError = 'download.failure.change'
 const clearError = 'download.history.clearFailed'
+
+// 同一附件的点击共享界面忙碌状态。仅用公开选择项，实际入队去重由宿主事务保证。
+function remoteKey({ game, task, workspace, provider, item, file }: RemoteModTarget) {
+  return JSON.stringify([game, task, workspace, provider, item, file])
+}
 
 async function readSnapshot(bridge: Downloads, missing: Set<string>, unavailable: string) {
   const rows: DownloadJob[] = []
@@ -156,9 +162,10 @@ export const useVersionJobsStore = defineStore('version-jobs', () => {
     }
   }
 
-  function isSubmitted(kind: VersionKind | 'migoto', releaseId: string) {
-    if (submitting.has(`${kind}:${releaseId}`)) return true
-    return ledger.active.value.some(job => job.kind === kind && job.releaseId === releaseId)
+  // 任务回执与正在提交的键一律使用持久类别，公共组件 ID 只发送给原生入口。
+  function isSubmitted(storage: string, releaseId: string) {
+    if (submitting.has(`${storage}:${releaseId}`)) return true
+    return ledger.active.value.some(job => job.kind === storage && 'releaseId' in job && job.releaseId === releaseId)
   }
 
   function submit(key: string, send: (bridge: Downloads) => Promise<ProtonReply<DownloadJob>>, unavailable?: string) {
@@ -169,21 +176,24 @@ export const useVersionJobsStore = defineStore('version-jobs', () => {
   }
 
   function enqueue(kind: VersionKind, releaseId: string) {
-    if (!isSubmitted(kind, releaseId)) return submit(`${kind}:${releaseId}`, bridge => bridge.enqueue(kind, releaseId))
+    const component = versionLibrary(kind)
+    if (component && !isSubmitted(component.storage, releaseId)) {
+      return submit(`${component.storage}:${releaseId}`, bridge => bridge.enqueue(kind, releaseId))
+    }
   }
 
-  function enqueueMigoto(source: string, version: string) {
+  function enqueueLoaderRelease(source: string, version: string) {
     const releaseId = `${source}:${version}`
     if (!isSubmitted('migoto', releaseId)) {
-      return submit(`migoto:${releaseId}`, bridge => bridge.enqueueMigoto(source, version), 'migoto.download.failed')
+      return submit(`migoto:${releaseId}`, bridge => bridge.enqueueLoaderRelease(source, version), 'migoto.download.failed')
     }
   }
 
   function enqueueRemoteMod(...args: Parameters<Downloads['enqueueRemoteMod']>) {
-    const [game, task, provider, item, file] = args
-    const releaseId = `${game}:${task}:${provider}:${item}:${file}`
-    const key = `remoteMod:${releaseId}`
-    const active = ledger.active.value.find(job => job.kind === 'remoteMod' && job.releaseId === releaseId)
+    const [game, task, workspace, provider, item, file] = args
+    const key = remoteKey({ game, task, workspace, provider, item, file })
+    const active = ledger.active.value.find(job => job.kind === 'remoteMod' && 'remoteMod' in job
+      && job.remoteMod && remoteKey(job.remoteMod) === key)
     // 密钥与临时许可不参与去重，也不能进入可枚举的 Pinia 状态。
     if (active || submitting.has(key)) return active
     if (!host) return void showNotification('error', t('download.title'), t('mods.remote.downloadFailed'))
@@ -282,7 +292,7 @@ export const useVersionJobsStore = defineStore('version-jobs', () => {
     active: ledger.active, history: ledger.history, historyCursor: ledger.historyCursor, completed: ledger.completed,
     migotoPublications: ledger.migotoPublications,
     enqueueRemoteMod, completedRemoteMods: ledger.completedRemoteMods,
-    pending, loading, refresh, setVisible, loadMore: () => observe(true), control, enqueue, enqueueMigoto, isSubmitted,
+    pending, loading, refresh, setVisible, loadMore: () => observe(true), control, enqueue, enqueueLoaderRelease, isSubmitted,
     enqueueGame, enqueueLauncherInstaller, confirmInstaller, clearHistory, clearingHistory, canClearHistory, restore, stop,
   }
 })

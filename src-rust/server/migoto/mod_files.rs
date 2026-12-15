@@ -18,7 +18,10 @@ const SECTIONS: &[&str] =
 
 pub(super) fn excluded(name: &str) -> bool {
     // 不把导入器主配置、文件管理器配置或上游排除项识别为独立包。
-    name.starts_with('.') || starts_with(name, "disabled") || ["d3dx.ini", "desktop.ini"].iter().any(|ini| name.eq_ignore_ascii_case(ini))
+    name.starts_with('.')
+        || name.to_ascii_lowercase().ends_with(".disable")
+        || starts_with(name, "disabled")
+        || ["d3dx.ini", "desktop.ini"].iter().any(|ini| name.eq_ignore_ascii_case(ini))
 }
 
 fn starts_with(name: &str, prefix: &str) -> bool {

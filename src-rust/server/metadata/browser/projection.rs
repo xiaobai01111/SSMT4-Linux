@@ -7,6 +7,7 @@ use super::{
 };
 use crate::server::metadata::{Item, Snapshot, fixed::Store, sql};
 use rusqlite::{Row, params};
+use serde_json::{Value, json};
 use std::io;
 
 pub(super) struct Projection<'a> {
@@ -135,4 +136,44 @@ fn index_key(row: &Row<'_>) -> rusqlite::Result<(String, String)> {
     let kind = row.get(0)?;
     let key = row.get(1)?;
     Ok((kind, key))
+}
+
+// 桌面观测只接收当前来源的授权和提示，不把完整恢复报告或其他档案的条目传给窗口。
+pub(super) fn window_receipt(startup: bool, report: &Value) -> Value {
+    let restricted = report["profileNeedsRecovery"] == true;
+    let mut reply = json!({"mode":if restricted{"recovery"}else{"normal"}});
+    // 仅首轮握手能要求关闭当前窗口并使用隔离档案；后续读数只更新报告。
+    if startup && restricted {
+        reply["restart"] = json!(true);
+    }
+    // 其他业务域的差异只提醒用户，不触发当前 Chromium 档案隔离。
+    if !restricted && report["mode"] == "recovery" {
+        reply["needsAttention"] = json!(true);
+    }
+    // 首轮握手沿用完整报告的复查资格，已要求切换档案的窗口不能再发起后台检查。
+    if startup && !restricted && report["resourcePending"] == true {
+        reply["resourcePending"] = json!(true);
+    }
+    reply
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    #[test]
+    fn separates_local_recovery_and_startup_resource_contention() {
+        let report = json!({"mode":"normal","resourcePending":true,"private":"private"});
+        // 启动后复查不重复建立资源轮询，私有字段永不进入回执。
+        assert_eq!(window_receipt(true, &report), json!({"mode":"normal","resourcePending":true}));
+        assert_eq!(window_receipt(false, &report), json!({"mode":"normal"}));
+        // 真实异常仅提醒，不进行后台重试；档案隔离则优先重启。
+        let blocked = json!({"mode":"recovery","resourcePending":false});
+        let isolated = json!({"mode":"recovery","profileNeedsRecovery":true,"resourcePending":true});
+        for startup in [true, false] {
+            assert_eq!(window_receipt(startup, &blocked), json!({"mode":"normal","needsAttention":true}));
+            let expected = if startup { json!({"mode":"recovery","restart":true}) } else { json!({"mode":"recovery"}) };
+            assert_eq!(window_receipt(startup, &isolated), expected);
+        }
+    }
 }

@@ -12,26 +12,29 @@ export const older: ProtonRelease = { id: 'ge.1.10', version: 'GE-Proton 1', sou
 // 使用带时区的发布时间，避免测试依赖运行机器的本地日期。
 export const latest: ProtonRelease = { ...older, id: 'ge.2.20', version: 'GE-Proton 2', prerelease: true,
   published: '2026-01-01T22:00:00-05:00', size: 2 * 1024 ** 2 }
-export const ge: ProtonFamily = { id: 'ge', name: 'GE-Proton', versions: [older, latest], installable: true, error: null }
+export const ge: ProtonFamily = { id: 'ge', name: 'GE-Proton', versions: [older, latest], installable: true, error: null,
+  releaseActions: { [older.id]: 'install', [latest.id]: 'install' } }
 
 // 已安装的身份来自受管附件回执，不用显示名或绝对目录推算。
 export function installed(release = older): LocalProton {
   return { id: release.id, version: release.version, path: '/library/' + release.id, source: release.source,
-    family: ge.name, familyId: ge.id, arch: release.arch, packageType: 'binary', managed: true }
+    family: ge.name, familyId: ge.id, arch: release.arch, packageType: 'binary', managed: true, canRemove: true }
 }
 
 export function library(...versions: LocalProton[]) {
-  return { directory: '/library', warnings: [], versions }
+  // 模拟本次扫描的独立回执，不让同名外部工具占用远程附件。
+  const releaseActions = Object.fromEntries(versions.filter(item => item.managed).map(item => [item.id, 'installed' as const]))
+  return { directory: '/library', warnings: [], versions, releaseActions }
 }
 
 // 回执与请求拒绝的 null 不同：无结果的成功修改仍有 value。
 export function protonBridge() {
   return {
-    remote: vi.fn<Desktop['proton']['remote']>().mockResolvedValue({ value: [ge] }),
-    local: vi.fn<Desktop['proton']['local']>().mockResolvedValue({ value: library(installed()) }),
-    remove: vi.fn<Desktop['proton']['remove']>().mockResolvedValue({ value: null }),
-    importInstalled: vi.fn<Desktop['proton']['importInstalled']>().mockResolvedValue({ value: null }),
-    forget: vi.fn<Desktop['proton']['forget']>().mockResolvedValue({ value: null }),
+    remote: vi.fn<Desktop['versions']['remote']>().mockResolvedValue({ value: [ge] }),
+    local: vi.fn<Desktop['versions']['local']>().mockResolvedValue({ value: library(installed()) }),
+    remove: vi.fn<Desktop['versions']['remove']>().mockResolvedValue({ value: null }),
+    importInstalled: vi.fn<Desktop['versions']['importInstalled']>().mockResolvedValue({ value: null }),
+    forget: vi.fn<Desktop['versions']['forget']>().mockResolvedValue({ value: null }),
   }
 }
 

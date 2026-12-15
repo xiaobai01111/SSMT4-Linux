@@ -22,11 +22,17 @@ impl Service {
         // 发布前重查队列；上面的资源校验不阻塞同一宿主的其他任务。
         let mut state = self.idle_import(game)?;
         let db = state.receipts.connection().map_err(io::Error::other)?;
-        imports::bind(
-            db,
-            &self.root,
-            imports::Spec { game, folder: &folder, root, channel: selection.0, entry: &entry, launcher: launcher.as_ref(), associated },
-        )?;
+        let spec = imports::Spec {
+            game,
+            folder: &folder,
+            root,
+            channel: selection.0,
+            entry: &entry,
+            explicit_entry: !selection.1.is_empty(),
+            launcher: launcher.as_ref(),
+            associated,
+        };
+        imports::bind(db, &self.root, spec)?;
         self.queue_update_retirement(&mut state);
         Ok(())
     }

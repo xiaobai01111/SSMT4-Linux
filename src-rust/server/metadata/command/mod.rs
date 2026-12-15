@@ -33,10 +33,20 @@ fn dispatch(parts: &[&str], input: impl Read) -> io::Result<Value> {
     match parts {
         ["diagnostic-report"] => diagnostic_report::preview(),
         ["export-report"] => diagnostic_report::export(input),
-        ["portable-export"] => portable_settings::export(),
-        [action @ ("portable-inspect" | "portable-preview")] => portable_settings::inspect(input, *action == "portable-preview"),
-        ["portable-restore"] => portable_settings::restore(input),
+        ["diagnostic-preview"] => diagnostic_report::window_preview(),
+        ["diagnostic-save"] => diagnostic_report::window_save(input),
+        [action] if action.starts_with("portable-") => portable(action, input),
         _ => recovery(parts, input),
+    }
+}
+
+// 便携设置的命令行接口保持原样，桌面请求由独立的操作白名单校验。
+fn portable(action: &str, input: impl Read) -> io::Result<Value> {
+    match action {
+        "portable-export" => portable_settings::export(),
+        "portable-inspect" | "portable-preview" => portable_settings::inspect(input, action == "portable-preview"),
+        "portable-restore" => portable_settings::restore(input),
+        _ => portable_settings::desktop::handle(action, input),
     }
 }
 
@@ -79,6 +89,10 @@ fn migrate_volume(uuid: &str) -> io::Result<Value> {
 }
 
 fn inspect(parts: &[&str]) -> io::Result<Value> {
+    // 重启只读取当下待办，不能用页面此前持有的状态回执直接触发。
+    if parts == ["restart"] {
+        return status().map(locations::restart_reply);
+    }
     match parts {
         ["status"] => status(),
         ["check", flags @ ..] => check(browser_available(flags)?),

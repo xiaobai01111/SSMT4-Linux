@@ -9,7 +9,7 @@ import notesFile from '../../../.version?raw'
 type VersionBridge = NonNullable<Window['ssmt4Desktop']>['versionCheck']
 type VersionReply = Awaited<ReturnType<VersionBridge>>
 // 来源位置来自完整宿主列表，失败镜像也要占一个原始位置。
-const fresh: ProgramVersions = { local: '1.0.0', build: '1.0.0-bace014', configuration: '/data/version.toml', sources: [
+const fresh: ProgramVersions = { local: '1.0.0', build: '1.0.0-bace014', configuration: '/data/version.toml', recommendedIndex: 1, sources: [
   { name: 'Mirror', release: { error: 'Mirror did not respond' } },
   { name: 'Official', release: { status: 'update', tag: 'v2.0.0' } },
   { name: 'Secondary', release: { status: 'update', tag: 'v3.0.0' } },
@@ -19,7 +19,7 @@ async function mountVersions(versionCheck: VersionBridge) {
   return (await mountSurface(VersionCheckSettings, { globals: { ssmt4Desktop: { versionCheck } } })).root
 }
 
-test('优先展示首个确定的发布版本，系统浏览器打开原始来源位置', async () => {
+test('按宿主推荐展示发布版本，系统浏览器打开原始来源位置', async () => {
   const report = Promise.withResolvers<VersionReply>()
   const versionCheck = vi.fn<VersionBridge>().mockReturnValueOnce(report.promise)
     .mockResolvedValueOnce({ opened: false }).mockResolvedValueOnce({ opened: true })
@@ -28,9 +28,9 @@ test('优先展示首个确定的发布版本，系统浏览器打开原始来�
   expect(button(root, '正在读取…').disabled).toBe(true)
   expect(readText(root, '.stat-value')).toEqual(['—', '—'])
 
-  // 失败、空列表和预发布都占用原始位置，不得盖过首个正式版结果。
-  report.resolve({ report: { ...fresh, sources: [
-    { name: 'Empty', release: { status: 'unavailable' } },
+  // 首个正式来源的镜像尚未同步，页面不能据此覆盖宿主推荐的更新。
+  report.resolve({ report: { ...fresh, recommendedIndex: 3, sources: [
+    { name: 'Current', release: { status: 'current', tag: 'v1.0.0' } },
     { name: 'Preview', release: { status: 'prerelease_only', tag: 'v4.0.0-alpha' } },
     ...fresh.sources,
   ] } })
@@ -48,10 +48,10 @@ test('优先展示首个确定的发布版本，系统浏览器打开原始来�
 })
 
 test('确认无发布和仅有预发布均不是更新，预发布栏保留原标签', async () => {
-  const local: ProgramVersions = { ...fresh, local: '1.0.0', sources: [{ name: 'Official' }] }
-  const empty: ProgramVersions = { ...local, sources: [{ name: 'Mirror', release: { status: 'unavailable' } }] }
+  const local: ProgramVersions = { ...fresh, recommendedIndex: undefined, sources: [{ name: 'Official' }] }
+  const empty: ProgramVersions = { ...local, recommendedIndex: 0, sources: [{ name: 'Mirror', release: { status: 'unavailable' } }] }
   const versionCheck = vi.fn<VersionBridge>().mockResolvedValueOnce({ report: local })
-    .mockResolvedValueOnce({ report: empty }).mockResolvedValueOnce({ report: { ...empty, sources: [
+    .mockResolvedValueOnce({ report: empty }).mockResolvedValueOnce({ report: { ...empty, recommendedIndex: 1, sources: [
       ...empty.sources, { name: 'Official', release: { status: 'prerelease_only', tag: 'v1.0.0-alpha' } },
     ] } })
   const root = await mountVersions(versionCheck)
@@ -79,14 +79,14 @@ test('确认无发布和仅有预发布均不是更新，预发布栏保留原�
 })
 
 test('可恢复的发布源错误重试原动作；检查完后无更新时移除发布页按钮', async () => {
-  const allFailed = { ...fresh, sources: [{ name: 'Mirror', release: { error: 'Source connection failed' } }] }
-  const current: ProgramVersions = { ...fresh, local: 'v2.0.0',
+  const allFailed = { ...fresh, recommendedIndex: 0, sources: [{ name: 'Mirror', release: { error: 'Source connection failed', operationId: '4-2-a' } }] }
+  const current: ProgramVersions = { ...fresh, recommendedIndex: 0, local: 'v2.0.0',
     sources: [{ name: 'Official', release: { status: 'current', tag: 'v2.0.0' } }] }
   const versionCheck = vi.fn<VersionBridge>().mockResolvedValueOnce({ report: allFailed })
     .mockResolvedValueOnce({ report: fresh }).mockResolvedValueOnce(null)
     .mockResolvedValueOnce({ report: current })
   const root = await mountVersions(versionCheck)
-  const readError = 'Source connection failed'
+  const readError = 'Source connection failed [诊断 4-2-a]'
   await vi.waitFor(() => expect(notice(readError)).toBeDefined())
   // 所有来源都失败时仍保留本地版本，但不能给出可信的最新版本。
   expect(readText(root, '.stat-value')).toEqual(['1.0.0', '—'])
@@ -108,7 +108,7 @@ test('可恢复的发布源错误重试原动作；检查完后无更新时移�
 })
 
 test('空发布源与宿主拒绝是不同反馈，重试后重新读取版本', async () => {
-  const versionCheck = vi.fn<VersionBridge>().mockResolvedValueOnce({ report: { ...fresh, sources: [] } })
+  const versionCheck = vi.fn<VersionBridge>().mockResolvedValueOnce({ report: { ...fresh, recommendedIndex: undefined, sources: [] } })
     .mockResolvedValueOnce({ error: 'expired cached comparison', errorCode: 'VERSION_CHECK_REQUIRED', operationId: '4-2-a' })
     .mockResolvedValueOnce({}).mockResolvedValueOnce({ report: fresh })
   const root = await mountVersions(versionCheck)
@@ -149,9 +149,9 @@ test('桥接拒绝时保留本地版本与宿主诊断，仍可重新检测', as
 
 test('工作树版本检测显示本地比较结果，不提供发布页入口', async () => {
   const checkout: ProgramVersions = { ...fresh, configuration: '/checkout/.version',
-    worktree: true, sources: [{ name: 'SSMT4-Linux' }] }
+    worktree: true, recommendedIndex: undefined, sources: [{ name: 'SSMT4-Linux' }] }
   const versionCheck = vi.fn<VersionBridge>().mockResolvedValueOnce({ report: checkout })
-    .mockResolvedValueOnce({ report: { ...checkout,
+    .mockResolvedValueOnce({ report: { ...checkout, recommendedIndex: 0,
       sources: [{ name: 'SSMT4-Linux', release: { tag: '2.0.0', status: 'update' } }],
     } })
   const root = await mountVersions(versionCheck)
@@ -166,11 +166,11 @@ test('工作树版本检测显示本地比较结果，不提供发布页入口',
 })
 
 test('明确开启开发版后才在线检查；切回时撤销旧发布页，不自动联网', async () => {
-  const checkout: ProgramVersions = { ...fresh, worktree: true, sources: [{ name: 'Local' }] }
+  const checkout: ProgramVersions = { ...fresh, worktree: true, recommendedIndex: undefined, sources: [{ name: 'Local' }] }
   const set = vi.fn(async (_key: string, includePrereleases: boolean) => ({ ...defaults, includePrereleases }))
   const opened = Promise.withResolvers<VersionReply>()
   const versionCheck = vi.fn<VersionBridge>().mockImplementation(async action => action === 'check-preview'
-    ? { report: { ...checkout, includePrereleases: true, sources: [
+    ? { report: { ...checkout, recommendedIndex: 1, includePrereleases: true, sources: [
       { name: 'Mirror', release: { status: 'current', tag: 'v1.0.0' } },
       { name: 'Official', release: { status: 'update', tag: 'v1.1.0-rc.2', prerelease: true } },
     ] } } : action === 'open' ? opened.promise : { report: checkout })

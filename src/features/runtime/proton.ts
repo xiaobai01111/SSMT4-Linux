@@ -1,5 +1,5 @@
 import type { UiTranslator } from '@/composables/useUiText'
-import type { LocalProton, ProtonFamily } from '@/desktop/bridge'
+import type { LocalProton, ProtonFamily, ProtonLibrary } from '@/desktop/bridge'
 
 export interface ProtonGroup {
   id: string
@@ -36,14 +36,10 @@ export function groupProtonVersions(families: ProtonFamily[], versions: LocalPro
   return [...groups.values()]
 }
 
-// 以下只判断资源是否允许操作；请求在途、库锁与查询错误由页面单独处理。
-export function canInstallRelease(family: ProtonFamily | undefined, id: string | undefined, installed: ReadonlySet<string>) {
-  return Boolean(family?.installable && !family.error && id && !installed.has(id))
-}
-
-export function canRemoveLocal(item: LocalProton | undefined) {
-  // 缺入口或旧包是源码不影响所有权；missing 表示原生端不能核实目录和收据。
-  return Boolean(item?.managed && !item.missing)
+// 两个列表独立刷新。优先显示本地登记的操作状态，缺少本地回执时不开放安装。
+export function releaseAction(family: ProtonFamily | undefined, id: string, local: ProtonLibrary['releaseActions']) {
+  if (!local) return
+  return Object.hasOwn(local, id) ? local[id] : family?.releaseActions?.[id]
 }
 
 export function localOptions(versions: LocalProton[], t: UiTranslator) {

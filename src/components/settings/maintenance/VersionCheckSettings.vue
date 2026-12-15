@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { handledFailure } from '@/diagnostics/operations'
+import { diagnosticText, handledFailure } from '@/diagnostics/operations'
 import { showNotification, type FeedbackType } from '@/features/feedback/notifications'
 import 'daisyui/components/button.css'
 import 'daisyui/components/card.css'
@@ -9,7 +9,6 @@ import AppIcon from '@/components/icons/AppIcon.vue'
 import { usePreferencesStore } from '@/stores/preferences'
 import 'daisyui/components/toggle.css'
 import type { ProgramVersions } from '@/desktop/bridge'
-import { selectVersionRelease } from '@/desktop/version-check'
 import notesFile from '../../../../.version?raw'
 
 type ReleaseStatus = NonNullable<NonNullable<ProgramVersions['sources'][number]['release']>['status']>
@@ -38,25 +37,30 @@ useFeedbackNotice(() => failure.value ? {
   action: { label: t('resource.retry'), run: () => failure.value && run(failure.value.action), disabled: () => busy.value },
 } : undefined)
 
-const pick = computed(() => selectVersionRelease(report.value?.sources ?? [], report.value?.includePrereleases))
+const release = computed(() => {
+  const index = report.value?.recommendedIndex
+  return index === undefined ? undefined : report.value?.sources[index]?.release
+})
 const offlineWorktree = computed(() => report.value?.worktree && !report.value.includePrereleases)
 const candidateLabel = computed(() => {
   if (offlineWorktree.value && !preferences.values.includePrereleases) return 'resource.versions.worktree.latest'
-  return pick.value.release?.prerelease || pick.value.release?.status === 'prerelease_only'
+  return release.value?.prerelease || release.value?.status === 'prerelease_only'
     ? 'resource.versions.prerelease' : 'resource.versions.latest'
 })
 function publishReport(action: CheckAction, result: ProgramVersions) {
   report.value = result
-  const release = pick.value.release
-  if (release?.status) {
-    const [label, type, worktreeLabel] = labels[release.status]
-    const key = release.prerelease && release.status === 'update' ? 'resource.versions.previewUpdate'
+  const candidate = release.value
+  if (candidate?.status) {
+    const [label, type, worktreeLabel] = labels[candidate.status]
+    const key = candidate.prerelease && candidate.status === 'update' ? 'resource.versions.previewUpdate'
       : offlineWorktree.value && worktreeLabel ? worktreeLabel : label
-    showNotification(type, t('resource.versions.title'), t(key, release.tag ? { tag: release.tag } : undefined))
-  } else if (release?.error) {
-    failure.value = { text: release.error, action }
+    showNotification(type, t('resource.versions.title'), t(key, candidate.tag ? { tag: candidate.tag } : undefined))
+  } else if (candidate?.error) {
+    failure.value = { text: diagnosticText(candidate, t), action }
   } else if (!result.sources.length) {
     showNotification('warning', t('resource.versions.title'), t('resource.versions.noSources'))
+  } else if (action === 'check') {
+    failure.value = { text: t('resource.versions.operationFailed'), action }
   }
 }
 
@@ -135,11 +139,11 @@ onMounted(() => {
           </div>
           <div class="stat">
             <div class="stat-title">{{ t(candidateLabel) }}</div>
-            <div class="stat-value"><bdi>{{ pick.release?.tag ?? '—' }}</bdi></div>
+            <div class="stat-value"><bdi>{{ release?.tag ?? '—' }}</bdi></div>
           </div>
         </div>
-        <div v-if="!offlineWorktree && !failure && pick.release?.status === 'update'" class="card-actions">
-          <button type="button" class="btn btn-sm btn-primary" :disabled="busy || preferences.busy" @click="run('open', pick.index)">
+        <div v-if="!offlineWorktree && !failure && release?.status === 'update'" class="card-actions">
+          <button type="button" class="btn btn-sm btn-primary" :disabled="busy || preferences.busy" @click="run('open', report?.recommendedIndex)">
             <AppIcon name="external" />{{ t('resource.versions.openRelease') }}
           </button>
         </div>

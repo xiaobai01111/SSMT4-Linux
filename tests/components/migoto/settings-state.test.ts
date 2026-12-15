@@ -19,7 +19,7 @@ test('读取失败后可重试；缺少来源登记时引导用户同步资源',
   const pending = Promise.withResolvers<IpcFailure>()
   const migoto = desktopMigoto({ ...snapshot, importers: [] })
   migoto.read.mockReturnValueOnce(pending.promise)
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto } } })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto } } })
 
   // 首次读取没有可用的宿主快照，不能显示看似可操作的默认配置。
   expect(root.textContent).toContain(t('migoto.loading'))
@@ -45,7 +45,7 @@ test('全局开关等待宿主确认，同步范围不符时保持原状态', as
   const pending = Promise.withResolvers<MigotoSnapshot>(), closing = Promise.withResolvers<MigotoSnapshot>()
   const migoto = desktopMigoto(disabled)
   migoto.save.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(snapshot).mockReturnValueOnce(closing.promise)
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto } } })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto } } })
   const toggle = await vi.waitFor(() => field<HTMLInputElement>(root, 'migoto.global.title'))
   const menus = () => root.querySelector('select, .importer-settings, .migoto-packages, .card-actions')
   expect(menus()).toBeNull()
@@ -71,13 +71,22 @@ test('全局开关等待宿主确认，同步范围不符时保持原状态', as
   toggle.click()
   await vi.waitFor(() => expect(toggle.checked).toBe(true))
   expect(migoto.save).toHaveBeenNthCalledWith(2, { enabled: true })
-  expect(root.textContent).toContain(t('migoto.global.saved'))
-  expect(root.textContent).toContain(t('migoto.global.enabled'))
+  await notice(t('migoto.global.saved'))
+  expect(toggle.checked).toBe(true)
   expect(field<HTMLSelectElement>(root, 'migoto.injection.importer').selectedOptions[0]?.textContent).toContain('原神')
   await vi.waitFor(() => expect(root.querySelector('.migoto-packages')).not.toBeNull())
   // 关闭回执到达后卸载整个游戏工作区，再次聚焦也不读取隐藏资源。
   toggle.click()
   await nextTick()
+  // 全局清理涉及所有游戏，取消后既不发送 IPC 也不提前卸载当前游戏。
+  const confirm = at(root, 'dialog[open]')
+  expect(confirm.textContent).toContain(t('migoto.global.disableImpact'))
+  action(confirm, 'game.common.cancel').click()
+  expect(migoto.save).toHaveBeenCalledTimes(2)
+  expect(toggle.checked).toBe(true)
+  toggle.click()
+  action(confirm, 'migoto.panel.disableAll').click()
+  expect(migoto.save).toHaveBeenLastCalledWith({ enabled: false })
   expect(menus()).not.toBeNull()
   closing.resolve(disabled)
   await vi.waitFor(() => expect(menus()).toBeNull())
@@ -96,9 +105,11 @@ test('全局禁用部分完成时只重读状态，读取失败后可安全重�
   // 第一次补读也可能失败；保留上次值直到用户重试读盘，不能重放保存。
   migoto.read.mockResolvedValueOnce(snapshot).mockResolvedValueOnce({ ...failure, operationId: 'b-2-3' })
     .mockResolvedValueOnce({ ...snapshot, enabled: false })
-  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { migoto } } })
+  const { root } = await mountSurface(MigotoSettings, { globals: { ssmt4Desktop: { modManagement: migoto } } })
   const toggle = await vi.waitFor(() => field<HTMLInputElement>(root, 'migoto.global.title'))
   toggle.click()
+  // 确认后的部分成功不能用第二次保存去修补。
+  action(at(root, 'dialog[open]'), 'migoto.panel.disableAll').click()
 
   const warning = await notice('无法刷新状态')
   expectFailure(warning, 'migoto.cleanup.partial')

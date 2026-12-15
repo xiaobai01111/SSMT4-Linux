@@ -183,7 +183,7 @@ fn pinned_settings_and_backups_do_not_follow_the_replaced_directory() -> io::Res
     })?;
     fixture.0.backup(Scope::Global)?;
     let original_content = fs::read_to_string(original.join("global.conf"))?;
-    assert!(original_content.contains("language=de\n"));
+    assert!(original_content.contains("language = \"de\"\n"));
     assert_bytes(&original.join("global.bak"), original_content.as_bytes())?;
     // 同名替代目录仍保留自己的配置，且不能出现来自旧句柄的备份。
     assert_eq!(fs::read_to_string(fixture.global())?, "version=2\nlanguage=fr\n");
@@ -215,7 +215,7 @@ fn missing_fields_receive_only_their_scoped_defaults() -> io::Result<()> {
     assert_eq!(fresh["install_dir"], "");
     assert!(!fresh.contains_key("language"));
     let on_disk = fs::read_to_string(fixture.0.root.join("games/default.conf"))?;
-    assert!(on_disk.contains("install_dir=\n"));
+    assert!(on_disk.contains("install_dir = \"\"\n"));
 
     // 手工省略 language，全局配置加载后仍需保留原文件的空格和字段布局。
     let partial = b"version=2\nlabel=  custom  \n";

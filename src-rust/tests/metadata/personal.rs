@@ -203,7 +203,9 @@ fn intact_file_backup_restores_even_when_the_indexed_copy_is_unusable() -> Resul
         items.iter().find(|r| r["source"] == "backup" && r["kind"] == "config-game" && r["key"] == "fixture").context("独立备份未展示")?;
     h.choose_item(&report, backup, "restore")?;
     h.ok(&["ui-metadata", "apply"], None)?;
-    assert_eq!(read_fixture(active)?, alternative);
+    // 单游戏仅恢复已核验的公开字段，新文件使用 TOML，原备份不重写。
+    assert_eq!(read_fixture(active)?, b"version = 3\ngame_id = \"fixture\"\nquality = \"high\"\n");
+    assert_eq!(read_fixture(games.join("fixture.bak"))?, alternative);
     assert_eq!(read_fixture(orphan)?, bytes);
     let saved = fs::read_dir(&games).context("打开保全目录")?.collect::<std::io::Result<Vec<_>>>().context("枚举保全的配置")?;
     let prior = saved.iter().find(|e| e.file_name().as_encoded_bytes().starts_with(b".ssmt4-recovery-")).context("未保留现场配置")?;

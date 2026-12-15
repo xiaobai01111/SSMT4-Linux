@@ -48,6 +48,7 @@ struct Local {
     path: PathBuf,
     source: &'static str,
     managed: bool,
+    can_remove: bool,
     imported: bool,
     // 受管条目的 missing 描述目录或收据不可用，不是对运行时完整性的再次验包。
     missing: bool,
@@ -74,8 +75,8 @@ impl Library {
 }
 
 /// 扫描只检查入口文件的执行位，绝不运行发现的脚本。
-pub(super) fn runnable(path: &Path) -> bool {
-    fs::metadata(path.join("proton")).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+pub(super) fn runnable(kind: Kind, path: &Path) -> bool {
+    kind.executable().is_some_and(|entry| fs::metadata(path.join(entry)).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0))
 }
 
 // 纯展示只取正文；签发卸载权限的调用方还须拿到解码时打开的同一个文件。
@@ -105,13 +106,13 @@ pub(super) fn read_receipt_with_file(kind: Kind, directory: &File) -> io::Result
 
 pub(super) use super::removal::uninstall;
 
-fn scan(folder: &Path, source: &'static str, entries: &mut BTreeMap<PathBuf, Local>) -> io::Result<()> {
+fn scan(kind: Kind, (folder, source): (&Path, &'static str), entries: &mut BTreeMap<PathBuf, Local>) -> io::Result<()> {
     let contents = match fs::read_dir(folder) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         result => result?,
     };
     for item in contents {
-        let Some(version) = inspect(item?, source)? else {
+        let Some(version) = inspect(kind, item?, source)? else {
             continue;
         };
         // 扫描顺序决定外部来源的名称；不能通过链接为外部目录授予删除权。
@@ -120,7 +121,7 @@ fn scan(folder: &Path, source: &'static str, entries: &mut BTreeMap<PathBuf, Loc
     Ok(())
 }
 
-fn inspect(item: fs::DirEntry, source: &'static str) -> io::Result<Option<Local>> {
+fn inspect(kind: Kind, item: fs::DirEntry, source: &'static str) -> io::Result<Option<Local>> {
     let id = item.file_name().to_string_lossy().into_owned();
     // 暂存和卸载目录可能包含完整的工具树，在发布前不应出现在本地列表。
     if id.starts_with('.') {
@@ -128,14 +129,15 @@ fn inspect(item: fs::DirEntry, source: &'static str) -> io::Result<Option<Local>
     }
     let path = item.path();
     // 小写库里的旧收据只交给升级器；争锁时不能把待迁移目录当成可选运行时。
-    if source == "SSMT4" && fs::symlink_metadata(path.join(Kind::Proton.marker())).is_ok() {
+    if source == "SSMT4" && fs::symlink_metadata(path.join(kind.marker())).is_ok() {
         return Ok(None);
     }
-    if !runnable(&path) {
+    if !runnable(kind, &path) {
         return Ok(None);
     }
     Ok(Some(Local {
         managed: false,
+        can_remove: false,
         imported: false,
         missing: false,
         family: String::new(),
@@ -150,35 +152,36 @@ fn inspect(item: fs::DirEntry, source: &'static str) -> io::Result<Option<Local>
 }
 
 // 外部库或旧工作根离线时，仍需展示已经提交的受管快照。旧根诊断由迁移预检返回。
-fn scan_optional(folder: &Path, source: &'static str, entries: &mut BTreeMap<PathBuf, Local>) -> io::Result<()> {
+fn scan_optional(kind: Kind, location: (&Path, &'static str), entries: &mut BTreeMap<PathBuf, Local>) -> io::Result<()> {
     use io::ErrorKind::{NotADirectory, NotFound, PermissionDenied};
-    match scan(folder, source, entries) {
+    match scan(kind, location, entries) {
         Err(e) if matches!(e.kind(), PermissionDenied | NotADirectory | NotFound) => Ok(()),
         result => result,
     }
 }
 
-fn discovered(directory: &Path) -> io::Result<BTreeMap<PathBuf, Local>> {
+fn discovered(kind: Kind, directory: &Path) -> io::Result<BTreeMap<PathBuf, Local>> {
     let mut entries = BTreeMap::new();
     // 优先采用 Steam 发现的外部版本名称，用户目录中的别名不能把它标为 SSMT4。
     for (folder, source) in super::discovery::folders(&user_home()?) {
-        scan_optional(&folder, source, &mut entries)?;
+        scan_optional(kind, (&folder, source), &mut entries)?;
     }
     if fs::symlink_metadata(directory).is_ok_and(|metadata| metadata.is_dir()) {
-        scan_optional(directory, "SSMT4", &mut entries)?;
+        scan_optional(kind, (directory, "SSMT4"), &mut entries)?;
     }
     Ok(entries)
 }
 
-pub(super) fn import(selected: &Path) -> io::Result<serde_json::Value> {
-    // 命令行可能绕过桌面原生选择器，同样只接受绝对目录。
+pub(super) fn import(kind: Kind, selected: &Path) -> io::Result<serde_json::Value> {
+    // 命令行同样核对声明中的工具入口，选择器返回的路径必须为绝对路径。
+    let entry = kind.executable().ok_or_else(|| io::Error::other(format!("{} 未声明可导入的运行入口", kind.label())))?;
     if !selected.is_absolute() {
-        return Err(io::Error::other("请选择包含可执行 proton 文件的绝对目录"));
+        return Err(io::Error::other(format!("请选择包含可执行 {entry} 文件的绝对目录")));
     }
-    let library = Library::lock(Kind::Proton)?;
+    let library = Library::lock(kind)?;
     let path = selected.canonicalize()?;
-    if !runnable(&path) {
-        return Err(io::Error::other("请选择包含可执行 proton 文件的安装目录"));
+    if !runnable(kind, &path) {
+        return Err(io::Error::other(format!("请选择包含可执行 {entry} 文件的安装目录")));
     }
     // 第一次导入刚好选中了旧树时，先记住它的收据；升级后应定位到新的受管路径。
     let old = selected_legacy(&library, &path);
@@ -190,7 +193,7 @@ pub(super) fn import(selected: &Path) -> io::Result<serde_json::Value> {
 }
 
 fn migrated_import(library: &Library, id: &str, warnings: Vec<String>) -> io::Result<serde_json::Value> {
-    let row = registry::get_by_id(Kind::Proton, id)?
+    let row = registry::get_by_id(library.kind, id)?
         .filter(|row| row.state == "installed")
         .ok_or_else(|| io::Error::other(format!("迁移所选版本失败：{}", warnings.join("；"))))?;
     if let Some(old) = &library.legacy
@@ -204,12 +207,12 @@ fn migrated_import(library: &Library, id: &str, warnings: Vec<String>) -> io::Re
 
 fn record_external(library: &Library, path: PathBuf) -> io::Result<serde_json::Value> {
     let dirs = UserDirs::current()?;
-    let rows = registry::rows(Kind::Proton)?;
+    let rows = registry::rows(library.kind)?;
     // 不允许通过显式导入把冲突中或尚未提交的同一发布路径变成可选择的外部版本。
     if rows.iter().any(|r| r.state != "installed" && library.published_path.join(&r.family_dir).join(&r.version_dir) == path) {
         return Err(io::Error::other("所选版本仍有未结清的安装操作"));
     }
-    let entries = versions(&dirs, Kind::Proton, rows)?;
+    let entries = versions(&dirs, library.kind, rows)?;
     let added = !entries.contains_key(&path) && super::imports::record(&path)?;
     Ok(serde_json::json!({ "path": path, "added": added }))
 }
@@ -226,16 +229,17 @@ fn selected_legacy(library: &Library, path: &Path) -> Option<String> {
     (receipt.id == name).then_some(receipt.id)
 }
 
-fn imported(path: PathBuf) -> Local {
+fn imported(kind: Kind, path: PathBuf) -> Local {
     let id = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
     // 外接盘暂时断开时仍列出记录，以便用户查看原路径或移除登记。
     Local {
         version: id.clone(),
         id,
-        missing: !runnable(&path),
+        missing: !runnable(kind, &path),
         path,
         source: "手动导入",
         managed: false,
+        can_remove: false,
         imported: true,
         family: String::new(),
         family_id: None,
@@ -247,39 +251,48 @@ fn imported(path: PathBuf) -> Local {
 /// 查询仅在发现旧收据或未决意图时尝试非阻塞恢复，争锁时读取已提交的快照。
 pub(super) fn local(kind: Kind) -> io::Result<serde_json::Value> {
     let dirs = UserDirs::current()?;
-    let directory = dirs.data_dir().join(kind.label());
+    let directory = dirs.data_dir().join(kind.installed_directory());
     let (rows, warnings) = legacy::refresh(kind, &dirs)?;
+    // 只用本类别登记覆盖远程操作。外部同名工具不占附件，离线登记仍占有原标识。
+    // 挂起变更尚不能算已安装，也不能容许相同附件重新入队。
+    let actions: BTreeMap<_, _> = rows
+        .iter()
+        .map(|row| {
+            let action = if row.state == "installed" { "installed" } else { "blocked" };
+            (row.id.clone(), action)
+        })
+        .collect();
     let entries = versions(&dirs, kind, rows)?;
     let mut versions: Vec<_> = entries.into_values().collect();
     versions.sort_by(|a, b| b.managed.cmp(&a.managed).then(a.version.cmp(&b.version)).then(a.id.cmp(&b.id)));
-    Ok(serde_json::json!({ "directory": directory, "versions": versions, "warnings": warnings }))
+    Ok(serde_json::json!({ "directory": directory, "versions": versions, "warnings": warnings, "releaseActions": actions }))
 }
 
 /// 安装器取本地版本的原始路径字节，不从界面显示路径或可编辑名称反推运行时。
-pub(crate) fn installer_runtimes() -> io::Result<Vec<(PathBuf, String)>> {
+pub(crate) fn installer_runtimes(kind: Kind) -> io::Result<Vec<(PathBuf, String)>> {
     let dirs = UserDirs::current()?;
-    let (rows, _) = legacy::refresh(Kind::Proton, &dirs)?;
-    let entries = versions(&dirs, Kind::Proton, rows)?;
-    Ok(entries.into_values().filter(|item| !item.missing && runnable(&item.path)).map(|item| (item.path, item.version)).collect())
+    let (rows, _) = legacy::refresh(kind, &dirs)?;
+    let entries = versions(&dirs, kind, rows)?;
+    Ok(entries.into_values().filter(|item| !item.missing && runnable(kind, &item.path)).map(|item| (item.path, item.version)).collect())
 }
 
 // 外部记录先按真实路径合并。图形库没有可执行 Proton 入口，也不读取导入表。
 fn external(dirs: &UserDirs, kind: Kind) -> io::Result<BTreeMap<PathBuf, Local>> {
-    if kind != Kind::Proton {
+    if !kind.external_discovery() {
         return Ok(BTreeMap::new());
     }
-    let mut entries = discovered(&dirs.data_dir().join(kind.directory()))?;
+    let mut entries = discovered(kind, &dirs.data_dir().join(kind.id()))?;
     for path in super::imports::paths()? {
         // 后来被自动发现时保留原来源，忘记导入仍只删路径登记。
-        entries.entry(path.clone()).or_insert_with(|| imported(path)).imported = true;
+        entries.entry(path.clone()).or_insert_with(|| imported(kind, path)).imported = true;
     }
     Ok(entries)
 }
 
 fn versions(dirs: &UserDirs, kind: Kind, rows: Vec<registry::Row>) -> io::Result<BTreeMap<PathBuf, Local>> {
     let mut entries = external(dirs, kind)?;
-    let work = dirs.data_dir().join(kind.directory());
-    let path = dirs.data_dir().join(kind.label());
+    let work = dirs.data_dir().join(kind.id());
+    let path = dirs.data_dir().join(kind.installed_directory());
     // 活动库可能暂时离线；此时仍列登记，在每条记录上禁用卸载，不删账本。
     let root = open_existing(&path).ok();
     for row in rows {
@@ -325,6 +338,7 @@ fn local_managed(kind: Kind, (path, root): (PathBuf, Option<&File>), row: regist
         package_type: row.package_type,
         source: "SSMT4",
         managed: true,
+        can_remove: !missing,
         imported: false,
         missing,
     }

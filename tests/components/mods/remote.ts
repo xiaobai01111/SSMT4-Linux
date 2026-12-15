@@ -1,8 +1,8 @@
 import { expect, vi } from 'vitest'
 import { nextTick } from 'vue'
 import App from '../../../src/App.vue'
-import type { DownloadJob } from '../../../src/desktop/bridge'
-import type { RemoteModBridge, RemoteModDetails, RemoteModItem, RemoteModSites } from '../../../src/features/mods/model'
+import type { DownloadJob, RemoteModTarget } from '../../../src/desktop/bridge'
+import type { RemoteModBridge, RemoteModDetails, RemoteModItem, RemoteModSite, RemoteModSites } from '../../../src/features/mods/model'
 import { downloadsHost, job } from '../operations/downloads'
 import { mountSurface } from '../support/mount'
 import { button, element, t, workspaceHost } from './workspace'
@@ -16,12 +16,16 @@ export const remoteItem: RemoteModItem = {
 export const indexUrl = 'https://example.test/catalog'
 export const accountUrl = 'https://example.test/account'
 export const grantUrl = 'https://example.test/files/7'
+export function accountSite(configured = false): RemoteModSite {
+  // 测试来源的标识、显示名和许可方案互不相同，避免 UI 把任何一项写成站点白名单。
+  return { id: 'nexus', name: 'Fixture Mods', account: { configured, url: accountUrl }, grantScheme: 'fixture-permit' }
+}
+
 export const sites: RemoteModSites = {
   available: true,
   // 首项是默认来源，Nexus 未配置密钥时仍支持搜索。
-  providers: ['gamebanana', 'nexus'],
+  providers: [{ id: 'gamebanana', name: 'GameBanana', account: null, grantScheme: null }, accountSite()],
   websites: { 'Mod Archive': indexUrl },
-  nexus: { configured: false, accountUrl },
 }
 export const fileDetails: RemoteModDetails = {
   name: 'Lantern FX archives',
@@ -29,9 +33,9 @@ export const fileDetails: RemoteModDetails = {
   files: [{ id: 13, name: 'Performance.7z', size: 4096 }, { id: 7, name: 'Full.zip', size: 8192, url: grantUrl }],
 }
 
-// 作业编号标识队列行，发行版编号才标识目标安装与附件。
-export function remoteJob(jobId: string, name: string, releaseId: string): DownloadJob {
-  return { ...job(jobId, name, 'queued'), kind: 'remoteMod', releaseId }
+// 不透明版本字符串与结构化字段分开，避免测试依赖生产环境的内部编码。
+export function remoteJob(jobId: string, name: string, remoteMod: RemoteModTarget): DownloadJob {
+  return { ...job(jobId, name, 'queued'), kind: 'remoteMod', actions: ['cancel'], remoteMod }
 }
 
 export function remoteHost() {
@@ -39,8 +43,8 @@ export function remoteHost() {
   const active: DownloadJob[] = []
   const { bridge, history } = downloadsHost(active)
   // 入队回执与后续轮询共享活动列表；终态由各个用例控制。
-  const enqueueRemoteMod = vi.fn<Downloads['enqueueRemoteMod']>().mockImplementation(async (game, task, provider, item, file, name) => {
-    const queued = remoteJob('47', name, `${game}:${task}:${provider}:${item}:${file}`)
+  const enqueueRemoteMod = vi.fn<Downloads['enqueueRemoteMod']>().mockImplementation(async (game, task, workspace, provider, item, file, name) => {
+    const queued = remoteJob('47', name, { game, task, workspace, provider, item, file })
     active.push(queued)
     return { value: queued }
   })
@@ -50,7 +54,7 @@ export function remoteHost() {
     catalog: vi.fn<RemoteModBridge['catalog']>().mockResolvedValue({ items: [remoteItem], more: true }),
     description: vi.fn<RemoteModBridge['description']>().mockResolvedValue({ description: '', images: [] }),
     details: vi.fn<RemoteModBridge['details']>().mockResolvedValue(fileDetails),
-    nexusToken: vi.fn<RemoteModBridge['nexusToken']>().mockImplementation(async (_game, token) => token !== null),
+    credential: vi.fn<RemoteModBridge['credential']>().mockImplementation(async (_game, _provider, token) => token !== null),
   }
   return { ...workspace, databaseReady: true, remoteMods, active, history, downloads: { ...workspace.downloads, ...bridge, enqueueRemoteMod } }
 }

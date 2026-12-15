@@ -1,4 +1,4 @@
-//! Node 监督器的私有帧：游戏输出只能作为 Record 的数据。
+//! 游戏监督器的私有帧：游戏输出只能作为 Record 的数据。
 
 use crate::logging::{Event, Level};
 use serde::{Deserialize, Serialize};
@@ -133,7 +133,7 @@ pub(super) fn exit_reason(value: &str) -> bool {
     ["missingSharedLibrary", "permissionDenied", "diskFull", "displayUnavailable", "vulkanInitialization"].contains(&value)
 }
 
-// 监督器的数值 errno 和 Node 的同名字符串通过同一份表白名单化。
+// 监督器的数值 errno 和执行器的同名字符串通过同一份表白名单化。
 const ERRNO: &[(i32, &str)] = &[
     (libc::E2BIG, "E2BIG"),
     (libc::EACCES, "EACCES"),
@@ -179,7 +179,7 @@ pub(super) fn public_category(value: &str) -> bool {
     exit_reason(value) || ERRNO.iter().any(|&(_, name)| name == value)
 }
 
-pub(super) fn errno(error: &io::Error) -> Option<&'static str> {
+pub(in crate::server::game_launch) fn errno(error: &io::Error) -> Option<&'static str> {
     // Rust 自己构造的业务错误没有系统 errno；不从错误信息猜测。
     let number = error.raw_os_error()?;
     ERRNO.iter().find(|&&(code, _)| code == number).map(|&(_, name)| name)

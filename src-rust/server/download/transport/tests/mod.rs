@@ -99,6 +99,21 @@ fn rejects_ambiguous_and_truncated_responses() {
 }
 
 #[test]
+fn redirect_rechecks_proxy_and_preserves_recoverable_tunnel_errors() {
+    // 首跳必须直连回环服务器。第二跳让同一服务器充当拒绝 CONNECT 的代理，
+    // 目标域名不需要本地解析，签名查询也不能进入错误信息。
+    let server = Server::start(r#"{"/entry":[{"status":302,"headers":[["Location","https://asset.invalid/file?signature=secret"]]}]}"#);
+    let client = Client::with_proxy(Default::default(), &server.http(""));
+    assert_download(&client, &server.http("/file"), (65537, Some(65537)));
+    let Err(error) = download(&client, &server.http("/entry")) else {
+        panic!("拒绝代理隧道后不能继续下载");
+    };
+    assert!(matches!(error, TransferError::Proxy(_)), "{error}");
+    assert!(error.recoverable());
+    assert!(!error.to_string().contains("secret"));
+}
+
+#[test]
 fn refuses_redirect_loops_and_unsupported_schemes() {
     // 跳转环路应耗尽有限预算；带凭据或不受支持的 URL 应立即结束。
     let server = Server::start(

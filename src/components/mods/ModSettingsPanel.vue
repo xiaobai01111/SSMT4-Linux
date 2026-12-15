@@ -1,20 +1,16 @@
 <script setup lang="ts">
-import 'daisyui/components/badge.css'
 import 'daisyui/components/button.css'
-import 'daisyui/components/card.css'
-import 'daisyui/components/loading.css'
 import 'daisyui/components/select.css'
-import 'daisyui/components/toggle.css'
 import AppIcon from '@/components/icons/AppIcon.vue'
-import GameIcon from '@/components/games/GameIcon.vue'
-import MigotoEnableDialog from '@/components/games/MigotoEnableDialog.vue'
-import AppearanceGroup from '@/components/settings/shared/AppearanceGroup.vue'
+import MigotoDialog from '@/components/settings/migoto/MigotoDialog.vue'
+import { deploymentStatus } from '@/features/mods/libraryModes'
 import AppearanceRow from '@/components/settings/shared/AppearanceRow.vue'
 import SettingsSwitch from '@/components/settings/shared/SettingsSwitch.vue'
-import type { GameInstallStatus } from '@/desktop/bridge'
 import type { MigotoMode } from '@/features/games/launch'
-import type { GameProfile } from '@/features/games/profile'
-import { migotoImporterLabel, migotoTargetIssue } from '@/features/games/migoto'
+import type { ModManagerLink } from '@/features/mods/managers'
+import ModPanelHeader from './ModPanelHeader.vue'
+import { loaderVersion, migotoImporterLabel } from '@/features/games/migoto'
+import { modPreferenceOptions } from '@/features/mods/model'
 import type {
   GameModSummary,
   LocalModFilter,
@@ -23,70 +19,50 @@ import type {
 } from '@/features/mods/model'
 
 const props = defineProps<{
+  manager: ModManagerLink
+  mode?: MigotoMode
+  nativePath?: string
   available: boolean
   selectedEntry?: GameModSummary
-  profile?: GameProfile
-  installStatus: GameInstallStatus | null
-  installReading: boolean
-  globalEnabled: boolean
+  issue?: string
+  globalEnabled?: boolean
+  busy: boolean
+  libraryBusy: boolean
   modsDirectory: string
   shaderFixesDirectory: string
-  preferences: ModPreferences
-  togglingGameMigoto: boolean
+  preferences: ModPreferences & { canEdit: boolean }
+  preferencesReadOnly: boolean
 }>()
 
 const emit = defineEmits<{
-  toggleGameMigoto: [enabled: boolean, mode?: MigotoMode]
   updatePreferences: [patch: Partial<ModPreferences>]
   resetPreferences: []
+  openDirectory: []
 }>()
 
 const t = useUiText()
 const id = useId()
 
-const targetIssue = computed(() => {
-  if (props.selectedEntry?.runtimeMode === 'native') return 'game.launch.migotoUnavailable'
-  return migotoTargetIssue(props.installStatus?.installed, props.installStatus?.imported, props.selectedEntry?.importer?.taskId)
-})
-const hasImporter = computed(() => Boolean(props.selectedEntry?.importer))
-const canToggleGame = computed(() => {
-  if (!props.selectedEntry || !props.profile || props.togglingGameMigoto || props.installReading) return false
-  if (props.selectedEntry.migotoEnabled) return true
-  return hasImporter.value && (!props.available || !targetIssue.value)
-})
-
-const toggleHint = computed(() => {
-  if (!props.selectedEntry) return t('mods.settings.noGameSelected')
-  if (props.available && targetIssue.value) return t(targetIssue.value)
-  if (!hasImporter.value) return t('game.launch.migotoUnsupported')
-  const hint = props.globalEnabled ? '' : t('mods.settings.globalDisabledHint')
-  const installed = props.installStatus?.installed
-  if (!props.available || !(installed?.entryInPrefix || installed?.prefixLauncher)) return hint
-  const publisherHint = t('game.launch.prefixLauncher.migoto')
-  return hint ? `${hint} ${publisherHint}` : publisherHint
+const resetDialog = useTemplateRef<InstanceType<typeof MigotoDialog>>('resetDialog')
+const importer = computed(() => props.selectedEntry?.importer)
+const directory = computed(() => props.nativePath ?? props.modsDirectory)
+const assigned = computed(() => props.mode
+  ? t('mods.settings.managing', { mode: migotoImporterLabel(props.mode, importer.value) })
+  : t(props.issue ?? 'mods.settings.noGameSelected'))
+// 一项已关闭的分配仍然能管理其库。全局开关关闭时不能宣称下次启动会加载。
+const deploymentHint = computed(() => {
+  if (!props.mode || !importer.value) return ''
+  const version = loaderVersion(props.mode, importer.value)
+  const library = t(props.nativePath !== undefined ? 'mods.settings.nativeHint' : 'mods.workspace.common')
+  const state = props.globalEnabled === false ? 'mods.settings.globalDisabledHint'
+    : props.selectedEntry?.migotoEnabled ? 'mods.workspace.active' : 'mods.workspace.inactive'
+  return [library, version && `v${version}`, t(deploymentStatus(props.mode, importer.value)), t(state)].filter(Boolean).join(' · ')
 })
 
 const localSwitches = [
-  { key: 'showModDetails', label: 'mods.settings.local.showDetails' },
-  { key: 'autoEnableOnImport', label: 'mods.settings.local.autoEnableImport' },
-  { key: 'confirmBatchDisable', label: 'mods.settings.local.confirmBatch' },
+  { key: 'autoEnableOnImport', label: 'mods.settings.local.autoEnableImport', description: 'mods.settings.importHint' },
+  { key: 'confirmBatchDisable', label: 'mods.settings.local.confirmBatch', description: 'mods.settings.confirmHint' },
 ] as const
-
-const enabling = ref(false)
-watch([() => props.selectedEntry?.game.id, () => props.selectedEntry?.importer?.taskId, canToggleGame], () => { enabling.value = false })
-
-function onToggleChange(event: Event) {
-  if (!props.selectedEntry) return
-  const input = event.currentTarget as HTMLInputElement
-  const desired = input.checked
-  input.checked = props.selectedEntry.migotoEnabled
-  if (desired && canToggleGame.value) enabling.value = true
-  else if (!desired) emit('toggleGameMigoto', false)
-}
-
-function enableMigoto(mode: MigotoMode) {
-  if (canToggleGame.value) emit('toggleGameMigoto', true, mode)
-}
 
 function updateField<K extends keyof ModPreferences>(key: K, value: ModPreferences[K]) {
   emit('updatePreferences', { [key]: value })
@@ -95,274 +71,150 @@ function updateField<K extends keyof ModPreferences>(key: K, value: ModPreferenc
 
 <template>
   <div class="mod-settings-panel">
-    <header class="mod-settings-head">
-      <h2>{{ t('mods.settings.title') }}</h2>
-      <button type="button" class="btn btn-sm btn-ghost" @click="emit('resetPreferences')">
-        <AppIcon name="refresh" />
-        {{ t('mods.settings.resetDefaults') }}
-      </button>
-    </header>
+    <ModPanelHeader />
 
-    <section class="card card-border game-setting" :aria-labelledby="`${id}-game-setting`">
-      <div class="game-toggle-identity">
-        <GameIcon v-if="selectedEntry" :game="selectedEntry.game" class="game-toggle-icon" />
+    <div class="setting-head">
+      <h2 :id="id + '-game'">{{ t('mods.settings.gameHeading', { game: selectedEntry?.displayName ?? t('mods.overview.noGames') }) }}</h2>
+      <span>{{ t('mods.settings.gameScope') }}</span>
+    </div>
+    <section class="settings game-settings" :aria-labelledby="id + '-game'">
+      <div class="setting-line">
         <div>
-          <h3 :id="`${id}-game-setting`">{{ t('mods.settings.currentGameTitle') }}</h3>
-          <label :for="`${id}-switch`">{{ selectedEntry?.displayName ?? t('mods.overview.noGames') }}</label>
-          <p v-if="toggleHint" :id="`${id}-switch-hint`" class="game-toggle-hint">{{ toggleHint }}</p>
+          <strong>{{ assigned }}</strong>
+          <p v-if="deploymentHint">{{ deploymentHint }}</p>
         </div>
+        <NuxtLink class="btn btn-sm" :to="{ name: 'settings', query: { section: manager.id, game: selectedEntry?.game.id } }">
+          {{ t('mods.settings.openMigotoManager') }}<AppIcon name="external" />
+        </NuxtLink>
       </div>
-      <div class="game-toggle-control">
-        <span v-if="selectedEntry" class="badge badge-sm" :class="selectedEntry.migotoEnabled ? 'badge-soft badge-success' : 'badge-ghost'">
-          {{ t(selectedEntry.migotoEnabled ? 'mods.sidebar.gameEnabled' : 'mods.sidebar.gameDisabled') }}
-          <template v-if="selectedEntry.migotoEnabled && profile"> · {{ migotoImporterLabel(profile.launch.migotoMode, selectedEntry.importer) }}</template>
-        </span>
-        <span v-if="togglingGameMigoto" class="loading loading-spinner loading-xs" aria-hidden="true" />
-        <input
-          :id="`${id}-switch`" type="checkbox" role="switch" class="toggle toggle-sm"
-          :checked="Boolean(selectedEntry?.migotoEnabled)" :disabled="!canToggleGame"
-          :aria-describedby="toggleHint ? `${id}-switch-hint` : undefined" @change="onToggleChange"
-        />
+      <div v-if="mode" class="setting-line directory-list">
+        <div>
+          <strong>{{ t(nativePath !== undefined ? 'mods.workspace.native' : 'mods.settings.directory') }}</strong>
+          <p><code dir="ltr">{{ directory || t('migoto.check.status.unknown') }}</code></p>
+        </div>
+        <button class="btn btn-sm" type="button" :disabled="libraryBusy || !available || !importer?.taskId || !directory"
+          @click="emit('openDirectory')"><AppIcon name="folder" />{{ t('mods.settings.openDirectory') }}</button>
       </div>
     </section>
-    <MigotoEnableDialog v-if="enabling && canToggleGame && selectedEntry?.importer && profile" :game-id="selectedEntry.game.id" :profile="profile"
-      :importer="selectedEntry.importer" @confirm="enableMigoto" @closed="enabling = false" />
 
-    <div class="preference-panels">
-      <AppearanceGroup class="local-preferences" :title="t('mods.settings.local.title')">
-        <AppearanceRow :control="`${id}-default-filter`" :label="t('mods.settings.local.defaultFilter')">
-          <select
-            :id="`${id}-default-filter`"
-            class="select select-sm settings-select"
-            :value="preferences.defaultFilter"
-            @change="updateField('defaultFilter', ($event.currentTarget as HTMLSelectElement).value as LocalModFilter)"
-          >
-            <option value="all">{{ t('mods.local.filter.all') }}</option>
-            <option value="enabled">{{ t('mods.local.filter.enabled') }}</option>
-            <option value="disabled">{{ t('mods.local.filter.disabled') }}</option>
+    <div class="setting-head">
+      <h2 :id="id + '-common'">{{ t('mods.workspace.preferences') }}</h2>
+      <span>{{ t('mods.settings.globalScope') }}</span>
+      <button type="button" class="btn btn-sm btn-ghost reset" :disabled="busy || !preferences.canEdit" @click="resetDialog?.open()">
+        <AppIcon name="refresh" />{{ t('mods.settings.resetDefaults') }}
+      </button>
+    </div>
+    <p v-if="preferencesReadOnly" class="read-only" role="status">{{ t('dataRecovery.temporaryProfile') }}</p>
+    <section class="settings local-preferences" :aria-labelledby="id + '-common'">
+      <AppearanceRow :control="id + '-default-filter'" :label="t('mods.settings.local.defaultFilter')" :description="t('mods.settings.filterHint')">
+        <select :id="id + '-default-filter'" class="select select-sm" :disabled="!preferences.canEdit" :value="preferences.defaultFilter"
+          :aria-describedby="id + '-default-filter-hint'" @change="updateField('defaultFilter', ($event.target as HTMLSelectElement).value as LocalModFilter)">
+          <option v-for="option in modPreferenceOptions.defaultFilter" :key="option" :value="option">{{ t('mods.local.filter.' + option) }}</option>
+        </select>
+      </AppearanceRow>
+      <SettingsSwitch v-for="item in localSwitches" :key="item.key" :control="id + '-' + item.key" :label="t(item.label)"
+        :disabled="!preferences.canEdit" :description="t(item.description)" :checked="preferences[item.key]" @change="updateField(item.key, $event)" />
+    </section>
+
+    <details class="advanced">
+      <summary>{{ t('mods.settings.more') }}</summary>
+      <div class="settings">
+        <AppearanceRow :control="id + '-local-sort'" :label="t('mods.settings.local.sortOrder')">
+          <select :id="id + '-local-sort'" class="select select-sm" :disabled="!preferences.canEdit" :value="preferences.localSort"
+            @change="updateField('localSort', ($event.target as HTMLSelectElement).value as LocalModSort)">
+            <option v-for="option in modPreferenceOptions.localSort" :key="option" :value="option">
+              {{ t('mods.settings.local.sortBy' + option.charAt(0).toUpperCase() + option.slice(1)) }}
+            </option>
           </select>
         </AppearanceRow>
-        <AppearanceRow :control="`${id}-local-sort`" :label="t('mods.settings.local.sortOrder')">
-          <select
-            :id="`${id}-local-sort`"
-            class="select select-sm settings-select"
-            :value="preferences.localSort"
-            @change="updateField('localSort', ($event.currentTarget as HTMLSelectElement).value as LocalModSort)"
-          >
-            <option value="status">{{ t('mods.settings.local.sortByStatus') }}</option>
-            <option value="name">{{ t('mods.settings.local.sortByName') }}</option>
-          </select>
-        </AppearanceRow>
-        <SettingsSwitch
-          v-for="item in localSwitches"
-          :key="item.key"
-          :control="`${id}-${item.key}`"
-          :label="t(item.label)"
-          :checked="preferences[item.key]"
-          @change="updateField(item.key, $event)"
-        />
-      </AppearanceGroup>
-
-      <AppearanceGroup :title="t('mods.settings.remote.title')">
-        <dl v-if="modsDirectory || shaderFixesDirectory" class="directory-list">
-          <div v-if="modsDirectory" class="directory">
-            <dt><AppIcon name="folder" />{{ t('migoto.paths.mods') }}</dt>
-            <dd><code dir="ltr">{{ modsDirectory }}</code></dd>
-          </div>
-          <div v-if="shaderFixesDirectory" class="directory">
-            <dt><AppIcon name="folder" />{{ t('migoto.paths.shaderFixes') }}</dt>
-            <dd><code dir="ltr">{{ shaderFixesDirectory }}</code></dd>
-          </div>
-        </dl>
-        <div class="section-links">
+        <SettingsSwitch :control="id + '-showModDetails'" :label="t('mods.settings.local.showDetails')" :disabled="!preferences.canEdit" :checked="preferences.showModDetails"
+          @change="updateField('showModDetails', $event)" />
+        <div v-if="shaderFixesDirectory" class="setting-line">
+          <div><strong>{{ t('migoto.paths.shaderFixes') }}</strong><p><code dir="ltr">{{ shaderFixesDirectory }}</code></p></div>
+        </div>
+        <div class="setting-line links">
           <NuxtLink class="btn btn-sm" :to="{ name: 'settings', query: { section: 'download-config' } }">
-            {{ t('settings.navigation.downloads') }}
-            <AppIcon name="external" />
-          </NuxtLink>
-          <NuxtLink class="btn btn-sm" :to="{ name: 'settings', query: { section: '3dmigoto' } }">
-            {{ t('mods.settings.openMigotoManager') }}
-            <AppIcon name="external" />
+            {{ t('settings.navigation.downloads') }}<AppIcon name="external" />
           </NuxtLink>
         </div>
-      </AppearanceGroup>
-    </div>
+      </div>
+    </details>
+
+    <MigotoDialog ref="resetDialog" :title="t('mods.settings.resetTitle')" :confirm="t('mods.settings.resetDefaults')" @confirm="emit('resetPreferences')">
+      {{ t('mods.settings.resetHint') }}
+    </MigotoDialog>
   </div>
 </template>
 
 <style scoped>
-.mod-settings-panel,
-.preference-panels {
-  display: grid;
-  gap: clamp(0.875rem, 1.5vw, 1.25rem);
-  min-inline-size: 0;
-}
-
-.mod-settings-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.5rem 1rem;
-}
-
-.mod-settings-head h2 {
-  margin: 0;
-  font-size: clamp(1.125rem, 1.6vw, 1.5rem);
-  line-height: 1.35;
-}
-
-.mod-settings-head svg,
-.directory svg,
-.section-links svg {
-  inline-size: 0.9375rem;
-  block-size: 0.9375rem;
-  flex: none;
-}
-
-.game-setting {
-  display: flex;
-  flex-direction: row;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.875rem 1.25rem;
-  padding: 1rem var(--group-inset);
-  border-color: color-mix(in srgb, var(--appearance-accent) 30%, var(--appearance-border));
-  background: linear-gradient(110deg, color-mix(in srgb, var(--appearance-accent) 9%, var(--appearance-card)), var(--appearance-card) 65%);
-}
-
-.game-toggle-identity {
-  display: flex;
-  flex: 1 1 min(100%, 17rem);
-  align-items: center;
-  gap: 0.75rem;
-  min-inline-size: 0;
-  overflow-wrap: anywhere;
-}
-
-.game-toggle-identity h3 {
-  margin: 0;
-  color: var(--appearance-accent);
-  font-size: 0.8125rem;
-  font-weight: 650;
-}
-
-.game-toggle-identity label {
-  display: block;
-  margin-block-start: 0.125rem;
-  font-size: 1.125rem;
-  font-weight: 650;
-}
-
-.game-toggle-hint {
-  max-inline-size: 65ch;
-  margin: 0.25rem 0 0;
-  color: var(--appearance-muted);
-  font-size: 0.8125rem;
-}
-
-.game-toggle-icon {
-  inline-size: clamp(2.25rem, 4vw, 3rem);
-  border: 1px solid var(--appearance-border);
-  border-radius: 0.625rem;
-}
-
-.game-toggle-control {
-  display: flex;
-  align-items: center;
-  gap: 0.625rem;
-  max-inline-size: 100%;
-  padding: 0.4375rem 0.625rem;
-  border: 1px solid var(--appearance-border);
-  border-radius: 0.625rem;
+/* 与审核样板一致，作用范围写在卡片外，控件与说明在同一行。 */
+.mod-settings-panel { font-size: .875rem; line-height: 1.5; }
+.setting-head { display: flex; align-items: center; flex-wrap: wrap; gap: .75rem; margin: 1.875rem 0 .8125rem; }
+h2 { margin: 0; font-size: 1.0625rem; font-weight: 620; color: var(--appearance-accent); }
+.read-only { margin: 0 0 .75rem; font-size: .8125rem; color: var(--appearance-muted); }
+.setting-head span { font-size: .75rem; color: var(--appearance-muted); }
+.settings {
+  padding-inline: 1.375rem;
   background: var(--appearance-card);
-}
-
-.game-toggle-control .badge {
-  flex-shrink: 1;
-  block-size: auto;
-  min-block-size: 1.25rem;
-  border-radius: 1rem;
-  overflow-wrap: anywhere;
-}
-
-.game-toggle-control .toggle {
-  --radius-selector: 1rem;
-  margin: 0;
-}
-
-.game-toggle-control .toggle:checked { --input-color: var(--appearance-accent); }
-
-/* 按偏好卡片的宽度排列表单，双栏时也为较长的排序选项留出空间。 */
-.local-preferences { container-type: inline-size; }
-.local-preferences :deep(.appearance-row) { padding-block: 0.6875rem; }
-
-@container (min-width: 28rem) {
-  .local-preferences :deep(.appearance-row:has(select)) {
-    grid-template-columns: minmax(0, 1fr) clamp(15.5rem, 46%, 18rem);
-  }
-}
-.local-preferences :deep(.appearance-row + .appearance-row) {
-  border-block-start: 1px solid color-mix(in srgb, var(--appearance-border) 65%, transparent);
-}
-
-.settings-select {
-  inline-size: 100%;
-  min-inline-size: 0;
-  border-color: var(--appearance-border);
-  background-color: var(--color-base-200);
-}
-
-.directory-list {
-  display: grid;
-  gap: 0.625rem;
-  margin: 0;
-  padding-block-start: 0.625rem;
-}
-
-.directory {
-  min-inline-size: 0;
-  padding: 0.625rem 0.75rem;
   border: 1px solid var(--appearance-border);
-  border-radius: var(--radius-field);
-  background: var(--color-base-200);
+  border-radius: .75rem;
 }
-
-.directory dt {
-  display: flex;
+.setting-line, .settings :deep(.appearance-row) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  gap: 0.4375rem;
-  font-size: 0.875rem;
-  font-weight: 600;
-}
-
-.directory dt svg { color: var(--appearance-accent); }
-
-.directory dd {
-  margin: 0.25rem 0 0;
-  color: var(--appearance-muted);
-  font-size: 0.8125rem;
+  gap: 1rem;
+  padding: 1.125rem 0;
   overflow-wrap: anywhere;
 }
-
-.section-links {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0.5rem;
-  padding-block: 0.625rem;
+.settings > * + * { border-block-start: 1px solid var(--appearance-border); }
+.setting-line strong, .settings :deep(label) { display: block; font-size: .875rem; line-height: 1.5; font-weight: 550; }
+.setting-line p, .settings :deep(p) { margin: .3125rem 0 0; color: var(--appearance-muted); font-size: .8125rem; line-height: 1.7; }
+code { font: inherit; }
+.settings :deep(.appearance-row__control) { gap: .625rem; }
+.settings .btn, .settings .select {
+  width: auto;
+  min-height: 2.3125rem;
+  border: 1px solid var(--appearance-border);
+  border-radius: .5rem;
+  font-size: .8125rem;
 }
-
-.section-links a {
-  max-inline-size: 100%;
-  min-block-size: 2rem;
-  block-size: auto;
-  padding-block: 0.25rem;
-  text-decoration: none;
+.settings .btn:not(.btn-primary) { background: var(--appearance-card); color: var(--text); }
+.settings .btn:not(.btn-primary):enabled:hover, .settings a:hover { background: var(--hover); }
+.settings .btn-primary { border-color: transparent; }
+.settings .select {
+  min-height: 2.4375rem;
+  min-width: 5.5rem;
+  max-width: 100%;
+  font-size: .875rem;
+  background: var(--canvas);
+  appearance: auto;
+  padding: 0 .75rem;
 }
+.setting-head .reset {
+  --btn-fg: var(--appearance-accent);
+  margin-inline-start: auto;
+  padding-inline: .5rem;
+  font-size: .8125rem;
+}
+.reset svg { transform: scaleX(-1); }
+.reset svg, .settings svg { inline-size: 1rem; block-size: 1rem; }
+.advanced { margin-block-start: 1.875rem; }
+summary { cursor: pointer; width: fit-content; margin-bottom: .75rem; color: var(--muted); }
+.links { display: flex; flex-wrap: wrap; gap: .625rem; }
+.links a { text-decoration: none; }
 
-/* 偏好与目录上下堆叠：右栏只有两个目录和两个入口，拆成双栏会在其下方留下大片空白。 */
-.directory-list {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+@container (max-width: 38rem) {
+  .settings { padding-inline: .875rem; }
+  .setting-line, .settings :deep(.appearance-row) { gap: .75rem; }
+  .settings :deep(p) { font-size: .75rem; }
+  .setting-line:not(.links), .settings :deep(.appearance-row:not(:has([role=switch]))) {
+    grid-template-columns: minmax(0, 1fr);
+    justify-items: start;
+  }
+  .settings :deep(.appearance-row__control) { max-width: 100%; }
+}
+@container (max-width: 25rem) {
+  .setting-head span { display: none; }
 }
 </style>

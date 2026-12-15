@@ -1,7 +1,8 @@
 <script setup lang="ts">
+import { diagnosticText } from '@/diagnostics/operations'
 import { formatBytes } from '@/features/downloads/jobs'
-import { canInstallRelease, canRemoveLocal, localOptions, protonReleaseDate, type ProtonGroup } from '@/features/runtime/proton'
-import type { ProtonImport } from '@/desktop/bridge'
+import { localOptions, releaseAction, protonReleaseDate, type ProtonGroup } from '@/features/runtime/proton'
+import type { ProtonImport, ProtonLibrary } from '@/desktop/bridge'
 import 'daisyui/components/modal.css'
 
 const props = defineProps<{
@@ -9,7 +10,10 @@ const props = defineProps<{
   expanded: boolean
   libraryBusy: boolean
   changing: boolean
-  installed: ReadonlySet<string>
+  canInstall: boolean
+  canRemove: boolean
+  canForget: boolean
+  releaseActions: ProtonLibrary['releaseActions']
   isSubmitted: (releaseId: string) => boolean
   loading: { local: boolean, remote: boolean }
   errors: { local: string, remote: string }
@@ -32,13 +36,14 @@ const title = computed<string>(() => props.group.name || t('proton.family.otherL
 const initial = computed(() => Array.from(title.value.trim())[0]?.toUpperCase() ?? '?')
 const options = computed(() => localOptions(props.group.local, t))
 const localBusy = computed(() => props.libraryBusy || props.loading.local || !!props.errors.local)
-const removeDisabled = computed(() => localBusy.value || !canRemoveLocal(local.value))
-// 本地列表不可读时无法排除已安装版本；其余版本的活动下载不影响本次入队。
+const removeDisabled = computed(() => localBusy.value || local.value?.canRemove !== true)
+// 组件只读取宿主签发的附件操作和当前界面状态。其余附件的下载不影响本次选择。
+const action = (id: string) => releaseAction(props.group.remote, id, props.releaseActions)
 const installDisabled = computed(() => props.changing || props.isSubmitted(releaseId.value) || props.loading.local || props.loading.remote
-  || !!props.errors.local || !!props.errors.remote || !canInstallRelease(props.group.remote, release.value?.id, props.installed))
+  || !!props.errors.local || !!props.errors.remote || !release.value || action(release.value.id) !== 'install')
 
 useFeedbackNotice(() => props.expanded && props.group.remote?.error ? {
-  type: 'error', title: `${title.value} · ${t('proton.family.sourceUnavailable')}`, text: props.group.remote.error,
+  type: 'error', title: `${title.value} · ${t('proton.family.sourceUnavailable')}`, text: diagnosticText(props.group.remote, t),
   windowScope: true,
   action: {
     label: t('proton.retry'), run: () => emit('retry'),
@@ -46,7 +51,7 @@ useFeedbackNotice(() => props.expanded && props.group.remote?.error ? {
   },
 } : undefined)
 function installLabel(id: string) {
-  if (props.installed.has(id)) return 'proton.family.installed'
+  if (action(id) === 'installed') return 'proton.family.installed'
   return props.isSubmitted(id) ? 'proton.family.queued' : 'proton.family.download'
 }
 
@@ -107,9 +112,9 @@ function remove() {
                 {{ item.label }}
               </option>
             </select>
-            <button v-if="local?.managed" class="btn" type="button" aria-haspopup="dialog" :disabled="removeDisabled"
+            <button v-if="canRemove && local?.managed" class="btn" type="button" aria-haspopup="dialog" :disabled="removeDisabled"
               @click="removeDialog?.showModal()">{{ t('proton.family.remove') }}</button>
-            <button v-if="local?.imported" class="btn" type="button" :disabled="localBusy"
+            <button v-if="canForget && local?.imported" class="btn" type="button" :disabled="localBusy"
               @click="emit('forget', local.path)">{{ t('proton.family.forget') }}</button>
           </div>
           <p v-if="local" class="path-line">
@@ -137,10 +142,10 @@ function remove() {
             <select :id="remotePicker" v-model="releaseId" class="select" :disabled="!releases.length">
               <option value="" disabled>{{ t('proton.family.chooseRemote') }}</option>
               <option v-for="item in releases" :key="item.id" :value="item.id">
-                {{ item.version }}{{ item.prerelease ? ' · ' + t('proton.family.prerelease') : '' }} · {{ protonReleaseDate(item.published) || t('proton.family.unknownDate') }}{{ installed.has(item.id) ? ' · ' + t('proton.family.installed') : '' }}
+                {{ item.version }}{{ item.prerelease ? ' · ' + t('proton.family.prerelease') : '' }} · {{ protonReleaseDate(item.published) || t('proton.family.unknownDate') }}{{ action(item.id) === 'installed' ? ' · ' + t('proton.family.installed') : '' }}
               </option>
             </select>
-            <button class="btn btn-primary" type="button" :disabled="installDisabled"
+            <button v-if="canInstall" class="btn btn-primary" type="button" :disabled="installDisabled"
               @click="release && emit('install', release.id)">
               {{ t(installLabel(releaseId)) }}
             </button>

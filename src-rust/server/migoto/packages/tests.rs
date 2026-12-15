@@ -1,6 +1,9 @@
 //! 用活动清单和本地缓存验证固定发行包，不请求 GitHub。
 //! 正向发布和拒绝路径都使用实际 ZIP；不把编造的终态当作安装。
 
+mod compiler;
+mod overtone;
+mod reuse;
 mod routing;
 mod wwmi;
 
@@ -70,8 +73,17 @@ pub(super) fn manifest(data: &Path) -> io::Result<PathBuf> {
     Ok(dir.join("sources.toml"))
 }
 
-pub(super) fn write_manifest(path: &Path, contents: impl AsRef<[u8]>) -> anyhow::Result<()> {
-    let written = fs::write(path, contents);
+// 需要发起新请求的夹具显式提供三种模板，历史缺表测试直接写旧字节。
+const RELEASES: &str = r#"[github_releases]
+releases_url = "https://api.github.com/repos/{repo}/releases"
+release_url = "https://api.github.com/repos/{repo}/releases/tags/{tag}"
+download_url = "https://github.com/{repo}/releases/download/{tag}/{name}"
+"#;
+
+pub(super) fn write_manifest(path: &Path, contents: impl AsRef<str>) -> anyhow::Result<()> {
+    let contents = contents.as_ref();
+    let prefix = if contents.contains("[github_releases]") { "" } else { RELEASES };
+    let written = fs::write(path, format!("{prefix}{contents}"));
     written.with_context(|| format!("写入测试清单 {}", path.display()))
 }
 
@@ -150,14 +162,20 @@ fn project_bunny_snapshot_does_not_grant_wwmi_dx12() -> anyhow::Result<()> {
 
     // 状态和托管包备注都不能放宽旧 DX12 表的字段边界。
     for (invalid, reason) in [
-        (format!("{WWMI}{DLL}"), "ProjectBunny DX12"),
+        (format!("{WWMI}{DLL}").replace("game_id = \"waves-fixture\"", ""), "ProjectBunny DX12"),
         (format!("{WWMI}{WWMI_STATUS}{DLL}{pin}"), "ProjectBunny DX12"),
-        (format!("{ZZMI}{WWMI_STATUS}"), "WWMI-DX12-RT 状态"),
+        (format!("{ZZMI}{WWMI_STATUS}").replace("v1.0.8", "latest"), "WWMI-DX12-RT 状态"),
         (format!("{WWMI}{WWMI_STATUS}argument = '-use-d3d12'\n"), "argument"),
         (format!("{mapping}package = 'projectbunny'\n{pin}"), "package"),
     ] {
         rejects(parse_importers(invalid.as_bytes()), reason)?;
     }
+    // 显示状态只绑定合法游戏，不根据导入器名称决定协议。
+    let renamed = view(&format!("{ZZMI}{WWMI_STATUS}{WWMI}{DLL}"))?;
+    assert_eq!(renamed["importers"][0]["dx12Status"]["version"], "v1.0.8");
+    let denied_original = renamed["importers"][0].get("wwmiDx12");
+    assert!(denied_original.is_none());
+    assert_eq!(renamed["importers"][1]["dx12"]["importer"], PACKAGE_ID);
     Ok(())
 }
 
@@ -251,7 +269,7 @@ fn project_bunny_reopens_and_publishes_the_frozen_zip_after_pin_changes() -> any
     }
 
     // 旧计划的原始 ZIP 仍可发布为托管包，不需要重新固定该标签。
-    publish(&open_existing(data.path())?, &plan, (body(&zip)?, None))?;
+    publish(&open_existing(data.path())?, &plan, vec![body(&zip)?])?;
     assert!(contains_plan(data.path(), &plan)?);
     let version = data.path().join("3DMigoto/packages/projectbunny").join(TAG);
     let payload = fs::read(version.join("files/package.ini"))?;
@@ -282,12 +300,12 @@ fn project_bunny_same_tag_reissue_does_not_reuse_or_replace_a_different_zip() ->
 
     // 两份计划均冻结后，先完成的版本不可被另一份同名 ZIP 覆盖或冒领。
     let root = open_existing(data.path())?;
-    publish(&root, &original_plan, (body(&original)?, None))?;
+    publish(&root, &original_plan, vec![body(&original)?])?;
     assert!(contains_plan(data.path(), &original_plan)?);
     let conflict = "缓存收据与所请求的 ZIP 不符";
     rejects(contains_plan(data.path(), &reissued_plan), conflict)?;
     rejects(requested_install(data.path(), PACKAGE_ID, TAG), conflict)?;
-    rejects(publish(&root, &reissued_plan, (body(&reissued)?, None)), conflict)?;
+    rejects(publish(&root, &reissued_plan, vec![body(&reissued)?]), conflict)?;
     let version = data.path().join("3DMigoto/packages/projectbunny").join(TAG);
     let payload = fs::read(version.join("files/package.ini"))?;
     assert_eq!(payload, b"first");
@@ -308,7 +326,7 @@ fn project_bunny_publication_rejects_short_and_equal_length_corruption() -> anyh
     let plan = resolve(request_source(data.path(), PACKAGE_ID, TAG)?, TAG)?;
     let root = open_existing(data.path())?;
     for (bytes, reason) in [(&altered[..altered.len() - 1], "下载长度不符"), (altered.as_slice(), "SHA-256 不匹配")] {
-        rejects(publish(&root, &plan, (body(bytes)?, None)), reason)?;
+        rejects(publish(&root, &plan, vec![body(bytes)?]), reason)?;
         // 摘要或长度失败必须在暂存目录创建之前停止。
         assert!(!data.path().join("3DMigoto/packages/projectbunny").exists());
         assert!(!contains_plan(data.path(), &plan)?);

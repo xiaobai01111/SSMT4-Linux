@@ -1,4 +1,5 @@
 //! 只迁移已提交的公开首页选择。核验备份需要单独交付的恢复码。
+pub(super) mod desktop;
 use super::{PORTABLE_SETTINGS_INPUT_LIMIT, configuration, fixed::Store, invalid, objects, plan, sql};
 use crate::{
     checksum::hex,
@@ -62,7 +63,7 @@ pub(super) fn from_projection(projection: &Value) -> io::Result<Selection> {
     Ok(fields)
 }
 
-// 字段声明顺序属于规范 JSON 表示，导出和核验使用同一个结构。
+// 两种文档共用字段白名单。声明顺序同时属于旧 JSON 包的规范表示。
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Package {
@@ -75,20 +76,36 @@ struct Package {
 
 impl Package {
     fn signed_bytes(&self) -> io::Result<Vec<u8>> {
-        // 签名同时绑定协议和来源，不只是设置值的摘要。
+        // 继续使用 v1 元组字节绑定协议、来源和设置，兼容旧包及独立恢复码。
         Ok(serde_json::to_vec(&(&self.format, self.format_version, &self.source_id, &self.fields))?)
     }
 
-    fn checked(text: &str, code: &str) -> io::Result<Self> {
+    fn to_toml(&self) -> io::Result<String> {
+        toml::to_string(self).map_err(|_| invalid_package())
+    }
+
+    fn decode(text: &str) -> io::Result<Self> {
         if text.len() > PACKAGE_LIMIT {
             return Err(invalid_package());
         }
-        let package: Self = serde_json::from_str(text).map_err(|_| invalid_package())?;
-        if package.format != FORMAT || package.format_version != VERSION || source_id(&package.source_id)? != package.source_id {
+        // 旧版规范 JSON 首字节固定。只选择一种解析器，不信任扩展名或尝试宽松回退。
+        let legacy = text.starts_with('{');
+        let package: Self = if legacy {
+            serde_json::from_str(text).map_err(|_| invalid_package())?
+        } else {
+            toml::from_str(text).map_err(|_| invalid_package())?
+        };
+        // 禁止通过注释、额外空白、替代转义或字段排列夹带未经认证的内容。
+        let canonical = if legacy { serde_json::to_string(&package)? } else { package.to_toml()? };
+        if canonical != text {
             return Err(invalid_package());
         }
-        // 拒绝可携带额外内容的 JSON 空白、替代转义或字段排列。
-        if serde_json::to_string(&package)? != text {
+        Ok(package)
+    }
+
+    fn checked(text: &str, code: &str) -> io::Result<Self> {
+        let package = Self::decode(text)?;
+        if package.format != FORMAT || package.format_version != VERSION || source_id(&package.source_id)? != package.source_id {
             return Err(invalid_package());
         }
         package.fields.checked_settings()?;
@@ -177,7 +194,7 @@ pub(super) fn export() -> io::Result<Value> {
     SystemRandom::new().fill(&mut code).map_err(|_| io::Error::other("无法生成首页备份恢复码"))?;
     let key = hmac::Key::new(hmac::HMAC_SHA256, &code);
     package.proof = hex(hmac::sign(&key, &package.signed_bytes()?));
-    let text = serde_json::to_string(&package)?;
+    let text = package.to_toml()?;
     if text.len() > PACKAGE_LIMIT {
         return Err(invalid_package());
     }

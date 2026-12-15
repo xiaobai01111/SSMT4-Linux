@@ -1,15 +1,17 @@
 //! 安装登记只定位候选；撤销权限来自部署发布时签发的独立凭据。
 
-use super::{deploy::Versions, dx12_deployment, ownership};
+use super::{ImporterStatus, MigotoMode, artifacts::storage, deploy::Versions, dx12_deployment, ownership};
+use crate::server::migoto::Protocol;
 use crate::server::{
     filesystem::{UserDirs, open_existing},
     game_install::guard,
+    game_launch::profile::RuntimeMode,
     task_cache::{self, local_child},
 };
 use rusqlite::Connection;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, HashSet, btree_map::Entry},
     fs::File,
     io,
     path::Path,
@@ -28,12 +30,23 @@ const JOBS: &str = "WITH active(game_id,job_id) AS (
     UNION SELECT game_id,job_id FROM active
 ) SELECT jobs.game_id, CAST(jobs.job_id AS TEXT),
     (SELECT enabled FROM migoto_global WHERE id=1) AND active.job_id IS NOT NULL AND
-    CASE WHEN json_valid(p.profile) THEN coalesce(
-        json_extract(p.profile,'$.launch.migotoEnabled')=1
-        AND coalesce(json_extract(p.profile,'$.runtime.mode'),'proton')<>'native', 0)
-    ELSE 0 END
+    CASE WHEN json_valid(p.profile) THEN coalesce(json_extract(p.profile,'$.launch.migotoEnabled')=1, 0)
+    ELSE 0 END,
+    CASE WHEN json_valid(p.profile) THEN p.profile -> '$.runtime.mode' ELSE NULL END
 FROM jobs LEFT JOIN active USING(game_id,job_id)
 LEFT JOIN game_launch_profiles p ON p.game_id=jobs.game_id";
+
+fn job(row: &rusqlite::Row<'_>) -> io::Result<(String, String, bool)> {
+    let (game, task, enabled, mode): (String, String, bool, Option<String>) = row.try_into().map_err(io::Error::other)?;
+    Ok((game, task, enabled && profile_mode(mode)? == RuntimeMode::Proton))
+}
+
+// 旧配置可以没有运行方式字段。运行协议与启动流程使用同一个档案解析器。
+fn profile_mode(text: Option<String>) -> io::Result<RuntimeMode> {
+    let mode = text.as_deref().map(serde_json::from_str::<serde_json::Value>).transpose()?;
+    let profile = mode.map_or(serde_json::Value::Null, |value| serde_json::json!({"runtime":{"mode":value}}));
+    Ok(RuntimeMode::from_profile(&profile))
+}
 
 struct Slot {
     parent: Rc<File>,
@@ -49,6 +62,13 @@ impl Slot {
     fn present(&self) -> io::Result<bool> {
         // 仍有隔离态也不是成功，即使正式名字已经不可见。
         Ok(open_slot(&self.parent, &self.name)?.is_some() || ownership::pending(&self.parent, &self.name)?)
+    }
+
+    fn confirm_retired(&self) -> io::Result<()> {
+        match self.present() {
+            Ok(false) => Ok(()),
+            Ok(true) | Err(_) => Err(partial()),
+        }
     }
 }
 
@@ -72,45 +92,132 @@ pub(super) fn absent(result: io::Result<File>) -> io::Result<Option<File>> {
 pub(super) fn status_root(data: &Path) -> io::Result<Option<File>> {
     // 数据根不可访问不能证明未部署，只有已打开根下缺少 3DMigoto 才是空状态。
     let data = open_existing(data)?;
-    absent(local_child(&data, "3DMigoto".as_ref()))
+    local_root(&data)
 }
 
-pub(crate) fn require_dx11(data: &Path, task: &str) -> io::Result<()> {
+// 缺失的目录可以返回空状态。随包布局错误直接传回调用方。
+pub(super) fn local_root(data: &File) -> io::Result<Option<File>> {
+    absent(local_child(data, storage()?.root.as_ref()))
+}
+
+pub(super) fn require_dx11(data: &Path, task: &str) -> io::Result<File> {
     if let Some(root) = status_root(data)?
-        && absent(local_child(&root, task.as_ref()))?.is_some()
+        && let Some(directory) = absent(local_child(&root, task.as_ref()))?
     {
-        return Ok(());
+        return Ok(directory);
     }
-    Err(super::invalid("请先在 3DMigoto 管理中部署当前游戏的 DX11 资源。"))
+    Err(super::invalid("请先在「Mod 功能管理」的「XXMI 管理」中部署当前游戏的 DX11 资源。"))
 }
 
 fn root() -> io::Result<Option<File>> {
     let data = UserDirs::current()?.open_data_dir()?;
-    absent(local_child(&data, "3DMigoto".as_ref()))
+    local_root(&data)
 }
 
 #[derive(Deserialize)]
 struct Record {
     // 收据只用于报告所选版本；即使旧收据携带任意路径，清理也不会读取它们。
     packages: Option<Versions>,
+    #[serde(rename = "importerId")]
+    importer: Option<String>,
+    loader: Option<String>,
 }
 
-pub(super) fn status(root: Option<&File>, job: Option<&str>) -> io::Result<Option<Versions>> {
-    let (Some(root), Some(job)) = (root, job) else {
-        return Ok(None);
-    };
-    let Some(directory) = absent(local_child(root, job.as_ref()))? else {
-        // 崩溃后只有隔离目录时也应允许再次撤销。
-        return Ok(ownership::pending(root, job)?.then(Versions::default));
-    };
-    // 旧部署仍可查看；回执可读与否都不在状态查询中授予删除权。
-    let record = task_cache::load::<Record>(&directory, "deployment.json".as_ref());
-    let versions = match record {
-        Ok(record) => record.and_then(|record| record.packages).unwrap_or_default(),
-        Err(error) if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => Versions::default(),
-        Err(error) => return Err(error),
-    };
-    Ok(Some(versions))
+struct DirectSlot {
+    mode: MigotoMode,
+    versions: Versions,
+    stale: bool,
+}
+
+fn direct_mode(id: Option<String>) -> io::Result<(MigotoMode, bool)> {
+    let Some(id) = id else { return Ok((super::registry::legacy_importer()?, false)) };
+    let mode = MigotoMode::try_from(id).ok().filter(|mode| mode.protocol() == Protocol::Importer);
+    // 资源中撤销的模式仍可透过旧撤销入口处理，但状态标为过期。
+    let Some(mode) = mode else { return Ok((super::registry::legacy_importer()?, true)) };
+    Ok((mode, false))
+}
+
+fn direct_slot(directory: &File, importer: Option<&str>) -> io::Result<DirectSlot> {
+    // 回执可读与否不授予删除权。旧条目仍可通过历史入口查看及撤销。
+    let record = task_cache::load::<Record>(directory, storage()?.deployment_receipt.as_ref());
+    match record {
+        Ok(Some(record)) => {
+            let (mode, unknown) = direct_mode(record.loader)?;
+            let inconsistent =
+                importer.zip(record.importer).is_some_and(|(current, saved)| !saved.is_empty() && !saved.eq_ignore_ascii_case(current));
+            Ok(DirectSlot { mode, versions: record.packages.unwrap_or_default(), stale: unknown || inconsistent })
+        }
+        Ok(None) => legacy_slot(false),
+        Err(error) if matches!(error.kind(), io::ErrorKind::InvalidData | io::ErrorKind::UnexpectedEof) => legacy_slot(true),
+        Err(error) => Err(error),
+    }
+}
+
+fn legacy_slot(stale: bool) -> io::Result<DirectSlot> {
+    Ok(DirectSlot { mode: super::registry::legacy_importer()?, versions: Versions::default(), stale })
+}
+
+pub(super) fn status(root: Option<&File>, task: Option<&str>, importer: &str) -> io::Result<(Option<Versions>, Option<MigotoMode>, bool)> {
+    let slot = root.zip(task).map(|(root, task)| direct_state(root, task, Some(importer))).transpose()?.flatten();
+    Ok(slot.map_or((None, None, false), |slot| (Some(slot.versions), Some(slot.mode), slot.stale)))
+}
+
+// 活动部署与历史盘点都认同隔离槽，进程中断后仍可使用原入口撤销。
+fn direct_state(root: &File, task: &str, importer: Option<&str>) -> io::Result<Option<DirectSlot>> {
+    match absent(local_child(root, task.as_ref()))? {
+        Some(directory) => direct_slot(&directory, importer).map(Some),
+        None if ownership::pending(root, task)? => legacy_slot(true).map(Some),
+        None => Ok(None),
+    }
+}
+
+#[derive(Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub(super) struct Retired {
+    pub game_id: String,
+    pub task_id: String,
+    pub mode: MigotoMode,
+}
+
+impl Retired {
+    pub(super) fn remove(&self, reply: &mut super::Snapshot) -> io::Result<File> {
+        // 重新读取的状态必须仍是无活动映射的同一任务和模式。
+        // 即使请求来自旧窗口，也不能撤销恢复映射后的新部署。
+        if !reply.retired_deployments.contains(self) {
+            return Err(super::invalid("旧部署记录已变化，请刷新后重试。"));
+        }
+        let lease = guard::game(&self.game_id)?;
+        remove_deployment(&reply.data_dir, &self.task_id, self.mode)?;
+        reply.retired_deployments.retain(|row| row != self);
+        Ok(lease)
+    }
+}
+
+// 与清理共用已登记和成功安装任务范围，不枚举磁盘上的无主目录。
+pub(super) fn retired(db: &Connection, live: &[ImporterStatus], roots: (Option<&File>, Option<&File>)) -> io::Result<Vec<Retired>> {
+    let (Some(root), dx12) = roots else { return Ok(Vec::new()) };
+    // 任务号全局唯一。仍有活动映射的任务通过原入口展示，包括已失效的后端。
+    let active: HashSet<_> = live.iter().filter_map(|row| row.task_id.as_deref()).collect();
+    let mut select = db.prepare(JOBS).map_err(io::Error::other)?;
+    let mut rows = select.query([rusqlite::types::Null]).map_err(io::Error::other)?;
+    let mut retired = Vec::new();
+    while let Some(row) = rows.next().map_err(io::Error::other)? {
+        let game_id: String = row.get(0).map_err(io::Error::other)?;
+        let task_id: String = row.get(1).map_err(io::Error::other)?;
+        if active.contains(task_id.as_str()) {
+            continue;
+        }
+        let modes = retired_modes((root, dx12), &task_id)?;
+        retired.extend(modes.into_iter().map(|mode| Retired { game_id: game_id.clone(), task_id: task_id.clone(), mode }));
+    }
+    Ok(retired)
+}
+
+// 只盘点受支持的槽位。缺少归属证明时，实际撤销仍由 ownership 拒绝。
+fn retired_modes((root, mounted): (&File, Option<&File>), task: &str) -> io::Result<Vec<MigotoMode>> {
+    let mut modes = dx12_deployment::status(mounted, Some(task))?;
+    modes.extend(direct_state(root, task, None)?.map(|slot| slot.mode));
+    Ok(modes)
 }
 
 pub(super) fn kept() -> io::Error {
@@ -119,6 +226,12 @@ pub(super) fn kept() -> io::Error {
 
 pub(super) fn partial() -> io::Error {
     io::Error::other(crate::UiIssue::new("MIGOTO_CLEANUP_PARTIAL", "部署清理未完全确认，请重新读取设置和部署状态。"))
+}
+
+pub(super) fn remove_deployment(data: &Path, task: &str, mode: MigotoMode) -> io::Result<()> {
+    // 不要求游戏磁盘在线；只清理当前登记任务的所选模式。
+    // 完成清理才更新回执中的部署状态；错误不会把尚在位的模式隐藏。
+    if mode.protocol() == Protocol::Importer { undeploy(data, task) } else { dx12_deployment::undeploy(data, task, mode) }
 }
 
 fn open_slot(parent: &File, name: &str) -> io::Result<Option<File>> {
@@ -133,7 +246,8 @@ pub(super) fn remove_slot(parent: &File, name: &str) -> io::Result<()> {
 // 显式撤销由调用者持有当前游戏的租约，不扫描该游戏的历史任务。
 pub(super) fn undeploy(data: &Path, job: &str) -> io::Result<()> {
     let data = task_cache::open_business_path(data)?;
-    let Some(root) = absent(local_child(&data, "3DMigoto".as_ref())).map_err(|_| kept())? else {
+    let root_name = &storage()?.root;
+    let Some(root) = absent(local_child(&data, root_name.as_ref())).map_err(|_| kept())? else {
         return Ok(());
     };
     remove_slot(&root, job)
@@ -148,17 +262,22 @@ impl Cleanup {
         // 没有安装历史时不探测磁盘；同一游戏的历史任务只拿一次租约。
         let Some(first) = rows.next().map_err(io::Error::other)? else { return Ok(cleanup) };
         cleanup.open_roots()?;
-        cleanup.add(first.try_into().map_err(io::Error::other)?)?;
+        cleanup.add(job(first)?)?;
         while let Some(row) = rows.next().map_err(io::Error::other)? {
-            cleanup.add(row.try_into().map_err(io::Error::other)?)?;
+            cleanup.add(job(row)?)?;
         }
-        // 所有游戏先取得租约，再核对整批；不能删完前一个才发现后一个没有授权。
-        for slot in &cleanup.slots {
+        cleanup.verify_ownership()?;
+        Ok(cleanup)
+    }
+
+    // 所有游戏先取得租约，再核对整批；不能删完前一个才发现后一个没有授权。
+    fn verify_ownership(&self) -> io::Result<()> {
+        for slot in &self.slots {
             if !ownership::verify(&slot.parent, &slot.name, slot.directory.as_ref())? {
                 return Err(kept());
             }
         }
-        Ok(cleanup)
+        Ok(())
     }
 
     fn lock(&mut self, game: String) -> io::Result<()> {
@@ -170,6 +289,8 @@ impl Cleanup {
     }
 
     fn open_roots(&mut self) -> io::Result<()> {
+        // 隔离记录错误仍使用清理诊断；声明无效则必须保留资源错误。
+        storage()?;
         let root = root().map_err(|_| kept())?;
         self.dx12 = dx12_deployment::root(root.as_ref()).map_err(|_| kept())?.map(Rc::new);
         self.root = root.map(Rc::new);
@@ -205,7 +326,7 @@ impl Cleanup {
         let Some(root) = &self.dx12 else { return Ok(()) };
         let Some(parent) = open_slot(root, job)?.map(Rc::new) else { return Ok(()) };
         // 任务目录只是容器；未知模式、手动文件不属于任何已发布模式。
-        for mode in dx12_deployment::Mode::DX12 {
+        for mode in MigotoMode::slotted()? {
             collect(&mut self.slots, &parent, mode.folder())?;
         }
         Ok(())
@@ -218,17 +339,8 @@ impl Cleanup {
         for slot in rest {
             slot.retire().map_err(|_| partial())?;
         }
-        self.confirm_pruned()
-    }
-
-    fn confirm_pruned(&self) -> io::Result<()> {
         // 某个先处理的名字可能在清理后续目标时重新出现；不对外声称仍然为空。
-        for slot in &self.slots {
-            if slot.present().map_err(|_| partial())? {
-                return Err(partial());
-            }
-        }
-        Ok(())
+        self.slots.iter().try_for_each(Slot::confirm_retired)
     }
 
     // 文件系统清理不能随 SQLite 回滚；提交或回执失败不能当成一次未执行的保存。

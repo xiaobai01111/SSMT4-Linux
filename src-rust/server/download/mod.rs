@@ -19,6 +19,7 @@ mod persistence;
 mod progress;
 #[cfg(test)]
 mod progress_tests;
+mod proxy;
 #[cfg(test)]
 mod rate_tests;
 mod recovery;
@@ -32,7 +33,7 @@ mod task;
 mod verify_tests;
 pub(crate) use game_members::MemberPlan;
 pub(crate) use integrity::hash_span;
-pub use limits::{Limits, ui_download_config};
+pub use limits::{DOWNLOAD_SETTINGS_LIMIT, Limits, ui_download_config};
 pub(crate) use progress::Meter;
 pub use progress::TaskSnapshot;
 pub(crate) use recovery::{
@@ -313,7 +314,8 @@ impl DownloadManager {
         // 恢复前先持有整个数据根的独占租约。
         let ownership = service_lock::ServiceLock::for_user(&dirs, data, lease)?;
         let store = persistence::Store::durable(&super::task_cache::root()?, ownership, Some(database))?;
-        Self::with_store(transport::Client::configured(limits), (limits, store))
+        let client = transport::Client::with_proxy(limits, proxy::preference(&settings)?);
+        Self::with_store(client, (limits, store))
     }
 
     #[cfg(test)]

@@ -10,7 +10,7 @@ const prefix = 'dataRecovery.gameVerify.'
 // 安装号超出 JS 安全整数，校验和轮询必须原样传递字符串。
 const job = '9007199254740993'
 const item = { id: 'installed', key: `fixture/${job}`, kind: 'installed-game', state: 'unavailable', generation: 2,
-  fields: [], actions: [] } satisfies MetadataItem
+  fields: [], actions: [], verifyGame: { game: 'fixture', job } } satisfies MetadataItem
 const running = { action: 'verify', phase: 'running', jobId: job, runId: '4', verifiedFiles: null, error: null } satisfies GameVerificationReceipt
 
 function mountGameVerify(gameVerification?: object) {
@@ -57,15 +57,25 @@ test('安装代次改变后不会显示旧校验结果，非逐安装行不提�
   disabled.value = false
   await nextTick()
   button(root, prefix + 'action').click()
-  row.value = { ...item, key: 'fixture/3' }
+  row.value = { ...item, key: 'fixture/3', verifyGame: { game: 'fixture', job: '3' } }
   receipt.resolve({ value: running })
   await nextTick()
   expect(root.querySelector('[data-game-verify-result]')).toBeNull()
   expect(status).not.toHaveBeenCalled()
   // 汇总行没有单次安装所需的精确身份。
-  row.value = { ...item, key: '*' }
+  row.value = { ...item, key: '*', verifyGame: undefined }
   await nextTick()
   expect(root.querySelector('.issue-game-verify')).toBeNull()
+})
+
+test('下载通道不可用时按错误码翻译，保留失败回执给出的诊断号', async () => {
+  const errorCode = 'DOWNLOAD_NOT_READY'
+  // 校验通过同一条通道发出，但此时不能推断任何文件检查结果。
+  const start = vi.fn(async () => ({ error: errorCode, errorCode, operationId: 'a-1-b' }))
+  const { root } = await mountGameVerify({ start })
+  button(root, prefix + 'action').click()
+  await vi.waitFor(() => expect(root.textContent).toContain(t('download.failure.notReady') + ' [诊断 a-1-b]'))
+  expect(root.textContent).not.toContain(errorCode)
 })
 
 test('桥不可用时给出下一步，不把无法检查说成文件不匹配', async () => {

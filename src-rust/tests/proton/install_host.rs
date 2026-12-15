@@ -59,6 +59,12 @@ fn interrupted_network_pauses_until_explicit_resume() {
     run("network_pause");
 }
 
+// API 移除后保留已冻结任务、离线目录和本机安装，但不能拿旧链接发起新下载。
+#[test]
+fn missing_routes_preserve_frozen_components_and_reject_new_requests() {
+    run("missing_routes");
+}
+
 #[test]
 fn installation_control_receipt_and_failure() {
     run("installation");
@@ -187,7 +193,7 @@ fn at_commit() -> Result<(), Box<dyn std::error::Error>> {
     let _lease = ssmt4_linux::storage_session(false)?;
     if let Some(id) = env::var_os("SSMT4_CHECKPOINT_REMOVE") {
         // 和独立 CLI 共用卸载入口；测试探针不出现在生产命令或 IPC 协议中。
-        ssmt4_linux::proton::ui_proton(&["remove".into(), id], std::io::sink())?;
+        ssmt4_linux::proton::ui_legacy_component("proton", &["remove".into(), id], std::io::sink())?;
     } else {
         ssmt4_linux::proton::download_center_host()?;
     }

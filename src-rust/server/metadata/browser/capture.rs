@@ -1,5 +1,5 @@
 //! 收集已有浏览器来源；在线只读最后的观测，不额外打开档案或创建空的 IndexedDB。
-//! 数据根决定档案，配置根不会改变 Chromium 权威存储的位置。
+//! 已迁移的 Chromium 档案独立于活动数据和配置根。
 //! 报告既包含可信头里已有的角色，也包含本轮严格读出的新增角色。
 use super::{
     OFFLINE_REQUIRED, RECOVERY_ORIGIN, SOURCE_RECHECK, UNOBSERVED,
@@ -24,7 +24,7 @@ pub(in crate::server::metadata) fn capture(data: &Path, _: &Path, snapshot: &mut
     let rechecks = store.as_ref().map(|s| observation::rechecks(&s.db)).transpose()?.unwrap_or_default();
     mark_profile(snapshot, store.as_ref(), (&profile, required.is_some()))?;
     let pending = snapshot.suspect_browser_profile && !exclusive;
-    let (unverified, confirmed_empty) = shared_profile((store.as_ref(), data), profile, (&catalog, pending))?;
+    let (unverified, confirmed_empty) = shared_profile(store.as_ref(), profile, (&catalog, pending))?;
     let capture = Capture {
         store: store.as_ref(),
         profile: &unverified,
@@ -78,12 +78,12 @@ pub(super) fn origins(store: Option<&Store>, profile: Option<&Profile>) -> io::R
 
 // 共享只缺读数，不会抹去已经核实的缺失或目录代次变化。
 fn shared_profile(
-    (store, data): (Option<&Store>, &Path),
+    store: Option<&Store>,
     profile: io::Result<Profile>,
     (catalog, pending): (&BTreeSet<String>, bool),
 ) -> io::Result<(io::Result<Profile>, bool)> {
     let (Some(store), Ok(current), true) = (store, &profile, pending) else { return Ok((profile, false)) };
-    if rebuild::reset::shared_empty(store, (data, current), catalog)? {
+    if rebuild::reset::shared_empty(store, current, catalog)? {
         return Ok((profile, true));
     }
     Ok((Err(io::Error::new(io::ErrorKind::InvalidData, OFFLINE_REQUIRED)), false))
@@ -109,10 +109,9 @@ pub(super) fn has_storage(profile: &Profile) -> bool {
 
 // 已有绑定需要核对，纯扫描无权把新目录当成正式档案。
 fn bound_profile(data: &Path, store: Option<&Store>) -> io::Result<Profile> {
-    let profile = Profile::locate(data)?;
-    if let Some(store) = store {
-        profile.check_binding(store)?;
-    }
+    let Some(store) = store else { return Profile::locate(data) };
+    let profile = Profile::current(store)?;
+    profile.check_binding(store)?;
     Ok(profile)
 }
 

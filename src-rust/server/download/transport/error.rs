@@ -20,6 +20,9 @@ pub(in super::super) enum TransferError {
     // 只有本地 I/O 保留原始错误；网络错误只使用经过脱敏的类别。
     #[error("分段工人失败（{0}）")]
     Worker(#[source] io::Error),
+    // 代理配置或隧道被拒绝时暂停，修正设置后保留已校验的块。
+    #[error("{0}")]
+    Proxy(&'static str),
     #[error("HTTP 协议错误（{0}）")]
     Redirect(&'static str),
     #[error("HTTP 协议错误（{0}）")]
@@ -43,7 +46,7 @@ impl TransferError {
     /// 聚合镜像后只要仍有可能恢复的来源，用户就能重开一次尝试；不解析诊断文本。
     pub(in super::super) fn recoverable(&self) -> bool {
         match self {
-            Self::Backoff(_) | Self::Exhausted(_) => true,
+            Self::Backoff(_) | Self::Exhausted(_) | Self::Proxy(_) => true,
             Self::SourcesExhausted(failures) => failures.iter().any(|f| f.recoverable),
             error => super::retry::temporary(error),
         }
@@ -59,6 +62,7 @@ impl TransferError {
         match error {
             ureq::Error::Io(error) if https && error.kind() == io::ErrorKind::InvalidData => Self::tls(),
             ureq::Error::Io(error) => Self::Network(NetworkError::Io(IoPhase::Connection, error.kind())),
+            ureq::Error::ConnectProxyFailed(_) => Self::Proxy("下载代理未能建立隧道，请检查代理设置"),
             ureq::Error::ConnectionFailed => Self::Network(NetworkError::Io(IoPhase::Connection, io::ErrorKind::ConnectionRefused)),
             other => Self::response(other),
         }

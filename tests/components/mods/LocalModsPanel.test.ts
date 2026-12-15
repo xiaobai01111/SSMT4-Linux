@@ -17,7 +17,7 @@ test('按作者搜索和按状态筛选，全部选中只作用于当前可管�
   expect(zebraRow.textContent).toContain(zebra.updatedAt)
   const looseRow = row(panel, loose.name)
   expect(looseRow.textContent).toContain(t('mods.local.looseIni'))
-  expect(button(looseRow, 'mods.local.actionDisable').disabled).toBe(true)
+  expect(element<HTMLButtonElement>(looseRow, '[role=switch]').disabled).toBe(true)
   expect(button(looseRow, 'mods.local.actionUninstall').disabled).toBe(true)
   // 刻意搜索作者而非名称，并带空格与大写，验证搜索会标准化关键词。
   const search = element<HTMLInputElement>(panel, 'input[type="search"]')
@@ -57,22 +57,22 @@ test('启用和禁用单项后用宿主回执更新路径与状态', async () =>
   const { root } = await mountMods(host)
   const panel = await localReady(root)
   // 同一条目在两种状态下使用同一个稳定 ID，不需要从路径推测。
-  const enabledAtlas = { ...atlas, enabled: true, relativePath: 'Mod/Atlas' }
-  host.migoto.mods.mockResolvedValueOnce([zebra, enabledAtlas, loose])
-  button(row(panel, atlas.name), 'mods.local.actionEnable').click()
-  expect(host.migoto.mods).toHaveBeenLastCalledWith(game.id, taskId, { kind: 'change', action: 'enable', ids: [atlas.id] })
-  // 旧路径 .Mod/Atlas 包含新路径；等操作结束后比较完整路径。
+  const enabledAtlas = { ...atlas, enabled: true, relativePath: 'Mod/DX11/Mods/Atlas' }
+  host.modManagement.mods.mockResolvedValueOnce([zebra, enabledAtlas, loose])
+  element<HTMLButtonElement>(row(panel, atlas.name), '[role=switch]').click()
+  await vi.waitFor(() => expect(host.modManagement.mods).toHaveBeenLastCalledWith(game.id, taskId, { kind: 'change', action: 'enable', ids: [atlas.id] }, 'dx11'))
+  // 等操作结束后比较完整路径，确认目录和禁用后缀同时切换。
   await localReady(root)
-  expect(element(row(panel, atlas.name), '.mod-path').textContent).toBe('Mod/Atlas')
-  expect(button(row(panel, atlas.name), 'mods.local.actionEnable').disabled).toBe(true)
+  expect(element(row(panel, atlas.name), '.mod-path').textContent).toBe('Mod/DX11/Mods/Atlas')
+  expect(element(row(panel, atlas.name), '[role=switch]').getAttribute('aria-checked')).toBe('true')
   expect(element(root, '[data-tone="loaded"] .stat-value').textContent).toBe('3')
 
   // 目录前缀由宿主回执决定，只有完成后才重新计算总览。
-  host.migoto.mods.mockResolvedValueOnce(localMods)
-  button(row(panel, atlas.name), 'mods.local.actionDisable').click()
-  expect(host.migoto.mods).toHaveBeenLastCalledWith(game.id, taskId, { kind: 'change', action: 'disable', ids: [atlas.id] })
+  host.modManagement.mods.mockResolvedValueOnce(localMods)
+  element<HTMLButtonElement>(row(panel, atlas.name), '[role=switch]').click()
+  await vi.waitFor(() => expect(host.modManagement.mods).toHaveBeenLastCalledWith(game.id, taskId, { kind: 'change', action: 'disable', ids: [atlas.id] }, 'dx11'))
   await localReady(root)
-  expect(element(row(panel, atlas.name), '.mod-path').textContent).toBe('.Mod/Atlas')
+  expect(element(row(panel, atlas.name), '.mod-path').textContent).toBe('Mod/DX11/Mods/.Mods/Atlas.disable')
   expect(element(root, '[data-tone="disabled"] .stat-value').textContent).toBe('1')
 })
 
@@ -88,8 +88,8 @@ test('挂载恢复默认过滤；批量启用仅提交当前可见条目', async
   element<HTMLInputElement>(panel, `input[aria-label="${t('mods.local.selectAll')}"]`).click()
   await nextTick()
   // 启用后条目不再属于当前筛选；回执到达前不能误选隐藏的其他 Mod。
-  host.migoto.mods.mockResolvedValueOnce([zebra, { ...atlas, enabled: true, relativePath: 'Mod/Atlas' }, loose])
+  host.modManagement.mods.mockResolvedValueOnce([zebra, { ...atlas, enabled: true, relativePath: 'Mod/DX11/Mods/Atlas' }, loose])
   button(panel, 'mods.local.enableSelected').click()
-  expect(host.migoto.mods).toHaveBeenLastCalledWith(game.id, taskId, { kind: 'change', action: 'enable', ids: [atlas.id] })
+  await vi.waitFor(() => expect(host.modManagement.mods).toHaveBeenLastCalledWith(game.id, taskId, { kind: 'change', action: 'enable', ids: [atlas.id] }, 'dx11'))
   await vi.waitFor(() => expect(localRows(panel)).toEqual([]))
 })

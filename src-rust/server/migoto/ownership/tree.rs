@@ -165,6 +165,11 @@ impl<F: FnMut(&str, &File) -> io::Result<bool>> Walk<F> {
     }
 }
 
+// 私有部署与资源校验也按固定句柄枚举。回调只决定是否进入真实目录。
+pub(super) fn walk(directory: &File, visit: impl FnMut(&str, &File) -> io::Result<bool>) -> io::Result<()> {
+    Walk { prefix: String::new(), sync: false, visit }.children(directory)
+}
+
 pub(super) fn issue(directory: &File) -> io::Result<Inventory> {
     let mut entries = Inventory::new();
     // 签发时登记全树，验证时只接受这些已知的相对路径。

@@ -3,7 +3,6 @@
 from pathlib import Path
 import fcntl
 import json
-import shutil
 import subprocess
 
 from download.seed import environment
@@ -24,7 +23,7 @@ def reject_entry(host, root):
 
 def helper(fx, args, payload):
     # 从与桌面相同的工作目录调用真实助手；测试只规划启动并验证部署门控。
-    env = dict(environment(fx.home), SSMT4_RUNTIME_NODE=shutil.which('node'))
+    env = environment(fx.home)
     return subprocess.run([fx.binary, *args], env=env,
                           cwd=Path(__file__).resolve().parents[4], input=json.dumps(payload),
                           text=True, capture_output=True, timeout=10)
@@ -77,8 +76,13 @@ def check_no_ownership(host, job, mapping):
 
 def standalone(fx):
     root = external_body(fx)
+    old = root / 'Old Launcher.exe'
+    old.write_bytes(b'still present')
+    profile = {'launch': {'executable': str(old), 'args': '-windowed'}, 'info': {'name': '示例'}}
+    assert profile_action(fx, 'save', profile) == profile
     with fx.host() as host:
         binding = check_workspace(host, root)
+        check_custom_entry(fx, host, (binding, profile))
         job = binding['jobId']
         check_no_ownership(host, job, Path(binding['gameDir']))
     # 真正迁移活动数据根，再用新宿主观察映射，而不是临时改展示路径。
@@ -101,17 +105,47 @@ def standalone(fx):
         assert host.value('gameStatus', gameId=GAME)['imported'] is None
 
 
+def profile_action(fx, action, payload=None):
+    result = helper(fx, ('ui-game-profile', action, GAME), payload or {})
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def check_custom_entry(fx, host, expected_state):
+    binding, old = expected_state
+    root = Path(binding['root'])
+    # 留空重绑保留旧设置。相同的登记路径经用户明确确认后应覆盖仍存在的旧程序。
+    assert profile_action(fx, 'read') == old
+    resolved(fx, Path(old['launch']['executable']), old)
+    assert bind(host, root, ENTRY) == binding
+    expected = {**old, 'launch': {**old['launch'], 'executable': str(root / ENTRY)}}
+    assert profile_action(fx, 'read') == expected
+    resolved(fx, root / ENTRY, expected)
+    # 草稿、真实保存和重新读取使用同一个相对路径，不能从当前工作目录解析。
+    draft = {'launch': {'executable': ENTRY, 'args': '-windowed'}}
+    resolved(fx, root / ENTRY, draft)
+    assert profile_action(fx, 'save', draft) == draft
+    resolved(fx, root / ENTRY, profile_action(fx, 'read'))
+    for invalid in ('../Old.exe', 'bin/../Old.exe', 'C:/Other.exe', 'bin//Game.exe'):
+        assert helper(fx, ('ui-game-profile', 'save', GAME), {'launch': {'executable': invalid}}).returncode != 0
+    (root / 'Link.exe').symlink_to(root / ENTRY)
+    assert helper(fx, ('ui-game-profile', 'paths', GAME), {'launch': {'executable': 'Link.exe'}}).returncode != 0
+    assert profile_action(fx, 'read') == draft
+
+
 def correct_entry(fx, host, binding):
     # 路径解析验证使用宿主返回的原根，不能从可执行文件的父目录反推出根。
     root = Path(binding['root'])
     resolved(fx, root / ENTRY)
     # 填错新入口不应先解除可以启动的旧登记。
     reject_entry(host, root)
+    assert profile_action(fx, 'read')['launch']['executable'] == ENTRY
     resolved(fx, root / ENTRY)
     # 入口改名只更正根内路径，不能丢弃已创建的 Prefix 或分配新号。
     other = (root / ENTRY).rename(root / '新 入口.exe')
     assert host.value('gameStatus', gameId=GAME)['imported']['state'] == 'missingEntry'
     assert bind(host, root, other.name)['jobId'] == binding['jobId']
+    assert profile_action(fx, 'read')['launch'] == {'executable': str(other), 'args': '-windowed'}
     resolved(fx, other)
     return other
 
@@ -173,10 +207,15 @@ def check_associated_entry(fx, imported):
     ledger.write_text(ledger.read_text() + '\n"3DMigoto" = "1.0.0"\n')
     assert imported['entry'] == ''
     require_deploy_error(fx, '.exe 入口')
+    # 发行商启动器的已有配置不能被关联正文的相对入口改写。
+    profile = {'launch': {'executable': '/custom/Launcher.exe'}}
+    assert profile_action(fx, 'save', profile) == profile
+    assert helper(fx, ('ui-game-profile', 'save', GAME), {'launch': {'executable': ENTRY}}).returncode != 0
     with fx.host() as host:
         root = imported['root']
         corrected = bind(host, root, ENTRY)
         assert corrected == {**imported, 'entry': ENTRY}
+        assert profile_action(fx, 'read') == profile
         reject_entry(host, root)
         assert host.value('gameStatus', gameId=GAME)['imported'] == corrected
     # 登记补录后部署已越过正文门控，进入 Bridge 文件检查。

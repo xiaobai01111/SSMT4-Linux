@@ -208,7 +208,7 @@ onMounted(() => publish('idle'))
   </div>
 </template>
 
-<style scoped src="./document-step.css"></style>
+<style scoped src="./documentStep.css"></style>
 <style scoped>
 .environment-step {
   --color-neutral: var(--muted);

@@ -113,3 +113,16 @@ test('高级运行时编辑保存字段类型并提示停用容器的影响', as
   expect(runtime.proton).toMatchObject({ windows: '11', language: 'ja', dllOverrides: 'winmm=n,b', wineDebug: '+seh',
     registryFile: '/runtime/game.reg', gamescopeResolution: '1920x1080', gamescopeRefresh: 59.94, pressureVessel: false })
 })
+
+test('按资源声明锁定设备名称输入时保留用户的筛选值', async () => {
+  const { root, runtime } = await mountRuntime()
+  const filter = input(root, 'DXVK_FILTER_DEVICE_NAME')
+  await enter(filter, 'Internal GPU')
+  input(root, 'game.runtime.disableGpuFilter').click()
+  await vi.waitFor(() => expect(filter.disabled).toBe(true))
+  // 禁用过滤只对执行时生效，用户恢复筛选后应看到之前设置的值。
+  expect(runtime.dxvk.gpuFilter).toBe('Internal GPU')
+  input(root, 'game.runtime.disableGpuFilter').click()
+  await vi.waitFor(() => expect(filter.disabled).toBe(false))
+  expect(filter.value).toBe('Internal GPU')
+})

@@ -1,5 +1,5 @@
 //! 普通编辑、同名换件与重启都经过真实助手；仅在临时 HOME 模拟旧版待办。
-use super::{Home, Result, Value, business_db::close_fixture, move_fixture, read_fixture, write_fixture};
+use super::{Home, Result, Value, business_db::close_fixture, edit, move_fixture, read_fixture, write_fixture};
 use anyhow::Context;
 use rusqlite::{Connection, OpenFlags};
 use std::{
@@ -60,8 +60,10 @@ impl Config {
                 let games = home.root().join("config/games");
                 fs::create_dir_all(&games)?;
                 let path = games.join("consent.conf");
-                write_fixture(&path, "version=2\ngame_id=consent\napi_token=fixture-old\nquality=trusted\n")?;
+                let legacy = "version=2\ngame_id=consent\napi_token=fixture-old\nquality=trusted\n";
+                write_fixture(&path, legacy)?;
                 home.ok(&[], None)?;
+                assert_eq!(read_fixture(&path)?, legacy.as_bytes());
                 (path, "config-game", "consent", "quality")
             }
         };
@@ -135,7 +137,10 @@ impl Config {
         // 除了原件留存，还要从真实报告核对本次方向已完成而非依然等待。
         assert_eq!(report["pending"], false, "恢复必须结算，而非只改文件");
         assert_eq!(self.item(report)?["state"], "consistent");
-        assert_eq!(read_fixture(&self.path)?, expected.as_bytes());
+        let published = fs::read_to_string(&self.path)?;
+        super::config_document::parse(&published)?;
+        // 旧游戏字段合并后会新写 TOML，归档仍须逐字节匹配旧原件。
+        assert_eq!(published, super::config_fixture::published_text(expected)?);
         // 原件必须是发布前的实际现场，不能用 check 时的旧字节替代。
         let dir = self.path.parent().context("配置文件缺少父目录")?;
         let name = self.path.file_name().context("配置文件缺少文件名")?;
@@ -238,13 +243,6 @@ fn measure_once() -> Result {
 fn identity(path: &Path) -> Result<(u64, u64)> {
     let stat = fs::metadata(path)?;
     Ok((stat.dev(), stat.ino()))
-}
-
-fn edit(text: &str, field: &str, (before, after): (&str, &str)) -> String {
-    // 只允许修改夹具所声明的一个字段，避免测试因为替换未发生而假通过。
-    let old = format!("{field}={before}\n");
-    assert_eq!(text.matches(&old).count(), 1, "没有唯一的测试字段 {field}={before}");
-    text.replace(&old, &format!("{field}={after}\n"))
 }
 
 #[test]

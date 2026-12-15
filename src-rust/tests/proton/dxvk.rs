@@ -8,7 +8,7 @@ use tempfile::tempdir;
 fn helper(home: &Path, kind: &str) -> Command {
     // 空路径下只能使用 Rust 后端，不能调用测试机的其他运行时。
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_ssmt4-linux"));
-    cmd.env("HOME", home).env("PATH", "").current_dir(home).env_remove("SSMT4_PROTON_SOCKET").arg(kind);
+    cmd.env("HOME", home).env("PATH", "").current_dir(home).env_remove("SSMT4_DOWNLOAD_SOCKET").arg(kind);
     cmd
 }
 
@@ -59,6 +59,8 @@ fn only_dxvk_receipts_authorize_dxvk_removal() -> io::Result<()> {
     fixture(&directory.join(".ssmt4-dxvk.toml"), saved)?;
     let listed = json(helper().arg("local").output()?)?;
     assert_eq!(listed["versions"][0]["family"], "D7VK");
+    assert_eq!(listed["versions"][0]["canRemove"], true);
+    assert_eq!(listed["releaseActions"]["d7vk.1.2"], "installed");
     // 小写旧目录消失仅代表迁移成功。验证大写目录的收据后，再对实际卸载目标断言。
     let installed = home.path().join(".SSMT4-Linux/DXVK/D7VK/fixture");
     assert_eq!(listed["versions"][0]["path"].as_str(), installed.to_str());
@@ -67,6 +69,9 @@ fn only_dxvk_receipts_authorize_dxvk_removal() -> io::Result<()> {
     json(helper().args(["remove", "d7vk.1.2"]).output()?)?;
     assert!(!installed.exists());
     assert!(installed.parent().unwrap().is_dir());
+    // 重扫本地库即可解除占用，不需要为了更新操作状态查询线上目录。
+    let after = json(helper().arg("local").output()?)?;
+    assert_eq!(after["releaseActions"], serde_json::json!({}));
     Ok(())
 }
 
@@ -96,6 +101,8 @@ fn inaccessible_family_preserves_registration_until_it_returns() -> io::Result<(
     // 离线登记仍显示原定路径，但既不是重新分配目标的依据，也不能授权移除登记。
     assert_eq!(listed["versions"][0]["path"].as_str(), actual.to_str());
     assert_eq!(listed["versions"][0]["missing"], true);
+    assert_eq!(listed["versions"][0]["canRemove"], false);
+    assert_eq!(listed["releaseActions"]["tool.1.2"], "installed");
     let refused = cmd().args(["remove", "tool.1.2"]).output()?;
     assert!(!refused.status.success());
     if bypasses_mode {
@@ -104,6 +111,7 @@ fn inaccessible_family_preserves_registration_until_it_returns() -> io::Result<(
     }
     fs::set_permissions(&parent, saved)?;
     // 此旧包没入口，但收据重新可核实，不应把受损版本遗留为不可卸载。
+    assert_eq!(json(cmd().arg("local").output()?)?["versions"][0]["canRemove"], true);
     json(cmd().args(["remove", "tool.1.2"]).output()?)?;
     assert!(!actual.exists());
     Ok(())

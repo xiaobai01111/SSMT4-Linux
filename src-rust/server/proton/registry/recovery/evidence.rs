@@ -116,7 +116,7 @@ impl Site {
 
 // 顶层类别允许独立挂载，其家族和版本不能跨进链接或另一挂载。
 fn open_tree(data: &File, kind: Kind, row: &Row) -> io::Result<File> {
-    let library = layout::root_dir(data, kind.label())?;
+    let library = layout::root_dir(data, kind.installed_directory())?;
     let family = layout::local_dir(&library, &row.family_dir)?;
     layout::local_dir(&family, &row.version_dir)
 }

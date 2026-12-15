@@ -1,6 +1,9 @@
 //! 旧客户端仍提交裸请求。
 //! 带诊断号的请求使用同一业务解析器，绝不重放失败的命令。
-use super::{jobs::Center, protocol};
+use super::{
+    jobs::Center,
+    protocol::{self, Client},
+};
 use crate::logging::{Event, Level};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -30,32 +33,40 @@ struct Context<'a> {
     game_id: Option<&'a str>,
 }
 
-fn route(center: &Center<'_>, line: &[u8]) -> io::Result<protocol::Value> {
+fn route(center: &Center<'_>, line: &[u8], client: Client) -> io::Result<protocol::Value> {
     // 带诊断号与裸请求共用同一路由，缓存操作仍由下载中心的生命周期管理。
     match center.cache.dispatch_if_supported(line) {
         Some(reply) => reply.map(protocol::Value::Cache),
-        None => protocol::dispatch(center, line),
+        None => protocol::dispatch(center, line, client),
     }
 }
 
 pub(super) fn dispatch(center: &Center<'_>, bytes: &[u8]) -> io::Result<protocol::Value> {
     let Ok(envelope) = serde_json::from_slice::<Envelope>(bytes) else {
-        return route(center, bytes);
+        return route(center, bytes, Client::Cli);
     };
-    if !crate::logging::valid_operation(envelope.operation_id) {
+    requested(center, (envelope.request, Some(envelope.operation_id)), Client::Cli)
+}
+
+// 窗口消息从已验证的通道进入，旧 CLI 的裸请求和诊断信封继续兼容。
+pub(super) fn requested(center: &Center<'_>, (request, id): (&RawValue, Option<&str>), client: Client) -> io::Result<protocol::Value> {
+    let raw = request.get();
+    let Some(id) = id else {
+        return route(center, raw.as_bytes(), client);
+    };
+    if !crate::logging::valid_operation(id) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "诊断编号无效"));
     }
-    let raw = envelope.request.get();
     let context: Context = serde_json::from_str(raw)?;
     // 操作耗时从正式分派开始，不受墙钟校准影响。
     let start = Instant::now();
     // 保留原始 JSON 字节，重复字段和非法请求仍由正式协议拒绝。
-    let result = route(center, raw.as_bytes());
-    let event = context.event(&result, envelope.operation_id);
+    let result = route(center, raw.as_bytes(), client);
+    let event = context.event(&result, id);
     event.elapsed_since(start).record();
     // 只有已上报的错误才回显诊断号，
     // 桌面仍可补记协议或传输故障。
-    result.map_err(|cause| io::Error::new(cause.kind(), Reported { id: envelope.operation_id.into(), cause }))
+    result.map_err(|cause| io::Error::new(cause.kind(), Reported { id: id.into(), cause }))
 }
 
 impl Context<'_> {

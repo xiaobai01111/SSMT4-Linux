@@ -10,6 +10,7 @@ import { gameErrorKey, gameImportIssue } from '@/features/games/error'
 
 const props = defineProps<{
   status: GameInstallStatus, locked: boolean, execute: (action: () => Promise<void>) => Promise<void>,
+  bindEntry?: (commit: () => Promise<unknown>) => Promise<void>, entryConflict?: boolean,
 }>()
 const t = useUiText(), id = useId()
 const desktop = window.ssmt4Desktop
@@ -29,7 +30,7 @@ const busy = computed(() => picking.value || props.locked)
 const canBind = computed(() => associated.value || channels.value.length > 0)
 const canCorrect = computed(() => {
   const row = imported.value, installed = props.status.installed
-  if (row?.state !== 'ready' && row?.state !== 'missingEntry') return false
+  if (!row || !['ready', 'missingEntry', 'runtimeMismatch'].includes(row.state)) return false
   return !associated.value || (row.associated && installed?.entryInPrefix === true && row.jobId === installed.jobId)
 })
 const channel = computed(() => {
@@ -45,8 +46,8 @@ const channel = computed(() => {
 const canSubmit = computed(() => {
   const row = imported.value, form = draft.value
   if (!form || busy.value || channel.value === undefined) return false
-  // 编辑只提交当前根内不同的显式入口，绝不附带重选目录或渠道。
-  return !row || (canCorrect.value && form.entry !== '' && form.entry !== row.entry)
+  // 登记已正确但自定义路径仍冲突时，允许原样确认，仍须由宿主重新核验文件。
+  return !row || (canCorrect.value && form.entry !== '' && (form.entry !== row.entry || props.entryConflict))
 })
 // 其他窗口变更登记时丢掉旧草稿和确认，避免把它们用到新绑定。
 watch([() => props.status.installed?.jobId, () => imported.value?.jobId, () => imported.value?.root, () => imported.value?.entry], () => {
@@ -84,10 +85,12 @@ function edit() {
   if (row && canCorrect.value) draft.value = { root: row.root, channel: row.channel, entry: row.state === 'missingEntry' ? '' : row.entry }
 }
 
-function mutate(action: () => Promise<ProtonReply<unknown>>, fallback: string) {
+function mutate(action: () => Promise<ProtonReply<unknown>>, fallback: string, syncEntry = false) {
   void props.execute(async () => {
     try {
-      await replyValue(action(), fallback)
+      const commit = () => replyValue(action(), fallback)
+      if (syncEntry && props.bindEntry) await props.bindEntry(commit)
+      else await commit()
       draft.value = undefined
     } catch (cause) { report(cause, fallback) }
   })
@@ -97,7 +100,8 @@ function submit() {
   const form = draft.value, selected = channel.value
   if (!bridge || !canSubmit.value || !form || selected === undefined) return
   const { gameId } = props.status
-  mutate(() => bridge.bindGameDirectory(gameId, form.root, selected, form.entry), 'game.import.bindFailed')
+  const sync = !!form.entry && !associated.value && !imported.value?.prefixLauncher
+  mutate(() => bridge.bindGameDirectory(gameId, form.root, selected, form.entry), 'game.import.bindFailed', sync)
 }
 
 function forget() {
@@ -162,7 +166,9 @@ function channelName(key: string) {
       <label class="editor-field">{{ t('game.import.entry') }}
         <input v-model="draft.entry" type="text" class="input input-sm technical" dir="ltr" :disabled="busy" :aria-describedby="`${id}-entry-hint`" />
         <small :id="`${id}-entry-hint`" class="editor-help">
-          {{ t(imported ? 'game.import.correctEntryHint' : associated ? 'game.import.associateEntryHint' : 'game.import.entryHint') }}
+          {{ t(associated ? 'game.import.associateEntryHint' : imported ? 'game.import.correctEntryHint' : 'game.import.entryHint') }}
+          <span v-if="!associated && !imported?.prefixLauncher">{{ t('game.import.syncEntryHint') }}</span>
+          <span v-if="!associated">{{ t('game.import.runtimeHint') }}</span>
         </small>
       </label>
       <div class="editor-actions">

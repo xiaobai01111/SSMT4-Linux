@@ -8,6 +8,7 @@ use std::{
 
 static ROOT: OnceLock<io::Result<Option<PathBuf>>> = OnceLock::new();
 pub const RESOURCE_ENV: &str = "SSMT4_WORKTREE_RESOURCES";
+const PORT_ENV: &str = "SSMT4_DESKTOP_PORT";
 
 /// 打开存储会话前选择一次。静态桌面即使继承了开发窗口的环境也不用工作树。
 pub fn select_desktop_resources(develop: bool) -> io::Result<()> {
@@ -29,13 +30,16 @@ fn inherited_resources(supervisor: bool) -> io::Result<Option<PathBuf>> {
         return Ok(None);
     }
     let Some(path) = env::var_os(RESOURCE_ENV) else { return Ok(None) };
-    if !supervisor {
-        let Some(port) = env::var_os("SSMT4_DESKTOP_PORT") else { return Ok(None) };
-        if port.to_str().and_then(|port| port.parse::<NonZeroU16>().ok()).is_none() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "开发桌面端口无效"));
-        }
+    if !supervisor && desktop_port()?.is_none() {
+        return Ok(None);
     }
     real_resource(path.into()).map(Some)
+}
+
+fn desktop_port() -> io::Result<Option<NonZeroU16>> {
+    let Some(port) = env::var_os(PORT_ENV) else { return Ok(None) };
+    let invalid = || io::Error::new(io::ErrorKind::InvalidInput, "开发桌面端口无效");
+    Ok(Some(port.to_str().ok_or_else(invalid)?.parse().map_err(|_| invalid())?))
 }
 
 /// 独立安装监督器由下载宿主直接派生，不经过 Electron，也不持有开发服务端口。
@@ -49,6 +53,15 @@ pub(super) fn storage_resources() -> io::Result<Option<&'static Path>> {
         Ok(root) => Ok(root.as_deref()),
         Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
     }
+}
+
+// 清空环境的原生助手必须复用已确认的工作树。发布构建不会继承这两个设置。
+pub(crate) fn pass_worker_resources(command: &mut std::process::Command) -> io::Result<()> {
+    if let Some(root) = storage_resources()? {
+        let port = desktop_port()?.ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "缺少开发桌面端口"))?;
+        command.env(RESOURCE_ENV, root).env(PORT_ENV, port.to_string());
+    }
+    Ok(())
 }
 
 /// 助手只消费开发宿主传给窗口的绝对路径，发布构建不解释开发环境变量。

@@ -1,7 +1,7 @@
 //! 将档案绑定和来源的逻辑键分开：目录移动必须重新核对，来源摘要不随目录移动。
 //! 来源文本仅接受实际桌面用到的两种形状；传递给进程时仍不包含账户名、路径或参数。
 //! 可信头按来源摘要分组，观测则另行确认实际 Chromium 持有的目录代次。
-use super::{payload::bad_record, unavailable};
+use super::{migration, payload::bad_record, unavailable};
 use crate::server::{
     filesystem::{UserDirs, descriptor, ensure_writable_mount, mount_id, open_existing, volume},
     metadata::{fixed::Store, invalid, objects, scan, sql, witness::ObjectDirectory},
@@ -56,14 +56,8 @@ impl<'a> Origin<'a> {
 
     /// 索引键必须完整往返校验，不能只匹配来源前缀就决定覆盖哪个草稿。
     pub(super) fn indexed_role(&self, kind: &str, key: &str) -> io::Result<String> {
-        let role = match kind {
-            BOOKMARKS => "bookmarks".into(),
-            MODS => "mod-preferences".into(),
-            DRAFT => format!("draft:{}", key.get(65..).ok_or_else(bad_record)?),
-            _ => return Err(bad_record()),
-        };
-        let (actual_kind, actual_key) = self.key(&role)?;
-        if (actual_kind, actual_key.as_str()) != (kind, key) {
+        let (digest, role) = indexed_source(kind, key)?;
+        if digest != self.digest {
             return Err(bad_record());
         }
         Ok(role)
@@ -74,6 +68,25 @@ impl<'a> Origin<'a> {
         let tail = key.strip_prefix(self.digest.as_str());
         is_kind(kind) && tail.is_some_and(|tail| tail.is_empty() || tail.starts_with(':'))
     }
+}
+
+// 缓存报告和在线核对共用一份完整键解析。只有已知草稿角色可带摘要后缀。
+pub(super) fn indexed_source<'a>(kind: &str, key: &'a str) -> io::Result<(&'a str, String)> {
+    let (digest, role) = match kind {
+        BOOKMARKS => (key, "bookmarks".into()),
+        MODS => (key, "mod-preferences".into()),
+        DRAFT => {
+            let (digest, id) = key.split_once(':').ok_or_else(bad_record)?;
+            let role = format!("draft:{id}");
+            Role::from_name(&role)?;
+            (digest, role)
+        }
+        _ => return Err(bad_record()),
+    };
+    if !objects::valid(digest) {
+        return Err(bad_record());
+    }
+    Ok((digest, role))
 }
 
 // 解析成功仍不够：需要精确匹配 URL 库认定的规范 origin。
@@ -116,15 +129,23 @@ fn valid_game(id: &str) -> bool {
 pub(in crate::server::metadata) struct Profile {
     pub path: PathBuf,
     pub identity: String,
-    // 公开路径只供启动参数使用；交接核验依赖固定的目录描述符。
+    // 交付与关闭仍核对固定目录；Chromium 直接使用用户数据路径。
     directory: File,
     root: Option<File>,
 }
 
 impl Profile {
-    /// 档案必须是真实的用户目录；卷标识不依赖本次挂载的设备号。
+    /// 只打开真实用户目录；卷标识不依赖本次挂载的设备号。
     pub(super) fn locate(data: &Path) -> io::Result<Self> {
         Self::in_root(data, &open_existing(data)?)
+    }
+
+    pub(super) fn current(store: &Store) -> io::Result<Self> {
+        if migration::configured(&store.db)? {
+            return Self::locate(&migration::root()?);
+        }
+        let dirs = UserDirs::current()?;
+        Self::active(&dirs.data_dir(), &dirs.open_data_dir()?)
     }
 
     // 调用者已经绑定活动根，不能重新按路径打开并把替代目录当作原件。
@@ -136,8 +157,9 @@ impl Profile {
         let path = data.join(PROFILE_DIR);
         let directory = crate::server::task_cache::local_child(root, PROFILE_DIR.as_ref())?;
         let md = directory.metadata()?;
-        if md.dev() != root.metadata()?.dev() || md.uid() != rustix::process::getuid().as_raw() || md.mode() & 0o022 != 0 {
-            return Err(invalid("Chromium 档案目录不在活动数据卷或不属于用户"));
+        let parent = root.metadata()?;
+        if md.dev() != parent.dev() || parent.uid() != rustix::process::getuid().as_raw() || parent.mode() & 0o022 != 0 {
+            return Err(invalid("Chromium 档案或其父目录不属于用户"));
         }
         Ok(Self { path, identity: profile_identity(&volume::identify(root)?, md.ino()), directory, root: Some(root.try_clone()?) })
     }
@@ -183,14 +205,14 @@ impl Profile {
 
     pub(in crate::server::metadata) fn verify_handoff(&self) -> io::Result<()> {
         if self.root.is_some() {
-            let dirs = UserDirs::current()?;
-            return self.verify_active(&dirs.data_dir(), &dirs.open_data_dir()?);
+            let parent = self.path.parent().ok_or_else(handoff_changed)?;
+            return self.verify_active(&open_existing(parent)?);
         }
         self.verify_directory(&open_existing(&self.path)?)
     }
 
-    fn verify_active(&self, data: &Path, root: &File) -> io::Result<()> {
-        if self.path.parent() != Some(data) || !same_attachment(self.root.as_ref().ok_or_else(unavailable)?, root)? {
+    fn verify_active(&self, root: &File) -> io::Result<()> {
+        if !same_attachment(self.root.as_ref().ok_or_else(unavailable)?, root)? {
             return Err(handoff_changed());
         }
         self.verify_directory(&crate::server::task_cache::local_child(root, PROFILE_DIR.as_ref())?)
@@ -233,45 +255,32 @@ pub(super) fn same_attachment(left: &File, right: &File) -> io::Result<bool> {
     Ok((a.dev(), a.ino()) == (b.dev(), b.ino()) && mount_id(left)? == mount_id(right)?)
 }
 
-/// 主窗口需要原档案的正式授权，与业务数据库能否启动无关。
-pub(in crate::server::metadata) fn startup_profile(allow_bind: bool) -> io::Result<(Profile, File)> {
-    let dirs = UserDirs::current()?;
-    let data = dirs.data_dir();
-    let root = dirs.open_data_dir()?;
-    // 固定库不可用时只可降级到有实际 Chromium 状态的目录，不能写入绑定。
+/// 主窗口和离线维护锁定同一个用户档案；不能回退到旧数据盘上的路径。
+pub(in crate::server::metadata) fn startup_profile(allow_bind: bool) -> io::Result<Profile> {
     let profile = match Store::existing() {
-        Ok(Some(store)) => tracked_profile((&data, &root), &store, allow_bind),
-        Ok(None) => existing_storage(&data, &root),
-        Err(error) => existing_storage(&data, &root)
-            .map_err(|unverified| io::Error::new(unverified.kind(), format!("{unverified}；绑定库不可用（{}）", error.kind()))),
-    }?;
-    let directory = profile.open_handoff()?;
-    Ok((profile, directory))
+        Ok(Some(mut store)) => {
+            profile_not_pending(&store.db)?;
+            let profile = migration::open(&mut store, allow_bind)?;
+            verify_existing_records(&store, &profile, false)?;
+            profile
+        }
+        Ok(None) => existing_storage()?,
+        Err(error) => existing_storage()
+            .map_err(|unverified| io::Error::new(unverified.kind(), format!("{unverified}；绑定库不可用（{}）", error.kind())))?,
+    };
+    profile.verify_handoff()?;
+    profile.directory.try_lock().map_err(io::Error::from)?;
+    Ok(profile)
 }
 
 // 绑定库离线时只重用有实际 Chromium 状态的目录，不接管同名空壳。
-fn existing_storage(data: &Path, root: &File) -> io::Result<Profile> {
-    let profile = Profile::in_root(data, root)?;
+fn existing_storage() -> io::Result<Profile> {
+    let profile = Profile::locate(&migration::root()?)?;
     let held = profile.held_path();
-    if ["Local State", "Preferences", "IndexedDB", "Local Storage"].iter().any(|name| held.join(name).exists()) {
+    if ["Local State", "Preferences", "IndexedDB", "Local Storage", super::native::DIRECTORY].iter().any(|name| held.join(name).exists()) {
         return Ok(profile);
     }
     Err(invalid("Chromium 档案无法核验"))
-}
-
-// 已有绑定即使未读取到原件也不能通过启动流程重新领用。
-fn tracked_profile((data, root): (&Path, &File), store: &Store, allow_bind: bool) -> io::Result<Profile> {
-    let binding = ProfileBinding::load(root, &store.db, &store.objects)?;
-    profile_not_pending(&store.db)?;
-    let profile = open_startup_profile((data, root), allow_bind && binding.expected.is_none())?;
-    binding.check(&profile.identity)?;
-    verify_existing_records(store, &profile, binding.expected.is_none())?;
-    // 首次登记目录身份后才能开放页面；缺失或异常不会走到这个写点。
-    if allow_bind && !binding.stable {
-        profile.verify_handoff()?;
-        scan::save(&store.db, &binding.key, &profile.identity)?;
-    }
-    Ok(profile)
 }
 
 // 确认写下的待办与在线发现的故障都必须先交回独占维护。
@@ -283,18 +292,7 @@ fn profile_not_pending(db: &rusqlite::Connection) -> io::Result<()> {
     Ok(())
 }
 
-// 已绑定而缺失不能触发 Chromium 默认初始化，即使活动数据根仍可访问。
-fn open_startup_profile((data, root): (&Path, &File), allow_create: bool) -> io::Result<Profile> {
-    match Profile::in_root(data, root) {
-        Err(error) if allow_create && error.kind() == io::ErrorKind::NotFound => {
-            crate::server::task_cache::child(root, PROFILE_DIR.as_ref())?;
-            Profile::in_root(data, root)
-        }
-        result => result,
-    }
-}
-
-fn verify_existing_records(store: &Store, profile: &Profile, unbound: bool) -> io::Result<()> {
+pub(super) fn verify_existing_records(store: &Store, profile: &Profile, unbound: bool) -> io::Result<()> {
     // 空白档案能作为新安装使用，但不能就此领用已有的可信头。
     use super::rebuild::{has_lost_values, probe::STORAGE};
     let held = profile.held_path();
@@ -325,6 +323,7 @@ impl ProfileBinding {
             return Ok(Self { key, expected, stable: true });
         }
         let expected = legacy_binding((root, &stat), (db, objects), &volume)?;
+        // 库里已有档案时，缺少匹配的旧登记不能按首次安装认领。
         if expected.is_none() && has_binding(db)? {
             return Err(invalid("无法证明活动数据根是原 Chromium 档案所在的卷"));
         }

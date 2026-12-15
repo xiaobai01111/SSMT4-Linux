@@ -64,7 +64,7 @@ impl Source {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Serialize)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Deserialize, Serialize)]
 // 次序由宽到严，合并引用时保留限制更严的一项。
 pub(crate) enum State {
     Safe,

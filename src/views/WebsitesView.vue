@@ -6,21 +6,26 @@ import AppIcon from '@/components/icons/AppIcon.vue'
 import BookmarkEditor from '@/components/websites/BookmarkEditor.vue'
 import ContentBackdrop from '@/components/layout/ContentBackdrop.vue'
 import WebLinkCard from '@/components/websites/WebLinkCard.vue'
+import { websiteCatalog } from '@/features/websites/catalog'
 import { accessBookmarks, type Bookmark } from '@/features/storage/bookmarks'
 
 const t = useUiText()
-const catalog = computed(() => [
-  { title: 'websites.catalog.projects', sites: [
-    { name: 'SSMT4-Linux', detail: t('websites.catalog.sourceDetail'), url: 'https://github.com/xiaobai01111/SSMT4-Linux', icon: 'home' },
-    { name: t('websites.catalog.releases'), detail: t('websites.catalog.releasesDetail'), url: 'https://github.com/xiaobai01111/SSMT4-Linux/releases', icon: 'download' },
-    { name: t('websites.catalog.resourceRepo'), detail: t('websites.catalog.resourceRepoDetail'), url: 'https://github.com/xiaobai01111/SSMT4-Linux-resource', icon: 'folder' },
-  ] },
-  { title: 'websites.catalog.linuxGaming', sites: [
-    { name: 'ProtonDB', detail: t('websites.catalog.protonDbDetail'), url: 'https://www.protondb.com/', icon: 'monitor' },
-    { name: 'GE-Proton', detail: t('websites.catalog.geProtonDetail'), url: 'https://github.com/GloriousEggroll/proton-ge-custom', icon: 'layers' },
-    { name: 'DXVK', detail: t('websites.catalog.dxvkDetail'), url: 'https://github.com/doitsujin/dxvk', icon: 'grid' },
-  ] },
-] as const)
+const catalogFailed = ref(false)
+const declared = loadCatalog()
+const catalog = computed(() => declared.map(group => ({
+  title: group.title,
+  sites: group.sites.map(site => ({ ...site, name: site.name ?? t(site.name_key ?? ''), detail: t(site.detail) })),
+})))
+
+function loadCatalog() {
+  try {
+    return websiteCatalog()
+  } catch {
+    // 推荐目录属于应用资源。目录损坏时用户仍可读取、编辑和打开个人书签。
+    catalogFailed.value = true
+    return []
+  }
+}
 
 const editor = useTemplateRef<InstanceType<typeof BookmarkEditor>>('editor')
 const bookmarks = shallowRef<Bookmark[]>([])
@@ -99,6 +104,8 @@ onBeforeUnmount(() => window.removeEventListener('focus', refresh))
       </ul>
       <p v-else-if="!readFailed" class="directory-empty">{{ t(loaded ? 'websites.empty' : 'websites.loading') }}</p>
     </section>
+
+    <p v-if="catalogFailed" class="directory-empty" role="status">{{ t('websites.catalogFailed') }}</p>
 
     <section v-for="group in groups" :key="group.title" class="catalog-group" :aria-label="t(group.title)">
       <h2>{{ t(group.title) }}</h2>

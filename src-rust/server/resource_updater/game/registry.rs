@@ -48,6 +48,16 @@ pub(super) fn configuration(root: &File, name: &str) -> io::Result<Option<Game>>
 }
 
 fn read_configuration(folder: &File, name: &str) -> io::Result<Option<(Game, Vec<u8>, bool)>> {
+    let Some((config, _)) = game_source(folder)? else {
+        return Ok(None);
+    };
+    let parsed = Config::from_bytes(&config)?;
+    let has_prefix_launcher = parsed.has_prefix_launcher();
+    Ok(Some((Game::from_config(name, parsed)?, config, has_prefix_launcher)))
+}
+
+// 运行声明与游戏登记使用相同的目录句柄、大小限制和类型判断。
+pub(super) fn game_source(folder: &File) -> io::Result<Option<(Vec<u8>, toml::Table)>> {
     let Some(config) = files::optional(files::read_data(folder, "sources.toml", 1024 * 1024))? else {
         return Ok(None);
     };
@@ -56,9 +66,7 @@ fn read_configuration(folder: &File, name: &str) -> io::Result<Option<(Game, Vec
     if header.get("type").and_then(toml::Value::as_str) != Some("game") {
         return Ok(None);
     }
-    let parsed = Config::from_bytes(&config)?;
-    let has_prefix_launcher = parsed.has_prefix_launcher();
-    Ok(Some((Game::from_config(name, parsed)?, config, has_prefix_launcher)))
+    Ok(Some((config, header)))
 }
 
 /// 在改动活动文件前拒绝另一个目录抢占同一游戏 ID。

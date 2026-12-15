@@ -2,7 +2,7 @@
 
 use super::{ImportState, invalid};
 use crate::server::filesystem::{descriptor, open_existing};
-use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+use rustix::fs::{Access, AtFlags, CWD, Mode, OFlags, ResolveFlags, accessat, openat2};
 use std::{
     fs::{self, File, Metadata},
     io,
@@ -91,7 +91,7 @@ pub(super) fn searchable(dir: &File) -> Result<(), ImportState> {
 }
 
 // 入口只在已验证的根内查找；只有这里的 ENOENT 能证明路径缺失。
-pub(super) fn entry_state(root: &File, entry: &str) -> ImportState {
+pub(super) fn entry_state(root: &File, entry: &str, executable: bool) -> ImportState {
     if entry.is_empty() {
         return searchable(root).err().unwrap_or(ImportState::Ready);
     }
@@ -101,18 +101,26 @@ pub(super) fn entry_state(root: &File, entry: &str) -> ImportState {
         Err(rustix::io::Errno::NOENT) => return ImportState::MissingEntry,
         Err(e) => return probe_error(&e.into()),
     };
-    pinned_entry_state(&pinned)
+    pinned_entry_state(&pinned, executable)
 }
 
-fn pinned_entry_state(pinned: &File) -> ImportState {
-    // O_PATH 先排除 FIFO、目录和设备，再对同一 inode 验证读权限。
+fn pinned_entry_state(pinned: &File, executable: bool) -> ImportState {
+    // O_PATH 先排除 FIFO、目录和设备。执行权限由内核检查，涵盖 ACL 和 noexec 挂载。
     match pinned.metadata() {
-        Ok(meta) if meta.is_file() => match File::open(descriptor(pinned)) {
-            Ok(_) => ImportState::Ready,
-            Err(e) => probe_error(&e),
-        },
-        Ok(_) => ImportState::Unknown,
-        Err(e) => probe_error(&e),
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return ImportState::Unknown,
+        Err(e) => return probe_error(&e),
+    }
+    // 对固定句柄做权限探测，绝不在登记时尝试运行用户文件。
+    let result = if executable {
+        accessat(CWD, descriptor(pinned), Access::EXEC_OK, AtFlags::EACCESS).map_err(io::Error::from)
+    } else {
+        let readable = File::open(descriptor(pinned));
+        readable.map(drop)
+    };
+    match result {
+        Ok(()) => ImportState::Ready,
+        Err(error) => probe_error(&error),
     }
 }
 

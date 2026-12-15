@@ -8,7 +8,7 @@ use std::io::{self, PipeReader, Read};
 
 // stop 的写端只有监督线程持有；
 // 关闭时 POLLHUP 同样可读，空闲期间无需定时轮询。
-fn stopping(pipe: &PipeReader, stop: &PipeReader) -> io::Result<bool> {
+pub(crate) fn stopping(pipe: &impl std::os::fd::AsFd, stop: &PipeReader) -> io::Result<bool> {
     let mut fds = [PollFd::new(pipe, PollFlags::IN), PollFd::new(stop, PollFlags::IN)];
     retry_on_intr(|| poll(&mut fds, None))?;
     Ok(!fds[1].revents().is_empty())

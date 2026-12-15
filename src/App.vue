@@ -6,12 +6,11 @@ import { attachRouterProgress } from '@/composables/useNavigationProgress'
 import { useOnboarding } from '@/composables/useOnboarding'
 import ResourceLossNotice from '@/components/settings/maintenance/ResourceLossNotice.vue'
 import { resourceErrorKey, useMissingResourceDirectory } from '@/composables/settings/useMissingResourceDirectory'
-import { provideRecoveryCheck, shouldRetryResourceCheck } from '@/composables/settings/useRecoveryCheck'
+import { provideRecoveryCheck } from '@/composables/settings/useRecoveryCheck'
 import { checkBrowserStorage } from '@/features/storage/browser'
 import { usePreferencesStore } from '@/stores/preferences'
 import { showNotification } from '@/features/feedback/notifications'
 import { useVersionJobsStore } from '@/stores/downloads/versionJobs'
-import { selectVersionRelease } from '@/desktop/version-check'
 
 // 静态桌面和已完成引导的档案不需要下载向导及八个步骤的依赖。
 const OnboardingWizard = defineAsyncComponent(() => import('@/components/onboarding/OnboardingWizard.vue'))
@@ -28,7 +27,7 @@ const startupAnomaly = { key: desktop?.recovery ? 'dataRecovery.temporaryProfile
 const startupIssue = shallowRef<{ key: string, operationId?: string } | undefined>(desktop?.startupIssue || desktop?.recovery ? startupAnomaly : undefined)
 const startupNoticeDismissed = ref(false)
 const startupResourcePending = ref(false)
-const startingBrowser = ref(!!desktop && !desktop.recovery)
+const startingRecoveryCheck = ref(!!desktop)
 const router = useRouter()
 attachRouterProgress(router)
 const main = useTemplateRef<HTMLElement>('main')
@@ -47,11 +46,11 @@ watch(() => router.currentRoute.value.path, () => {
 
 provideRecoveryCheck(desktop?.metadata, {
   pending: startupResourcePending,
-  starting: startingBrowser,
+  starting: startingRecoveryCheck,
   onResult(reply, pageOpen) {
     if (reply && 'value' in reply) {
-      if (startupResourcePending.value) startupResourcePending.value = shouldRetryResourceCheck(reply.value)
-      if (desktop?.recovery || reply.value.mode === 'recovery') startupIssue.value = startupAnomaly
+      if (startupResourcePending.value) startupResourcePending.value = reply.value.resourcePending === true
+      if (desktop?.recovery || reply.value.startupNotices?.length || reply.value.mode === 'recovery') startupIssue.value = startupAnomaly
       else if (!reply.value.pending) startupIssue.value = undefined
     } else {
       startupResourcePending.value = false
@@ -60,12 +59,20 @@ provideRecoveryCheck(desktop?.metadata, {
     }
   },
 })
+async function startRecoveryCheck() {
+  // 隔离窗口没有原档案观测桥，只读宿主报告中的复查标记。
+  if (desktop?.recovery) {
+    const reply = await desktop.metadata.status()
+    startupResourcePending.value = !!reply && 'value' in reply && reply.value.resourcePending === true
+    return
+  }
+  const result = await checkBrowserStorage('start')
+  if (result?.needsAttention) startupIssue.value = startupAnomaly
+  startupResourcePending.value = result?.resourcePending === true
+}
 // 浏览器首次核对只限制其写入，不阻断导航或 Rust 业务操作。
-if (startingBrowser.value) {
-  void checkBrowserStorage('start').then(result => {
-    if (result?.needsAttention) startupIssue.value = startupAnomaly
-    startupResourcePending.value = result?.mode === 'normal' && result.resourcePending === true && !startupIssue.value
-  }, () => { startupIssue.value = startupAnomaly }).finally(() => { startingBrowser.value = false })
+if (desktop) {
+  void startRecoveryCheck().catch(() => { startupIssue.value = startupAnomaly }).finally(() => { startingRecoveryCheck.value = false })
 }
 
 // 存在启动异常时仅通知一次，支持自动关闭与手动关闭；进入或离开处理页后不再反复弹出。
@@ -83,6 +90,16 @@ useFeedbackNotice(() => startupIssue.value && !inRecoveryCenter.value && !startu
   onDismiss: () => { startupNoticeDismissed.value = true },
 } : undefined)
 
+const inResourceMaintenance = computed(() => router.currentRoute.value.name === 'settings' && router.currentRoute.value.query.section === 'resource-check')
+useFeedbackNotice(() => desktop?.runtimeUnavailable && !inResourceMaintenance.value ? {
+  type: 'warning', title: t('resource.runtime.title'), id: 'runtime-startup-unavailable', windowScope: true,
+  text: t('resource.runtime.unavailable'), dismissible: true,
+  action: {
+    label: t('resource.runtime.recoveryOpen'),
+    run: () => router.push({ name: 'settings', query: { section: 'resource-check' } }),
+  },
+} : undefined)
+
 useFeedbackNotice(() => preferences.unconfirmed ? {
   type: 'warning', title: t('settings.preferences.title'), text: t('configSave.unconfirmed'), persistent: true,
   action: { label: t('configSave.readCurrent'), run: () => preferences.update(), disabled: () => preferences.busy },
@@ -94,9 +111,10 @@ async function checkStartupVersion(check: NonNullable<Window['ssmt4Desktop']>['v
   try {
     const result = await check(preferences.values.includePrereleases ? 'check-preview' : 'check')
     if (!result?.report || result.error) throw result
-    const { sources, worktree, includePrereleases } = result.report
-    const { release } = selectVersionRelease(sources, true)
-    if (!release?.status) throw new Error(release?.error ?? '没有版本比较结果')
+    const { sources, recommendedIndex, worktree, includePrereleases } = result.report
+    const release = recommendedIndex === undefined ? undefined : sources[recommendedIndex]?.release
+    // 失败来源本身就携带宿主的诊断编号，重试前无需再写一条同源错误。
+    if (!release?.status) throw release?.error ? release : new Error('没有版本比较结果')
     startupVersionFailure.value = undefined
     if (release.status === 'update') {
       const key = release.prerelease ? 'resource.versions.previewUpdate'

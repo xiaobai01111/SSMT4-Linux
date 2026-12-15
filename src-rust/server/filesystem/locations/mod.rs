@@ -316,10 +316,21 @@ fn write_snapshot((home, state): (&Path, &State), resources: StartupResources, o
     Ok(serde_json::to_writer(out, &snapshot)?)
 }
 
-/// 只支持读取、选择单项和取消计划。路径切换由下一次离线启动执行。
+/// 迁移和恢复均只允许为本轮重新核实的待办申请重启。
+/// 控制标志与展示快照一同送达，窗口无需从旧报告推导权限。
+pub(crate) fn restart_reply(snapshot: serde_json::Value) -> serde_json::Value {
+    let mut reply = serde_json::json!({"restart": snapshot["pending"] == true});
+    reply["value"] = snapshot;
+    reply
+}
+
+/// 设置和重启请求都不直接切换路径，迁移由下一次离线启动执行。
 pub fn ui_storage(args: &[OsString], out: impl io::Write) -> io::Result<()> {
     let control = Control::current()?;
     let mut state = control.state()?;
+    if matches!(args, [action] if action == "restart") {
+        return Ok(serde_json::to_writer(out, &restart_reply(state.snapshot(&control.home)))?);
+    }
     apply_storage_command(&control, &mut state, args)?;
     write_snapshot((&control.home, &state), StartupResources::Ready, out)
 }

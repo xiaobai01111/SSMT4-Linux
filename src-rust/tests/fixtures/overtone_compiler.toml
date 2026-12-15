@@ -1,0 +1,4 @@
+[sources.overtone_compiler]
+version = "v1.10.2611"
+url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/v1.10.2611/dxc_2026_11_26.zip"
+sha256 = "518cca724267f5d89e1ab5610b70cdcb29311ed65bb9f20ce956f451e7245238"

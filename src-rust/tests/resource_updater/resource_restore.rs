@@ -228,6 +228,7 @@ fn legacy_source_without_tree_explains_why_full_recovery_is_unavailable() -> io:
 #[test]
 fn retry_reaps_only_the_cache_owned_interrupted_stage() -> io::Result<()> {
     let app = App::new()?;
+    let before = app.status()?;
     move_away(&app)?;
     // 模拟进程已在缓存区暂存树内写了一部分，随后在发布 rename 之前被终止。
     let (owned, scratch) = stage_paths(&app);
@@ -252,7 +253,7 @@ fn retry_reaps_only_the_cache_owned_interrupted_stage() -> io::Result<()> {
     let preserved = fs::read(unrelated.join("user-file"))?;
     assert_eq!(preserved, b"preserve");
     assert!(!app.active(PROTON).try_exists()?);
-    assert_eq!(app.status()?["resources"], json!({"resource":1,"Dxvk":1}));
+    assert_eq!(app.status()?["resources"], json!({"resource":1,"Dxvk":1,"Runtime":before["resources"]["Runtime"]}));
     Ok(())
 }
 

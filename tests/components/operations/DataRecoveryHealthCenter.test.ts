@@ -44,7 +44,7 @@ function exceptions(root: ParentNode) {
 test('健康概览区分运行模式与数据一致性，并在正常与空报告场景准确展示指标', async () => {
   // 正常模式但没有纳入校验的条目时，不能声称数据校验一致。
   const emptyNormal: MetadataStatus = {
-    ...mixedReport, reportId: 'empty-normal', mode: 'normal', startedAt: null, closedAt: 1712345000, items: [],
+    ...mixedReport, reportId: 'empty-normal', mode: 'normal', consistency: 'empty', startedAt: null, closedAt: 1712345000, items: [],
   }
   const { root: emptyRoot } = await mountRecovery(recoveryHost(emptyNormal))
   await vi.waitFor(() => expect(overview(emptyRoot)).not.toBeNull())
@@ -56,7 +56,7 @@ test('健康概览区分运行模式与数据一致性，并在正常与空报�
   expect(emptyRoot.querySelector('.recovery-workspace')).toBeNull()
 
   // 临时档案且业务库不可用时，概览明确区分窗口运行受限与数据一致性状态。
-  const degraded = recoveryHost({ ...emptyNormal, items: [consistentItem, excludedItem] })
+  const degraded = recoveryHost({ ...emptyNormal, consistency: 'healthy', items: [consistentItem, excludedItem] })
   const { root } = await mountSurface(SettingsView, {
     path: '/settings?section=data-recovery',
     globals: { ssmt4Desktop: { metadata: degraded, recovery: true, databaseReady: false } },
@@ -71,20 +71,20 @@ test('健康概览区分运行模式与数据一致性，并在正常与空报�
 test('未观测的浏览器来源不算异常或一致，手动复查后仍可处理真实记录', async () => {
   const otherSource: MetadataItem = { ...unobservedBrowser, id: 'browser-historical', key: 'b'.repeat(64) }
   const bookmarks: MetadataItem = {
-    ...unobservedBrowser, id: 'fresh-bookmarks', kind: 'browser-bookmarks', state: 'changed',
+    ...unobservedBrowser, unobservedBrowser: undefined, id: 'fresh-bookmarks', kind: 'browser-bookmarks', state: 'changed',
     generation: 2, actions: ['accept'], reason: null,
   }
-  const unavailable: MetadataItem = { ...otherSource, state: 'unavailable', reason: '已登记的浏览器档案身份已改变' }
+  const unavailable: MetadataItem = { ...otherSource, unobservedBrowser: undefined, state: 'unavailable', reason: '已登记的浏览器档案身份已改变' }
   const damaged: MetadataItem = {
-    ...otherSource, id: 'damaged-bookmarks', kind: 'browser-bookmarks', key: 'e'.repeat(64), state: 'corrupted',
+    ...otherSource, unobservedBrowser: undefined, id: 'damaged-bookmarks', kind: 'browser-bookmarks', key: 'e'.repeat(64), state: 'corrupted',
     generation: 2, reason: '书签内容已损坏，没有可用的可信副本',
   }
   // 已有待核对回执的条目不属于空观测，须保留原处理入口。
   const receipt: MetadataItem = {
-    ...unobservedBrowser, id: 'browser-receipt', key: 'c'.repeat(64),
+    ...unobservedBrowser, unobservedBrowser: undefined, id: 'browser-receipt', key: 'c'.repeat(64),
     receiptGroup: 'd'.repeat(64), receiptState: 'unavailable',
   }
-  const initial: MetadataStatus = { ...mixedReport, mode: 'normal', items: [unobservedBrowser, otherSource] }
+  const initial: MetadataStatus = { ...mixedReport, mode: 'normal', consistency: 'waiting', items: [unobservedBrowser, otherSource] }
   const fresh: MetadataStatus = { ...mixedReport, reportId: 'browser-recheck', items: [bookmarks, unavailable, damaged, receipt] }
   const metadata = recoveryHost(initial)
   metadata.check.mockResolvedValueOnce({ value: fresh })

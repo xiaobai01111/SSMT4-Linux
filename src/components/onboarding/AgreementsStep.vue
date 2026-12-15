@@ -73,7 +73,7 @@ const activeDocument = ref<typeof documents[number]>()
   </div>
 </template>
 
-<style scoped src="./document-step.css"></style>
+<style scoped src="./documentStep.css"></style>
 <style scoped>
 .license-heading { font-size: 1rem; margin: 1.25rem 0 0.5rem; }
 .license-text { margin: 0; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }

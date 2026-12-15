@@ -4,7 +4,10 @@
 mod bookmarks;
 mod credentials;
 mod draft;
-mod preferences;
+pub(super) mod preferences;
+pub(in crate::server) use preferences::validate_runtime_preferences;
+
+pub(super) use credentials::has_auth_url;
 
 use super::identity::Role;
 use crate::server::metadata::invalid;
@@ -15,12 +18,20 @@ use std::{
     io::{self, Read},
 };
 
-const MAX_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const BAD_RECORD: &str = "Chromium 用户数据格式无法完整校验，原件未修改";
 const NEEDS_URL: &str = "书签包含带凭据的地址；需重新配置，原件未修改";
 
-pub(super) fn role_read_failed(reason: &str) -> bool {
-    matches!(reason, BAD_RECORD | NEEDS_URL)
+const UNREADABLE: &str = "dataRecovery.reason.browserSourceUnreadable";
+const BOOKMARK_CREDENTIALS: &str = "dataRecovery.reason.browserSourceBookmarkCredentials";
+
+// 新观测使用稳定原因键，已保存的旧报告仍可按原语义重新核对。
+pub(super) fn read_failure(reason: &str) -> Option<&'static str> {
+    match reason {
+        BAD_RECORD | UNREADABLE => Some(UNREADABLE),
+        NEEDS_URL | BOOKMARK_CREDENTIALS => Some(BOOKMARK_CREDENTIALS),
+        _ => None,
+    }
 }
 
 /// 完整读数包含已校验值、无法读取的角色以及需要重配的凭据标签。
@@ -35,7 +46,7 @@ pub(super) struct Records {
 impl Records {
     // 凭据原因仅描述角色，不在报告或对象里带出 URL 本身。
     pub(super) fn reason(&self, role: &str) -> &'static str {
-        if self.credentials.contains(role) { NEEDS_URL } else { BAD_RECORD }
+        if self.credentials.contains(role) { BOOKMARK_CREDENTIALS } else { UNREADABLE }
     }
 
     /// 不允许同一项既声明严格读成功，又单独标为不可读。

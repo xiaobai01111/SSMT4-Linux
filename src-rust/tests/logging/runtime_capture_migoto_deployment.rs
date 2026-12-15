@@ -27,17 +27,19 @@ pub(super) fn pinned_dx12_fixture(data: &Path, db: &Connection) -> Result<(PathB
     }
     fixture_file(&library, image)?;
     fixture_file(&ini, ini_text)?;
+    // 此处模拟升级前的未签名映射，仍需要校验受保护的仓库和模板。
     let directory = data.join("resource/3DMigoto");
     fs::create_dir_all(&directory)?;
     fixture_file(
         &directory.join("sources.toml"),
         format!(
-            r#"version='1.1.0'
+            r#"version='1.0.5'
                [[sources]]
                id='zzmi'
                name='Harbor'
                game_id='{GAME}'
                repo='example/harbor'
+               dx12_package='projectbunny'
                [sources.dx12]
                argument='-use-d3d12'
                version='v1.3.28'
@@ -72,7 +74,7 @@ pub(super) fn pinned_dx12_fixture(data: &Path, db: &Connection) -> Result<(PathB
     )?;
     // 本机 Bridge 只需能被预检定位；不会执行夹具中的文件。
     let bridge = data.join("ssmt4-bridge.exe");
-    fixture_file(&bridge, "bridge is not executed")?;
+    fixture_file(&bridge, "SSMT4_BRIDGE_CONFIG_TOML_V4")?;
     let options = json!({"executable":bridge,"packageDirectory":"","libraryDirectory":"",
         "arguments":"","method":"direct","priority":"normal","delay":500,"timeout":60,"injection":"direct",
         "forceRendering":false,"silentWarnings":true,"hunting":false,"exportShaders":false,"callLogging":false,"debugLogging":false});
@@ -114,7 +116,70 @@ pub(super) fn dx12_deployment(home: &Path, action: &str, (task, mode): (&str, &s
     if action == "deploy" {
         request["packages"] = json!({"library":"","importer":""});
     }
-    complete(app(home).args(["ui-migoto", action]), &[request])
+    // 部署和撤销仅依赖后端。明确移除 Node，让回退到工作器的改动在此处失败。
+    complete(app(home).env_remove("SSMT4_RUNTIME_NODE").args(["ui-migoto", action]), &[request])
+}
+
+#[path = "runtime_capture_overtone.rs"]
+mod overtone;
+
+fn public_dx12(data: &Path, db: &Connection) -> Result<(PathBuf, PathBuf), Box<dyn std::error::Error>> {
+    register_source(data, db)?;
+    install(data, db, ENTRY)?;
+    // 切到允许部署的普通渠道；SQLite 和磁盘回执必须一起更新。
+    let changed = db.execute("UPDATE game_installations SET channel='public' WHERE game_id=?1", [GAME])?;
+    assert_eq!(changed, 1);
+    receipt(&data.join("Game/41"), ("Body", "public"), ENTRY)?;
+    pinned_dx12_fixture(data, db)
+}
+
+#[test]
+fn profile_edit_conflict_keeps_deployment_and_recovery_generation() -> TestResult {
+    let dir = tempfile::tempdir()?;
+    let home = dir.path();
+    let db = fixture_database(home)?;
+    // 配置根核对完毕后，再按真实启动流程建立恢复索引和卷身份。
+    let bootstrap = app(home).output()?;
+    assert!(bootstrap.status.success(), "{}", String::from_utf8_lossy(&bootstrap.stderr));
+    let data = home.join(".SSMT4-Linux");
+    let (library, _) = public_dx12(&data, &db)?;
+    let submit = |action, payload: &Value| -> Result<Value, Box<dyn std::error::Error>> {
+        let output = profile_reply(home, action, payload)?;
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    // 两个编辑器都从已开启的档案出发。另一端先改名，旧窗口同时改名并关闭开关。
+    let old = json!({"info":{"displayName":"old"},"launch":{"migotoEnabled":true,"migotoMode":"dx12"},"runtime":{}});
+    assert_eq!(submit("save", &old)?, old);
+    let deployed = dx12_deployment(home, "deploy", ("41", "dx12"))?;
+    assert!(deployed.status.success(), "{}", String::from_utf8_lossy(&deployed.stderr));
+    let mode = data.join("3DMigoto/dx12/41/dx12");
+    let receipt = fs::read(mode.join("deployment.json"))?;
+    let mut latest = old.clone();
+    latest["info"]["displayName"] = json!("new");
+    assert_eq!(submit("save", &latest)?, latest);
+    // 同时检查头、上一代、代次和待确认回执，防止冲突后的无效发布。
+    let index = Connection::open_with_flags(data.join("Metadata/index.sqlite3"), rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let sql = "SELECT current,previous,generation,(SELECT count(*) FROM receipts)
+               FROM heads WHERE kind='game_launch_profiles' AND key=?1";
+    let head = || -> rusqlite::Result<(String, String, i64, i64)> { index.query_row(sql, [GAME], |row| row.try_into()) };
+    let before = head()?;
+    assert_eq!(before.3, 0);
+    let mut draft = old.clone();
+    draft["info"]["displayName"] = json!("stale");
+    draft["launch"]["migotoEnabled"] = json!(false);
+    let edit = |expected, draft| submit("edit", &json!({"expected":expected,"draft":draft,"defaults":old,"replace":[]}));
+    for (input, conflict) in [(&draft, true), (&old, false)] {
+        assert_eq!(edit(&old, input)?, json!({"profile":latest,"conflict":conflict}));
+        assert_eq!(head()?, before);
+        assert_eq!(fs::read(mode.join("deployment.json"))?, receipt);
+        assert_eq!(fs::canonicalize(mode.join("dx12Library"))?, library);
+    }
+    // 使用新基线重试应当确实撤销该部署，排除“本来就无法清理”的假阳性。
+    assert_eq!(edit(&latest, &draft)?, json!({"profile":draft,"conflict":false}));
+    assert!(!mode.exists());
+    assert_eq!(head()?.2, before.2 + 1);
+    Ok(())
 }
 
 #[test]
@@ -125,19 +190,23 @@ fn migoto_dx12_deploys_and_cancels_each_mode_offline() -> TestResult {
     let home = dir.path();
     let (paths, db) = storage(home)?;
     let data = active_path(&paths, "data")?;
-    register_source(data, &db)?;
-    install(data, &db, ENTRY)?;
     let task = data.join("Game/41");
-    // 切到允许部署的普通渠道；SQLite 和磁盘回执必须一起更新。
-    db.execute("UPDATE game_installations SET channel='public' WHERE game_id=?1", [GAME])?;
-    receipt(&task, ("Body", "public"), ENTRY)?;
-    let (library, ini) = pinned_dx12_fixture(data, &db)?;
+    let (library, ini) = public_dx12(data, &db)?;
     let original = fs::read(&library)?;
     // 缓存字节独立于部署目录，模拟改动和撤销完成后都要能读到原件。
-    let assets = ["Mod", ".Mod", "ShaderFixes", "ModDX12"];
-    // 分别记录四类用户目录，取消单个模式时不能清理公共工作根。
+    // 用户启用包、禁用包和目录偏好均独立于可撤销的部署文件。
+    let assets = [
+        "Mod/DX11/Mods",
+        "Mod/DX11/Mods/.Mods/Test.disable",
+        "Mod/DX11/ShaderFixes",
+        "Mod/DX12/Mods",
+        "Mod/DX12/Mods/.Mods/Test.disable",
+        "Mod/DX12/ShaderFixes",
+        "Mod/.config",
+    ];
+    // 分别记录两种模式的用户目录，取消单个模式时不能清理公共工作根。
     for name in assets {
-        fs::create_dir(task.join(name))?;
+        fs::create_dir_all(task.join(name))?;
         fixture_file(&task.join(name).join("keep.ini"), b"user mod")?;
     }
     let change = |action, mode| -> Result<Value, Box<dyn std::error::Error>> {
@@ -232,7 +301,7 @@ fn migoto_signed_dx11_undeploy_preserves_an_edited_file_and_rejects_replacement(
     let deployed = change("deploy")?;
     assert!(deployed.status.success(), "{}", String::from_utf8_lossy(&deployed.stderr));
     let body = data.join("3DMigoto/41");
-    let personal = data.join("Game/41/Mod/personal.ini");
+    let personal = data.join("Game/41/Mod/DX11/Mods/personal.ini");
     fixture_file(&personal, b"player asset")?;
     let clean = change("undeploy")?;
     assert!(clean.status.success(), "{}", String::from_utf8_lossy(&clean.stderr));

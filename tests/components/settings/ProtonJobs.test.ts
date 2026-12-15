@@ -15,7 +15,7 @@ test('安装按类别与附件去重，任务结算后重新扫描已安装版�
   const { rows, downloads } = downloadBridge([other])
   downloads.enqueue.mockReturnValue(queued.promise)
   const proton = protonBridge()
-  const { root, jobs } = await mountVersions({ proton, downloads })
+  const { root, jobs } = await mountVersions({ versions: proton, downloads })
   await vi.waitFor(() => expect(jobs.active).toHaveLength(1))
   const panel = family(root, ge.name)
   const remote = panel.querySelectorAll('select')[1]!
@@ -50,6 +50,7 @@ test('安装按类别与附件去重，任务结算后重新扫描已安装版�
   window.dispatchEvent(new Event('focus'))
   await vi.waitFor(() => expect(button(panel, 'proton.family.installed').disabled).toBe(true))
   expect(proton.local).toHaveBeenCalledTimes(2)
+  expect(proton.remote).toHaveBeenCalledTimes(1)
   expect(summary(root, t('proton.manager.activeJobs'))).toBe('0')
   expect(summary(root, t('proton.manager.installedVersions'))).toBe('2')
   expect(root.querySelector('a[href="/downloads"]')?.textContent).toContain(t('proton.manager.downloads'))
@@ -58,11 +59,11 @@ test('安装按类别与附件去重，任务结算后重新扫描已安装版�
 test('切换选择撤销卸载确认，宿主拒绝后仍能重试同一受管附件', async () => {
   const proton = protonBridge()
   const owned = installed()
-  const missing = { ...installed(latest), missing: true }
+  const missing = { ...installed(latest), missing: true, canRemove: false }
   proton.local.mockResolvedValue({ value: library(owned, missing) })
   // 写锁拒绝用稳定错误代码本地化，原始回执只用于诊断。
   proton.remove.mockResolvedValueOnce({ ...failure('宿主写锁'), errorCode: 'VERSION_LIBRARY_BUSY', errorParams: { kind: 'Proton' } })
-  const { root } = await mountVersions({ proton })
+  const { root } = await mountVersions({ versions: proton })
   await vi.waitFor(() => expect(root.querySelector('.family-id')?.textContent).toBe(ge.id))
   const panel = family(root, ge.name)
   const local = panel.querySelector('select')!
@@ -83,12 +84,12 @@ test('切换选择撤销卸载确认，宿主拒绝后仍能重试同一受管�
   button(dialog, 'proton.family.confirmRemove').click()
   await notice(t('proton.manager.busy', { kind: 'Proton' }))
   expect(local.value).toBe(owned.path)
-  expect(proton.remove).toHaveBeenCalledExactlyOnceWith(owned.id)
+  expect(proton.remove).toHaveBeenCalledExactlyOnceWith('proton', owned.id)
   // 下次确认成功才重扫；已删除的路径应退回占位项而非选择其他版本。
   proton.local.mockResolvedValue({ value: library(missing) })
   button(panel, 'proton.family.remove').click()
   button(dialog, 'proton.family.confirmRemove').click()
   await vi.waitFor(() => expect(local.value).toBe(''))
-  expect(proton.remove.mock.calls).toEqual([[owned.id], [owned.id]])
+  expect(proton.remove.mock.calls).toEqual([['proton', owned.id], ['proton', owned.id]])
   expect([...local.options].map(option => option.value)).toEqual(['', missing.path])
 })

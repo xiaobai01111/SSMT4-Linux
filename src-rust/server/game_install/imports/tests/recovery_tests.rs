@@ -50,7 +50,7 @@ fn recovery_keeps_exact_task_and_rejects_replaced_or_offline_source() -> Test {
         let root = external_game(home)?;
         let original = Fixture::new()?;
         let binding = independent_binding(&original, &root)?;
-        let status = binding.status()?;
+        let status = binding.status(RuntimeMode::Proton)?;
         // Prefix 用户数据与外部正文都不在 SQLite 事务的写入范围内。
         write_fixture(&status.prefix.join("user.reg"), b"user data")?;
         let item = recovery_item(&original)?;
@@ -135,7 +135,7 @@ fn normal_association_can_reconfirm_directory_without_restoring_missing_entry() 
         fs::remove_file(root.join(ENTRY))?;
         // 正常关联可只确认目录，旧入口依然保留供用户更正；恢复不可借此跳过入口核验。
         original.bind(&root, "", Some(JOB))?;
-        let status = original.binding()?.status()?;
+        let status = original.binding()?.status(RuntimeMode::Proton)?;
         assert_eq!((status.entry.as_str(), status.state), (ENTRY, ImportState::MissingEntry));
         let item = recovery_item(&original)?;
         let target = Fixture::new()?;
@@ -151,6 +151,29 @@ fn normal_association_can_reconfirm_directory_without_restoring_missing_entry() 
 }
 
 #[test]
+fn explicit_entry_and_profile_commit_together() -> Test {
+    isolated("recovery_tests::explicit_entry_and_profile_commit_together", |home| {
+        let root = external_game(home)?;
+        let mut f = Fixture::new()?;
+        let mut expected = json!({"launch":{"executable":"/old.exe","migotoEnabled":true,"prefix":"/custom"},"other":{"keep":1}});
+        let inserted = f.db.execute("INSERT INTO game_launch_profiles VALUES(?1,?2)", params![GAME, expected.to_string()])?;
+        assert_eq!(inserted, 1);
+        let profile = |f: &Fixture| crate::server::game_launch::profile::load(&f.db, GAME)?.ok_or_else(|| invalid("原配置丢失"));
+        // 首次就明确指定多级入口，应当只改变已有手动路径。
+        f.bind(&root, ENTRY, None)?;
+        expected["launch"]["executable"] = json!(root.join(ENTRY));
+        assert_eq!(profile(&f)?, expected);
+        write_fixture(&root.join("Other.exe"), b"second")?;
+        // 模拟入口已核验、配置已暂写，但登记行随后拒绝更新。
+        f.db.execute_batch("CREATE TRIGGER reject_change BEFORE UPDATE ON game_directory_imports BEGIN SELECT RAISE(ABORT, 'stop'); END")?;
+        assert!(f.bind(&root, "Other.exe", None).is_err());
+        assert_eq!(f.binding()?.entry, ENTRY);
+        assert_eq!(profile(&f)?, expected);
+        Ok(())
+    })
+}
+
+#[test]
 fn recovery_receipts_track_correction_and_allow_offline_unlink() -> Test {
     isolated("recovery_tests::recovery_receipts_track_correction_and_allow_offline_unlink", |home| {
         let session = metadata::Session::start()?;
@@ -158,7 +181,7 @@ fn recovery_receipts_track_correction_and_allow_offline_unlink() -> Test {
         let root = external_game(home)?;
         let mut f = Fixture::new()?;
         f.bind(&root, ENTRY, None)?;
-        let state = f.binding()?.status()?;
+        let state = f.binding()?.status(RuntimeMode::Proton)?;
         write_fixture(&root.join("Correct.exe"), b"correct")?;
         write_fixture(&root.join("Untrusted.exe"), b"untrusted")?;
         let edited = f.db.execute("UPDATE game_directory_imports SET entry='Untrusted.exe' WHERE game_id=?1", [GAME])?;

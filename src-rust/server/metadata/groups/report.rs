@@ -4,7 +4,7 @@ use std::{collections::BTreeMap, io};
 
 pub(in crate::server::metadata) const CONFLICT: &str = "conflict";
 pub(in crate::server::metadata) const UNAVAILABLE: &str = "unavailable";
-const AWAITING_CHECK: &str = "awaitingCheck";
+pub(in crate::server::metadata) const AWAITING_CHECK: &str = "awaitingCheck";
 
 #[derive(Clone)]
 pub(in crate::server::metadata) struct Member {
