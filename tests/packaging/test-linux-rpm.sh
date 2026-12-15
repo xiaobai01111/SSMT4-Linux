@@ -8,7 +8,7 @@ cd "$work"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 unset SSMT4_RELEASE_TAG SSMT4_RPM_BUILD_IMAGE
 # 只复制打包脚本。夹具使用预发布版本，覆盖文件名中的连字符和 RPM 版本中的波浪号。
-git init -q --template=
+git init -q --template= --initial-branch=development
 mkdir -p bin src-rust/databases/dev scripts
 cp -r "$repo/scripts/build" scripts/
 linux=scripts/build/linux
@@ -64,12 +64,22 @@ reject() {
 prefix=build/SSMT4-Linux_1.2.3-rc.1_
 sources=${prefix}rpm-source
 binary=${prefix}x86_64.rpm
-# 无固定资源的日常构建仍使用共享安装树，显式试打需要提供完整源码材料。
+# 普通开发分支保留快速构建，也可以显式选择源码包。
 commit_fixture
 bash "$linux/build.sh"
 [[ ! -e $sources && $(<"$binary") == prebuilt ]]
 bash "$linux/build.sh" --local-rpm
 [[ $(<"$binary") == rebuilt && $(find "$sources" -type f | wc -l) == 3 ]]
+
+# master 不传参数也必须重新生成六个安装包和源码材料，不能沿用上一次的文件。
+git switch -qc master
+mv build previous-build
+SSMT4_RELEASE_TAG=v1.2.3-rc.1 reject
+FAULT=rebuild reject
+[[ ! -e $sources && ! -e $binary ]]
+bash "$linux/build.sh"
+[[ $(find build -maxdepth 1 -type f | wc -l) == 6 && $(<"$binary") == rebuilt ]]
+[[ $(find "$sources" -type f | wc -l) == 3 ]]
 (cd "$sources" && sha256sum -- ssmt4-linux.spec ssmt4-linux-1.2.3~rc.1-1.src.rpm | cmp - SHA256SUMS)
 
 # 公开构建必须自动重建。资源指针缺失、摘要错误或只收到半个包都不得覆盖旧文件。

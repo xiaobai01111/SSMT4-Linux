@@ -12,6 +12,11 @@ cd "$work"
 
 # 构建元数据不能改变版本排序。离线重建不允许下载缺失的依赖或继续使用损坏的缓存。
 [[ $(bash "$native/rpm-version.sh" '1.2.3-rc.1+ci.99') == '1.2.3~rc.1' ]]
+# 源码构建需要同时满足 32 位探针与 64 位 Node，不能依赖构建机恰好安装了两套库。
+requirements=$(rpmspec -q --buildrequires --define 'ssmt4_version 1.2.3' \
+    --define 'ssmt4_from_source 1' "$native/ssmt4-linux.spec")
+grep -Fxq 'libatomic(x86-32)' <<< "$requirements"
+grep -Fxq 'libatomic.so.1()(64bit)' <<< "$requirements"
 export XDG_CACHE_HOME="$work/cache"
 for kind in node electron; do
     if bash "$native/../resources/verified-archive.sh" "$kind" --offline 2>missing.log; then exit 1; fi

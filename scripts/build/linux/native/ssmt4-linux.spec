@@ -24,7 +24,8 @@ ExclusiveArch: x86_64
 Source0: %{name}-%{version}.tar.gz
 BuildRequires: cargo, rust, gcc, gcc-c++, make, pkgconf-pkg-config
 BuildRequires: glibc-devel(x86-32), libgcc(x86-32), libatomic(x86-32), vulkan-headers
-BuildRequires: xz, libstdc++
+# 归档中的 x86_64 Node 在离线生成前端时需要 64 位 libatomic。
+BuildRequires: xz, libstdc++, libatomic.so.1()(64bit)
 BuildRequires: python3 >= 3.11
 BuildRequires: bash, coreutils, findutils, gzip, jq, tar, unzip, grep, sed
 %else

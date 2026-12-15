@@ -13,8 +13,10 @@ if [[ -e release-resource.rev || -n ${SSMT4_RELEASE_TAG:-} ]] || git cat-file -e
     release_resource_revision >/dev/null
     git show HEAD:release-resource.rev | cmp - release-resource.rev
     rpm_mode=source
-elif [[ ${1-} == --local-rpm ]]; then
+elif [[ ${1-} == --local-rpm || $(git branch --show-current) == master ]]; then
+    # 本地主分支默认构建完整材料，其他开发分支仍可显式选择。
     rpm_mode=local
+    echo 'RPM 使用本地主仓和资源仓的提交构建，未固定公开发布资源。'
 fi
 # 先指出阻止发布的文件，不等到下载资源和构建 Docker 镜像后才由 Cargo 报错。
 pending=$(find src-rust/databases/dev -mindepth 1 -maxdepth 1 ! \( -name .keep -type f \) -print)

@@ -51,7 +51,7 @@ bash scripts/build/linux/native/source-rpm.sh "$PWD/build/rpm-source"
 
 ```bash
 sudo dnf install rpm-build cargo rust gcc gcc-c++ make pkgconf-pkg-config \
-  glibc-devel.i686 libgcc.i686 libatomic.i686 vulkan-headers xz tar gzip \
+  glibc-devel.i686 libgcc.i686 libatomic.i686 libatomic.x86_64 vulkan-headers xz tar gzip \
   jq unzip python3 findutils grep sed
 src="$PWD/build/rpm-source"
 mkdir -p build
@@ -72,7 +72,9 @@ rpmbuild -ba --define "_topdir $top" --define "_sourcedir $src" "$src/ssmt4-linu
 
 在已提交 `release-resource.rev` 的发布候选上运行 `pnpm build:linux`。需要常规 Linux 打包环境及 Cargo、diffutils、gzip。脚本核对工作区和已冻结的资源，从固定提交生成 SRPM，再在断网 Fedora 容器中重建 RPM。任一步出错都会停止。其他五种安装包仍使用共享安装树。
 
-无固定文件的开发分支上，`pnpm build:linux` 保留原有六包流程。使用 `pnpm build:linux --local-rpm` 试打源码包，要求主仓构建输入已提交，随包资源与本地资源仓提交一致。请勿分发试打产物。发布候选不接受此选项。
+在本地 `master` 上直接运行 `pnpm build:linux`，默认生成六个安装包和 RPM 源码材料。没有 `release-resource.rev` 时，源码包使用主仓和 `resource/` 各自的当前提交。请先提交主仓构建输入，并确保随包资源与资源仓提交一致。本地构建仅供验证，公开发布仍使用固定资源的候选提交。
+
+其他未固定资源的开发分支默认只生成六个安装包。需要源码材料时运行 `pnpm build:linux --local-rpm`。发布候选不接受此选项。
 
 二进制包仍在 `build/SSMT4-Linux_<版本>_x86_64.rpm`。同版的 `build/SSMT4-Linux_<版本>_rpm-source/` 内只有 SPEC、SRPM 和内部摘要清单。临时归档随构建目录清理。只使用本轮成功产出的文件。
 
