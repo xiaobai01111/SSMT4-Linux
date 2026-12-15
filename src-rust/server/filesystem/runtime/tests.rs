@@ -82,7 +82,10 @@ fn only_indexed_files_inside_the_pinned_tree_are_read() -> io::Result<()> {
     let temp = tempfile::tempdir()?;
     let path = temp.path();
     // 每次重开根目录，模拟独立请求之间资源已被替换。
-    let lookup = |key| super::read_document::<Value>(super::open_existing(path)?, key);
+    let lookup = |key| {
+        let tree = super::Declarations { root: super::open_existing(path)?, installed: true };
+        tree.document::<Value>(key)
+    };
     // 平铺的同名文件即便有效，也不能充当缺失索引或文件的回退来源。
     fs::write(path.join("demo.toml"), "enabled=false")?;
     assert!(lookup("demo").is_err());
@@ -93,7 +96,7 @@ fn only_indexed_files_inside_the_pinned_tree_are_read() -> io::Result<()> {
     fs::write(&file, "enabled=true")?;
     assert_eq!(lookup("demo")?, json!({ "enabled": true }));
     assert!(lookup("missing").is_err());
-    // 链接即便仍在树内也必须拒绝，不能靠最终路径碰巧相同放过。
+    // 可写挂载内的链接即便仍在树内也必须拒绝。
     fs::rename(&file, path.join("original"))?;
     symlink(path.join("original"), &file)?;
     assert!(lookup("demo").is_err());
@@ -105,5 +108,30 @@ fn only_indexed_files_inside_the_pinned_tree_are_read() -> io::Result<()> {
     fs::rename(path.join("games"), path.join("moved"))?;
     symlink(path.join("moved"), path.join("games"))?;
     assert!(lookup("demo").is_err());
+    Ok(())
+}
+
+#[test]
+fn read_only_permissions_do_not_make_a_shared_index_trusted() -> io::Result<()> {
+    use super::{Declarations, LIMIT, open_existing, read_bytes};
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let temp = tempfile::tempdir()?;
+    let path = temp.path();
+    let index = path.join("sources.toml");
+    let declaration = b"[modules]\ndemo='games/model.toml'";
+    fs::write(&index, declaration)?;
+    // 0444 只限制当前文件，所在目录仍能增加或替换条目。
+    fs::set_permissions(&index, fs::Permissions::from_mode(0o444))?;
+    let root = open_existing(path)?;
+    // 普通文件可读；仅增加一个硬链接，三种读取路径都必须拒绝。
+    assert_eq!(read_bytes(&root, "sources.toml", LIMIT)?, declaration);
+    fs::hard_link(&index, path.join("alias"))?;
+    assert!(read_bytes(&root, "sources.toml", LIMIT).is_err());
+    for installed in [false, true] {
+        let tree = Declarations { root: root.try_clone()?, installed };
+        let error = tree.read_path("sources.toml", LIMIT).unwrap_err();
+        // 失败必须来自文件归属检查，不能把解码失败当作拒绝链接。
+        assert!(error.get_ref().is_some_and(|cause| cause.is::<crate::server::filesystem::RecordNotRegular>()));
+    }
     Ok(())
 }

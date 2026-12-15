@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { copyFile, link, mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { chmod, copyFile, link, mkdir, mkdtemp, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -73,6 +73,11 @@ test('运行索引只解析登记的多层声明并拒绝路径别名与链接',
   assert.match(reader.runtimeBuildData(), /"version":"1\.10\.9007199254740993"/)
   // 文件和父目录的链接都指向树内的真实数据，仍不能通过。
   const saved = join(base, 'original')
+  // 权限位只读的索引仍在可写挂载，不能让开发工具误认成包管理器的只读部署。
+  await chmod(index, 0o444)
+  await link(index, saved)
+  assert.throws(() => reader.runtimeBuildData(), /Runtime\/sources\.toml.*独立普通文件/)
+  await unlink(saved)
   await rename(file, saved)
   for (const create of [symlink, link]) {
     await create(saved, file)

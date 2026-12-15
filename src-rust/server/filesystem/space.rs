@@ -4,9 +4,14 @@ use super::{Root, Space};
 use rustix::fs::{OFlags, StatVfsMountFlags, fstatvfs};
 use std::{fs::File, io, path::Path};
 
+/// 以固定句柄所在的挂载为准，不能用文件权限位代替挂载属性。
+pub(super) fn read_only_mount(entry: &File) -> io::Result<bool> {
+    Ok(fstatvfs(entry)?.f_flag.contains(StatVfsMountFlags::RDONLY))
+}
+
 /// 检查实际写入目录，不用父卷代替嵌套挂载。检查通过不代表之后的写入一定成功。
 pub(crate) fn ensure_writable_mount(parent: &File) -> io::Result<()> {
-    if fstatvfs(parent)?.f_flag.contains(StatVfsMountFlags::RDONLY) {
+    if read_only_mount(parent)? {
         return Err(rustix::io::Errno::ROFS.into());
     }
     Ok(())

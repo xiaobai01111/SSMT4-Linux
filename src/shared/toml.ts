@@ -18,10 +18,33 @@ function bundledText(file: string, sources: Record<string, string>) {
 
 const limit = 1 << 20
 
+// Node 的 statfs 不提供挂载标志。按已打开句柄的挂载 ID 查询，不能用路径前缀或 0444 代替只读挂载。
+function mountId(fs: typeof import('node:fs'), fd: number) {
+  const info = fs.readFileSync(`/proc/self/fdinfo/${fd}`, 'utf8')
+  return /^mnt_id:\s*(\d+)$/m.exec(info)?.[1]
+}
+
+// 仅接受与随包 Electron 同一只读挂载的共享文件。开发工具和独立脚本仍要求单一链接。
+function sharedInstallation(fs: typeof import('node:fs'), fd: number) {
+  const url = process.getBuiltinModule('node:url')!
+  if (url.pathToFileURL(process.execPath).href !== new URL('../../runtime/electron', import.meta.url).href) return false
+  const id = mountId(fs, fd)
+  if (!id) return false
+  const executable = fs.openSync('/proc/self/exe', fs.constants.O_RDONLY)
+  try {
+    if (mountId(fs, executable) !== id) return false
+    const entry = fs.readFileSync('/proc/self/mountinfo', 'utf8').split('\n').find(line => line.startsWith(id + ' '))
+    return entry?.split(' ', 6)[5]?.split(',').includes('ro') === true
+  } finally {
+    fs.closeSync(executable)
+  }
+}
+
 // 先检查句柄再按已核对的大小读取，防止文件在检查之后被替换或不断增长。
 function installedText(fs: typeof import('node:fs'), fd: number) {
   const stat = fs.fstatSync(fd)
-  if (!stat.isFile() || stat.nlink !== 1 || stat.size > limit) throw new Error('配置必须是独立普通文件且不超过 1 MiB')
+  if (!stat.isFile() || stat.size > limit) throw new Error('配置必须是普通文件且不超过 1 MiB')
+  if (stat.nlink !== 1 && !(stat.nlink > 1 && sharedInstallation(fs, fd))) throw new Error('配置必须是独立普通文件或只读随包文件')
   const bytes = new Uint8Array(stat.size + 1)
   let size = 0
   while (size < bytes.length) {

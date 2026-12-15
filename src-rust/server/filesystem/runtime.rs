@@ -1,5 +1,6 @@
 //! 运行策略使用随包资源根或开发宿主明确选定的工作树，不能被当前目录或用户档案重定向。
-use super::{open_existing, open_local_dir, open_local_file};
+use super::local::{FileSource, open_regular_file};
+use super::{open_existing, open_local_dir};
 use crate::server::resource_version::ResourceVersion;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -42,18 +43,26 @@ pub(crate) fn runtime<T: DeserializeOwned>(name: &str) -> io::Result<T> {
 
 // 可能公开宿主私有信息的声明仅由程序随包资源提供。
 pub(crate) fn bundled_runtime<T: DeserializeOwned>(key: &str) -> io::Result<T> {
-    read_document(open_existing(&bundled_root()?)?, key)
+    Declarations::bundled()?.document(key)
 }
 
-fn bundled_root() -> io::Result<std::path::PathBuf> {
-    let installation = crate::distribution::application()?.ok_or_else(|| io::Error::other("无法定位随包资源"))?;
-    Ok(installation.0.join("resource/Runtime"))
+// 目录和来源一起固定。只有程序自身的安装布局可选择随包读取规则。
+struct Declarations {
+    root: File,
+    installed: bool,
 }
 
-fn resource_root() -> io::Result<std::path::PathBuf> {
-    match crate::server::development::storage_resources()? {
-        Some(root) => Ok(root.join("Runtime")),
-        None => bundled_root(),
+impl Declarations {
+    fn bundled() -> io::Result<Self> {
+        let (path, installed) = release::bundle_location()?;
+        Ok(Self { root: open_existing(&path)?, installed })
+    }
+
+    fn selected() -> io::Result<Self> {
+        match crate::server::development::storage_resources()? {
+            Some(root) => Ok(Self { root: open_existing(&root.join("Runtime"))?, installed: false }),
+            None => Self::bundled(),
+        }
     }
 }
 
@@ -64,7 +73,7 @@ pub(crate) fn worktree_version() -> io::Result<Option<ResourceVersion>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         result => result?,
     };
-    let index: Index = read_entry(&directory, "sources.toml")?;
+    let index: Index = decode_declaration(&read_bytes(&directory, "sources.toml", LIMIT)?)?;
     index.check()?;
     Ok(index.version)
 }
@@ -120,33 +129,40 @@ impl Index {
     }
 }
 
-fn read_document<T: DeserializeOwned>(dir: File, name: &str) -> io::Result<T> {
-    // 索引本身也按独立普通文件打开，遵守与正文完全相同的大小限制。
-    let index: Index = read_entry(&dir, "sources.toml")?;
-    let path = index.resolve(name)?;
-    let bytes = read_path(&dir, path, LIMIT)?;
-    decode_declaration(&bytes).map_err(|error| io::Error::other(format!("Runtime/{path}：{error}")))
-}
-
-fn read_path(root: &File, path: &str, limit: u64) -> io::Result<Vec<u8>> {
-    // 随包策略和模块共用逐级打开规则，平铺文件则直接从根读取。
-    let Some((parents, leaf)) = path.rsplit_once('/') else {
-        return read_bytes(root, path, limit);
-    };
-    let mut dir = root.try_clone()?;
-    for component in parents.split('/') {
-        dir = open_local_dir(&dir, component.as_ref(), |_| Ok(()))?;
+impl Declarations {
+    fn document<T: DeserializeOwned>(&self, name: &str) -> io::Result<T> {
+        let index: Index = decode_declaration(&self.read_path("sources.toml", LIMIT)?)?;
+        let path = index.resolve(name)?;
+        let bytes = self.read_path(path, LIMIT)?;
+        decode_declaration(&bytes).map_err(|error| io::Error::other(format!("Runtime/{path}：{error}")))
     }
-    read_bytes(&dir, leaf, limit)
+
+    fn read_path(&self, path: &str, limit: u64) -> io::Result<Vec<u8>> {
+        // 索引、随包策略和各级模块共用来源与逐级打开规则。
+        let entry = |dir: &File, name: &str| {
+            let source = if self.installed { FileSource::Installed(dir) } else { FileSource::Local(dir) };
+            read_file(source, name, limit)
+        };
+        let Some((parents, leaf)) = path.rsplit_once('/') else {
+            return entry(&self.root, path);
+        };
+        // 逐层禁止跨挂载，避免子目录将随包权限带到另一棵文件树。
+        let mut dir = self.root.try_clone()?;
+        for component in parents.split('/') {
+            dir = open_local_dir(&dir, component.as_ref(), |_| Ok(()))?;
+        }
+        entry(&dir, leaf)
+    }
 }
 
-fn read_entry<T: DeserializeOwned>(dir: &File, name: &str) -> io::Result<T> {
-    decode_declaration(&read_bytes(dir, name, LIMIT)?)
-}
-
+// 活动选择、历史记录和开发版号始终按本地文件读取，不能继承随包规则。
 fn read_bytes(dir: &File, name: &str, limit: u64) -> io::Result<Vec<u8>> {
+    read_file(FileSource::Local(dir), name, limit)
+}
+
+fn read_file(source: FileSource<'_>, name: &str, limit: u64) -> io::Result<Vec<u8>> {
     // 已超限的文件不必读入，后续限量读取还会检查竞态增长。
-    let file = open_local_file(dir, name.as_ref(), |meta| {
+    let file = open_regular_file(source, name.as_ref(), |meta| {
         if meta.len() > limit {
             return Err(io::Error::other(format!("运行文件 {name} 超过字节数上限 {limit}")));
         }

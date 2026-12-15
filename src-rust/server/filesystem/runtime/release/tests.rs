@@ -1,6 +1,7 @@
 //! 用本地交付夹具验证文件集合、哈希、来源提交与恢复边界。
 
 use super::*;
+use crate::server::filesystem::open_existing;
 use serde_json::json;
 
 mod compatibility;

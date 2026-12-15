@@ -1,6 +1,6 @@
 //! 冻结一轮桌面的运行声明，预检在单独上下文装载候选。
 use super::{Candidate, Distribution, State, Verified, check_digest, invalid, open_store, sha256};
-use crate::server::filesystem::runtime::{LIMIT, Snapshot, decode_declaration, open_existing, read_bytes, read_path, resource_root};
+use crate::server::filesystem::runtime::{Declarations, LIMIT, Snapshot, decode_declaration};
 use serde::de::DeserializeOwned;
 use std::{
     cell::RefCell,
@@ -14,9 +14,9 @@ const INDEX: &str = "sources.toml";
 
 fn local_snapshot() -> io::Result<Snapshot> {
     // 固定目录句柄以免一个会话混用两棵文件树。
-    let dir = open_existing(&resource_root()?)?;
-    let index = decode_declaration(&read_bytes(&dir, INDEX, LIMIT)?)?;
-    Snapshot::load(index, |path| read_path(&dir, path, LIMIT))
+    let dir = Declarations::selected()?;
+    let index = decode_declaration(&dir.read_path(INDEX, LIMIT)?)?;
+    Snapshot::load(index, |path| dir.read_path(path, LIMIT))
 }
 
 impl Snapshot {

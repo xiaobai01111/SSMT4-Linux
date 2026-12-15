@@ -6,7 +6,7 @@ pub(crate) use session::pass_selection;
 pub use session::{LEGACY_SELECTION_ENV, SELECTION_ENV, Session, export, legacy_warning};
 pub(in crate::server::filesystem::runtime) use session::{candidate_value, selected, session};
 
-use super::{Index, LIMIT, Snapshot, decode_declaration, open_existing, read_bytes, read_path};
+use super::{Declarations, Index, LIMIT, Snapshot, decode_declaration, read_bytes};
 use crate::server::resource_version::ResourceVersion;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
@@ -35,7 +35,7 @@ pub(crate) struct Distribution {
 
 impl Distribution {
     pub(crate) fn load() -> io::Result<Self> {
-        let root = open_existing(&bundled_root()?)?;
+        let root = Declarations::bundled()?;
         let index = bundled_index(&root)?;
         let version = index.version.unwrap_or(ResourceVersion::Legacy(0));
         Ok(Self { version, required: index.modules.into_keys().collect() })
@@ -163,10 +163,10 @@ fn collect_files(index: &Index, raw: Vec<u8>, mut file: impl FnMut(&str, usize) 
 
 // 首次更新或回滚到随包内容时，直接复用本地已安装文件。
 pub(crate) fn bundled_files() -> io::Result<Files> {
-    let root = open_existing(&bundled_root()?)?;
-    let raw = read_bytes(&root, INDEX, LIMIT)?;
+    let root = Declarations::bundled()?;
+    let raw = root.read_path(INDEX, LIMIT)?;
     let (index, _) = index_version(&raw)?;
-    collect_files(&index, raw, |path, limit| read_path(&root, path, limit as u64))
+    collect_files(&index, raw, |path, limit| root.read_path(path, limit as u64))
 }
 
 impl Candidate {
@@ -293,25 +293,30 @@ impl Verified {
 pub(crate) use storage::{State, open_store};
 
 // 依据宿主可执行文件确定安装资源根，不能被当前目录或下载源替换。
+pub(super) fn bundle_location() -> io::Result<(PathBuf, bool)> {
+    let (root, installed) = crate::distribution::application()?.ok_or_else(|| invalid("无法定位随包资源"))?;
+    Ok((root.join("resource/Runtime"), installed))
+}
+
 pub(crate) fn bundled_root() -> io::Result<PathBuf> {
-    Ok(crate::distribution::application()?.ok_or_else(|| invalid("无法定位随包资源"))?.0.join("resource/Runtime"))
+    Ok(bundle_location()?.0)
 }
 
 // 只有随包索引可以选择安装时固定的策略位置。
 pub(crate) fn bundled_policy<T: DeserializeOwned>() -> io::Result<T> {
-    let root = open_existing(&bundled_root()?)?;
+    let root = Declarations::bundled()?;
     read_policy(&root, &bundled_index(&root)?)
 }
 
-fn bundled_index(root: &File) -> io::Result<Index> {
-    let index: Index = decode_declaration(&read_bytes(root, INDEX, LIMIT)?)?;
+fn bundled_index(root: &Declarations) -> io::Result<Index> {
+    let index: Index = decode_declaration(&root.read_path(INDEX, LIMIT)?)?;
     index.check()?;
     Ok(index)
 }
 
-fn read_policy<T: DeserializeOwned>(root: &File, index: &Index) -> io::Result<T> {
+fn read_policy<T: DeserializeOwned>(root: &Declarations, index: &Index) -> io::Result<T> {
     let path = index.distribution.as_deref().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "随包 Runtime 索引缺少信任声明"))?;
-    decode_declaration(&read_path(root, path, LIMIT)?)
+    decode_declaration(&root.read_path(path, LIMIT)?)
 }
 
 #[cfg(test)]
